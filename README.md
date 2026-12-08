@@ -63,7 +63,7 @@ Until M6 ships the real installer, parley runs from this checkout in a terminal.
    scripts/dev.sh burst 6
    ```
 
-   `burst` makes three sessions finish at once; you hear them one after another. `burst 6` goes over the backlog cap (4), so you hear a single roll-up line instead: "6 sessions finished: …".
+   `burst` makes three sessions finish at once; you hear them one after another. `burst 6` goes over the backlog cap (4), so the waiting sessions are spoken as one roll-up line instead: "6 sessions finished: …" (or, if the player picked up the first session before the rest arrived, that one on its own and then "5 sessions finished: …").
 
 Lines are spoken by Kokoro (`af_heart`). Kokoro takes 10–30 s to load; until then, or whenever it is down, lines use the macOS system voice (System Settings → Accessibility → Spoken Content; the Premium voices are free downloads). Kokoro's log is in `~/.parley/logs/kokoro.log`. To hear the fallback, run Kokoro on its own with `scripts/dev.sh kokoro` before `run`, then Ctrl-C it.
 

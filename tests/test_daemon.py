@@ -370,3 +370,23 @@ async def test_rollup_discards_single_prefetches_of_covered_jobs(tmp_path):
         await c.post(f"/played/{item['id']}", json={"status": "ok"})
     clips = sorted(p.stem for p in (tmp_path / "data/audio").glob("*.mp3"))
     assert clips == sorted([first["id"], item["id"]])
+
+
+async def test_prefetched_rollup_redone_when_it_grows(tmp_path):
+    tts = FakeTTS()
+    app = kokoro_app(tmp_path, tts)
+    async with client(app) as c:
+        await c.post("/enqueue", json=body("x", text="Playing."))
+        first = (await c.get("/next?wait=1")).json()
+        for r in ("a", "b", "c", "d", "e"):
+            await c.post("/enqueue", json=body(r, repo=r, text="Done."))
+        await asyncio.sleep(0.05)
+        assert any(t.startswith("5 sessions finished") for t in tts.calls)
+        await c.post("/enqueue", json=body("f", repo="f", text="Done."))
+        await asyncio.sleep(0.05)
+        assert any(t.startswith("6 sessions finished") for t in tts.calls)  # redone while x still plays
+        await c.post(f"/played/{first['id']}", json={"status": "ok"})
+        item = (await c.get("/next?wait=1")).json()
+        assert item["text"].startswith("6 sessions finished") and item["audio_url"]
+        # The grown roll-up was synthesized once, ahead of time, not again at take.
+        assert sum(t.startswith("6 sessions finished") for t in tts.calls) == 1

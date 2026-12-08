@@ -155,8 +155,8 @@ def plan(
     """The queue rules, as a pure function of the waiting jobs (oldest first).
 
     1. Staleness: a job older than its kind's TTL is dropped.
-    2. Coalescing, per session: only the newest stop survives; a notify older than
-       that stop is answered and dropped; of the notifies left, only the newest survives.
+    2. Coalescing, per session: only the newest stop survives; a notify that arrived
+       before that stop is answered and dropped; of the notifies left, only the newest survives.
     3. Priority: notify jumps ahead of stop (oldest notify first).
     4. Backlog: if more than max_backlog stops remain, one roll-up line covers them all.
     Otherwise the oldest stop is next.
@@ -171,19 +171,21 @@ def plan(
         else:
             live.append(job)
 
-    newest_stop: dict[str, Job] = {}
-    newest_notify: dict[str, Job] = {}
-    for job in live:  # arrival order, so later wins
-        (newest_stop if job.kind == "stop" else newest_notify)[job.session] = job
+    # Positions in arrival order, not timestamps: a notify that arrived in the same
+    # millisecond as its session's stop but after it (a "~0001" file) is not answered.
+    newest_stop: dict[str, int] = {}
+    newest_notify: dict[str, int] = {}
+    for i, job in enumerate(live):  # arrival order, so later wins
+        (newest_stop if job.kind == "stop" else newest_notify)[job.session] = i
 
     kept = []
-    for job in live:
-        stop = newest_stop.get(job.session)
-        if job.kind == "stop" and job is not stop:
+    for i, job in enumerate(live):
+        stop_at = newest_stop.get(job.session, -1)
+        if job.kind == "stop" and i != stop_at:
             drops.append((job, "superseded"))
-        elif job.kind == "notify" and stop is not None and job.ts <= stop.ts:
+        elif job.kind == "notify" and i < stop_at:
             drops.append((job, "answered"))
-        elif job.kind == "notify" and job is not newest_notify[job.session]:
+        elif job.kind == "notify" and i != newest_notify[job.session]:
             drops.append((job, "superseded"))
         else:
             kept.append(job)
@@ -200,11 +202,15 @@ def plan(
 
 
 def rollup_line(jobs: list[Job], max_names: int = 5) -> str:
-    """'5 sessions finished: api, web, dotfiles, infra and notes.' (repos de-duplicated, in order)."""
+    """'6 sessions finished: api, web, dotfiles, infra, notes and 1 more.'
+
+    Repos are de-duplicated in arrival order; at most max_names are named.
+    """
     repos = list(dict.fromkeys(j.repo for j in jobs))
     if len(repos) > max_names:
-        shown = repos[: max_names - 1] + [f"{len(repos) - max_names + 1} more"]
+        shown = repos[:max_names] + [f"{len(repos) - max_names} more"]
     else:
         shown = repos
     names = shown[0] if len(shown) == 1 else ", ".join(shown[:-1]) + " and " + shown[-1]
-    return f"{len(jobs)} sessions finished: {names}."
+    noun = "session" if len(jobs) == 1 else "sessions"
+    return f"{len(jobs)} {noun} finished: {names}."

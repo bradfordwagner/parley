@@ -8,7 +8,7 @@
 #   scripts/dev.sh kokoro    run only Kokoro in this terminal (to test the say fallback, Ctrl-C it)
 #   scripts/dev.sh kokoro-bench [DEVICE...]   time Kokoro per device (default: mps cpu) to pick PARLEY_KOKORO_DEVICE
 #   scripts/dev.sh say TEXT  queue a line as if a session had finished (needs `run`)
-#   scripts/dev.sh burst [N] queue N sessions finishing at once (default 3; 5+ is spoken as one roll-up)
+#   scripts/dev.sh burst [N] queue N sessions finishing at once (default 3; over 4 waiting become one roll-up)
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
@@ -211,7 +211,7 @@ case "${1:-}" in
   burst)
     need jq; need curl
     n="${2:-3}"
-    case "$n" in '' | *[!0-9]*) echo "burst takes a number of sessions, e.g. scripts/dev.sh burst 6" >&2; exit 2 ;; esac
+    case "$n" in '' | *[!0-9]* | 0*) echo "burst takes a number of sessions, e.g. scripts/dev.sh burst 6" >&2; exit 2 ;; esac
     names=(api web dotfiles infra notes blog docs site cli tui)
     pids=()
     for i in $(seq 1 "$n"); do

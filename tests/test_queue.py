@@ -80,6 +80,13 @@ def test_same_ms_same_session_keeps_arrival_order(tmp_path):
     assert [(d.text, why) for d, why in dropped] == [("first", "superseded")]
 
 
+def test_same_ms_notify_after_stop_is_not_answered(tmp_path):
+    spool = Spool(tmp_path)
+    spool.add(job(1000, "a"))
+    spool.add(job(1000, "a", kind="notify", text="Claude needs your permission"))
+    pick, dropped = spool.select(now=1000)
+    assert pick.jobs[0].kind == "notify" and dropped == []
+
 
 # --- M3 rules (plan() is pure, so these use in-memory jobs) ---------------------
 
@@ -172,7 +179,8 @@ def test_empty_queue():
         (["api"] * 5, "5 sessions finished: api."),
         (["api", "web", "api", "dotfiles", "web"], "5 sessions finished: api, web and dotfiles."),
         (["a", "b", "c", "d", "e"], "5 sessions finished: a, b, c, d and e."),
-        (["a", "b", "c", "d", "e", "f", "g"], "7 sessions finished: a, b, c, d and 3 more."),
+        (["a", "b", "c", "d", "e", "f"], "6 sessions finished: a, b, c, d, e and 1 more."),
+        (["a", "b", "c", "d", "e", "f", "g"], "7 sessions finished: a, b, c, d, e and 2 more."),
     ],
 )
 def test_rollup_line(repos, line):
@@ -195,3 +203,7 @@ def test_select_excludes_in_flight(tmp_path):
     spool.add(job(2000, "b"))
     pick, _ = spool.select(now=2000, exclude={first.path}, apply=False)
     assert pick.jobs[0].session == "b"
+
+
+def test_rollup_line_singular():
+    assert rollup_line([j(1, "a", repo="api")]) == "1 session finished: api."

@@ -229,7 +229,9 @@ class Daemon:
         """Start synthesizing the line after the one in flight, so there's no gap between lines."""
         busy = {j.path for j in self.inflight.jobs} if self.inflight else set()
         pick, _ = self.spool.select(exclude=busy, apply=False)
-        if pick is not None and pick.id not in self.synth:
+        if pick is not None:
+            # Not skipped when pick.id is already cached: a roll-up keeps its id while
+            # its line grows, and _start_synth restarts only when the text changed.
             text = line_for(pick)
             if text:
                 self._start_synth(pick.id, text)
