@@ -164,7 +164,7 @@ Only two writes fall outside it, because other tools fix the location: the hook 
 | `parley models`, `parley bench` | See "Choosing models". |
 | `parley tui` | The replay and thread UI. |
 
-Launchd pieces are started and stopped with `launchctl kickstart` and `launchctl kill` on their labels (`com.parley.*`), so `stop` never unloads the agents and login autostart keeps working. On a 16 GB Mac there is no thread server, so it is skipped.
+Launchd pieces (`com.parley.*`) run with `KeepAlive`, so a plain kill would just respawn them. `stop` uses `launchctl bootout gui/$UID/<label>`, which stops and unloads the agent for this login session only; the plist stays in `~/Library/LaunchAgents`, so it loads again at the next login. `start` uses `launchctl bootstrap` (if unloaded) then `launchctl kickstart`. On a 16 GB Mac there is no thread server, so it is skipped.
 
 ## Multi-session queueing
 
