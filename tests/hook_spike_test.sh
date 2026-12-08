@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# M0 spike tests for host/parley-hook. Runs the hook in dry-run mode and
+# checks the spoken line. Usage: tests/hook_spike_test.sh
+set -u
+here="$(cd "$(dirname "$0")/.." && pwd)"
+hook="$here/host/parley-hook"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+export PARLEY_HOME="$tmp/home" PARLEY_DRY_RUN=1
+fail=0
+
+check() { # name expected actual
+  if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1"; echo "     want: $2"; echo "     got:  $3"; fail=1; fi
+}
+run() { "$hook" "$1"; }
+
+repo_dir="$tmp/api"; mkdir -p "$repo_dir"; git -C "$repo_dir" init -q
+mkdir -p "$repo_dir/sub"
+
+msg=$'## Done\n\nTests pass in `pytest`, ready for review. Then more text.\n\n```py\nprint("x")\n```'
+out="$(jq -n --arg m "$msg" --arg c "$repo_dir/sub" '{cwd:$c,last_assistant_message:$m,stop_hook_active:false}' | run stop)"
+check "repo from git root, code and heading stripped" "api: Done Tests pass in, ready for review." "$out"
+
+msg='Updated src/parley/strip.py and ~/notes/todo.md, see https://example.com/x for details.'
+out="$(jq -n --arg m "$msg" --arg c "$repo_dir" '{cwd:$c,last_assistant_message:$m}' | run stop)"
+case "$out" in *"/"*|*"http"*|*".py"*|*".md"*) check "paths and urls removed" "no paths" "$out" ;; *) check "paths and urls removed" ok ok ;; esac
+
+out="$(jq -n --arg c "$repo_dir" '{cwd:$c,last_assistant_message:"x",stop_hook_active:true}' | run stop)"
+check "stop_hook_active stays silent" "" "$out"
+
+printf '%s\n' '{"type":"user","message":{"content":"hi"}}' \
+  '{"type":"assistant","message":{"content":[{"type":"text","text":"Fixed the flaky login test. Details follow."}]}}' >"$tmp/t.jsonl"
+out="$(jq -n --arg c "$repo_dir" --arg t "$tmp/t.jsonl" '{cwd:$c,transcript_path:$t}' | run stop)"
+check "falls back to transcript" "api: Fixed the flaky login test." "$out"
+
+out="$(jq -n --arg c "$repo_dir" '{cwd:$c,message:"Claude needs your permission to use Bash, then more"}' | run notify)"
+check "notify line" "api needs you: Claude needs your permission to use Bash" "$out"
+
+out="$(jq -n '{cwd:"/nonexistent/web",last_assistant_message:"All good."}' | run stop)"
+check "non-git cwd uses basename" "web: All good." "$out"
+
+ls "$PARLEY_HOME/logs/hook-samples/"*.json >/dev/null 2>&1 && check "payload captured" ok ok || check "payload captured" ok missing
+
+# Non-dry-run must return quickly (work is backgrounded).
+unset PARLEY_DRY_RUN
+start=$(perl -MTime::HiRes=time -e 'printf "%d", time*1000')
+PATH="$tmp/bin:$PATH"; mkdir -p "$tmp/bin"; printf '#!/bin/sh\nsleep 2\n' >"$tmp/bin/say"; chmod +x "$tmp/bin/say"
+jq -n --arg c "$repo_dir" '{cwd:$c,last_assistant_message:"Slow speech."}' | "$hook" stop
+ms=$(( $(perl -MTime::HiRes=time -e 'printf "%d", time*1000') - start ))
+[ "$ms" -lt 300 ] && check "hook returns fast (${ms} ms)" ok ok || check "hook returns fast" "<300 ms" "${ms} ms"
+
+exit $fail
