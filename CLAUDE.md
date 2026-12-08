@@ -1,0 +1,29 @@
+# CLAUDE.md
+
+parley: spoken summaries for Claude Code sessions, fully local. This repo is at the design stage; `docs/design.md` is the source of truth for architecture, components, config names and the build plan.
+
+## How to work here
+
+- Read `docs/design.md` before writing code. Build milestones in order (M0 → M8, "Build plan" section). Each milestone has a *Done when* check; don't start the next until it passes.
+- One milestone per branch and PR. Tick the milestone's checkbox in `docs/design.md` in the same PR.
+- If the code needs to differ from the design (a name, an endpoint, a default), update `docs/design.md` in the same PR so the doc stays true.
+- Open questions live at the end of the design doc. Resolve one by answering it there, not by guessing in code.
+
+## Hard constraints
+
+- **Nothing leaves the machine.** No cloud APIs, no telemetry, no remote model endpoints. Refuse cloud-hosted model tags.
+- **Docker for everything except GPU work.** `parleyd` and the forwarder run in Compose. Ollama and Kokoro run natively on the Mac (Docker on macOS has no GPU). Host-side pieces are limited to `parley-hook`, `parley-player`, the `parley` CLI/TUI, and `mpv`.
+- **Never block Claude Code.** The hook POSTs and exits in milliseconds; it never calls a model or plays audio.
+- **Read-only threads.** Thread tools may read repo files, run allowlisted git subcommands and search transcripts. No write, shell or network tools.
+- **Keep the repo personal.** No employer names, work machines or work tooling in code, docs, examples or commit messages.
+
+## Stack
+
+- Python 3.12+, managed with `uv`; Textual for the TUI; SQLite for history and threads.
+- Models: `qwen3.5:4b` (summaries, thinking off), `qwen3.5:9b` (threads, thinking on) via native Ollama.
+- Voice: native Kokoro-FastAPI; macOS `say` as fallback. Playback through one `mpv` instance.
+- Config is env vars prefixed `PARLEY_`; the full table is in the design doc.
+
+## Layout
+
+The planned tree is in `docs/design.md` under "Config and repo layout". Create files where it says; if a new file is needed, add it to that tree.
