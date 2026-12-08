@@ -101,10 +101,10 @@ Only two writes fall outside it, because other tools fix the location: the hook 
 **parley-hook** (Bash + `jq` + `curl`)
 
 - Registered for `Stop` (turn finished) and `Notification` (needs approval or input). Not for `SubagentStop`, so subagents stay silent.
-- `Notification` is registered only for permission and input prompts, not the idle "waiting for your input" reminder (the Stop line already covered that turn). This uses a hook matcher on the notification type; confirm the matcher values at M0.
+- `Notification` is registered only for permission and input prompts, not the idle "waiting for your input" reminder (the Stop line already covered that turn). This uses a hook matcher on the notification type; the values (`permission_prompt|elicitation_dialog`) are still unconfirmed (see Open questions).
 - Reads `session_id`, `cwd`, `transcript_path`, `stop_hook_active`, `last_assistant_message` (Stop) or `message` (Notification).
-- Computes `repo` itself (`git -C "$cwd" rev-parse --show-toplevel`, basename; fall back to basename of `cwd`), since parleyd can't run git on host paths it hasn't mounted.
-- If the Stop JSON has no `last_assistant_message`, sends an empty `text`; parleyd then reads the last assistant turn from `transcript_path`. M0 confirms which case applies.
+- Computes `repo` itself, since parleyd can't run git on host paths it hasn't mounted: the name of the `origin` remote with `.git` dropped (`git@github.com:me/api.git` and `https://github.com/me/api` both give `api`). With no `origin`, the basename of the git root (`git -C "$cwd" rev-parse --show-toplevel`); outside git, the basename of `cwd`. Folder names often carry local prefixes, so the remote name wins. A session started in a folder that holds several repos (but is not one itself) is named after that folder; parley does not guess which sub-repo a turn touched.
+- Uses `last_assistant_message` from the Stop JSON (confirmed present at M0, Claude Code 2.1.332). If it is ever missing, sends an empty `text` and parleyd reads the last assistant turn from `transcript_path`.
 - Exits 0 immediately if `stop_hook_active` is true. Mute is handled by parleyd, not the hook.
 - Never calls a model or Kokoro itself.
 
@@ -343,7 +343,7 @@ Hooks live in user-level settings so every repo gets them; everything else is co
 | `PARLEY_SUMMARY_TIMEOUT` | `4` | Seconds before falling back to plain trim |
 | `PARLEY_KOKORO_PORT` | `8890` | Port parley's own Kokoro listens on; the launchd agent, forwarder and `PARLEY_TTS_URL` all follow it |
 | `PARLEY_TTS_URL` | `http://host.docker.internal:${PARLEY_KOKORO_PORT}` | parley's own Kokoro-FastAPI |
-| `PARLEY_VOICE` | a Kokoro voice | Fixed voice so every session sounds the same |
+| `PARLEY_VOICE` | `af_heart` | Kokoro voice; fixed so every session sounds the same |
 | `PARLEY_HISTORY_DAYS` | `7` | History retention |
 | `PARLEY_THREAD_DAYS` | `30` | Thread retention |
 | `PARLEY_THREAD_SEED_TOKENS` | `16000` | Seed cap for threads |
@@ -403,7 +403,9 @@ parleyd logs one line per job (repo, kind, path taken: model / trim / say / drop
 
 Work through the milestones in order; each one ends in something you can hear or test.
 
-- [ ] **M0: Spike.** `parley-hook` reads Stop JSON, strips it, and pipes the first sentence straight to `say`. *Done when:* finishing a turn in any repo speaks one line.
+**Where parleyd runs while it is built:** M2–M5 run parleyd natively with `uv run parleyd`, using the same `PARLEY_*` settings and `~/.parley/data`. It moves into Docker at M6, when `Dockerfile`, `compose.yaml` and the forwarder land. Code must not assume either: paths come from `PARLEY_HOME`, model and TTS endpoints from their `PARLEY_*_URL` variables. The `host.docker.internal` defaults in the config table apply inside the container; run natively (no `/.dockerenv`), parleyd defaults them to `127.0.0.1` instead.
+
+- [x] **M0: Spike.** `parley-hook` reads Stop JSON, strips it, and pipes the first sentence straight to `say`. *Done when:* finishing a turn in any repo speaks one line.
 - [ ] **M1: Stripper.** `strip.py` with unit tests over 10+ real `last_assistant_message` samples (code-heavy, list-heavy, diff, approval request). *Done when:* no output contains backticks, paths or URLs.
 - [ ] **M2: Spool + daemon + player.** Hook only POSTs; parleyd drains the queue with ordering and TTL; the player plays one clip at a time. *Done when:* three sessions finishing within a second are spoken one after another, never overlapping.
 - [ ] **M3: Queue rules.** Coalescing, `notify` priority, backlog roll-up. *Done when:* tests cover each rule with synthetic job files.
@@ -420,4 +422,5 @@ Work through the milestones in order; each one ends in something you can hear or
 - ~~Kokoro install~~ **Resolved:** parley runs its own Kokoro-FastAPI in `~/.parley/kokoro` on port 8890, never another tool's instance. Speech via `/v1/audio/speech`, timings via `/dev/captioned_speech`.
 - ~~Should `notify` interrupt a line being spoken?~~ **Resolved:** no. It waits for the current line, then jumps ahead of queued `stop` lines.
 - ~~Per-repo voices?~~ **Resolved:** keep the repo-name prefix; per-repo voices moved to the Roadmap.
+- Notification matcher values: no Notification payload was captured during M0. Confirm `permission_prompt` and `elicitation_dialog` from `~/.parley/logs/hook-samples` before M2 rewrites the hook.
 - ~~Docker network~~ **Resolved:** the `socat` forwarder carries traffic both ways; parleyd stays on the internal network only.

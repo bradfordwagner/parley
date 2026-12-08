@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# parley-hook — Claude Code hook (M0 spike).
+#
+# Usage (from ~/.claude/settings.json):  parley-hook stop | parley-hook notify
+#
+# Reads the hook JSON on stdin, hands all work to a detached background job,
+# and exits at once so Claude Code is never blocked. The background job strips
+# the message to one sentence, prefixes the repo name and speaks it with `say`.
+#
+# M0 also saves each raw payload to $PARLEY_HOME/logs/hook-samples/ so we can
+# confirm which fields Claude Code sends (last_assistant_message, notification
+# type). That capture goes away at M2.
+#
+# Env:
+#   PARLEY_HOME      default ~/.parley
+#   PARLEY_DRY_RUN   if set, print the line to stdout instead of speaking it
+#                    (runs in the foreground; used by tests)
+
+set -u
+
+kind="${1:-stop}"
+PARLEY_HOME="${PARLEY_HOME:-$HOME/.parley}"
+input="$(cat)"
+
+# First sentence of plain text, stripped of code, URLs, paths and markdown.
+strip_text() {
+  awk '
+    /^[[:space:]]*```/ { fence = !fence; next }   # drop fenced code blocks
+    fence { next }
+    /^(@@|\+\+\+|---|diff )/ { next }              # drop diff hunks
+    { print }
+  ' |
+    sed -E \
+      -e 's/`[^`]*`//g' \
+      -e 's#https?://[^[:space:])]*##g' \
+      -e 's#(^|[[:space:](])[~.]?[A-Za-z0-9_.-]*/[^[:space:])]*#\1#g' \
+      -e 's/[A-Za-z0-9_-]+\.(py|ya?ml|json|md|sh|js|ts|tsx|go|rs|toml|txt|lock|cfg|ini)([^A-Za-z0-9_]|$)/\2/g' \
+      -e 's/(^|[[:space:](])e\.g\./\1for example/g' \
+      -e 's/(^|[[:space:](])i\.e\./\1that is/g' \
+      -e 's/^[[:space:]]*#+[[:space:]]*//' \
+      -e 's/^[[:space:]]*([-*+>]|[0-9]+\.)[[:space:]]+//' \
+      -e 's/^[[:space:]]*\|.*\|[[:space:]]*$//' \
+      -e 's/(^|[^[:alnum:]])[*_]{1,3}([^*_]+)[*_]{1,3}/\1\2/g' |
+    tr '\n' ' ' |
+    sed -E -e 's/[[:space:]]+/ /g' -e 's/ ([,.;:!?])/\1/g' -e 's/^ //' |
+    cut -c1-600 |
+    sed -E 's/([.!?])( .*|$)/\1/' |
+    awk '{ n = (NF > 25 ? 25 : NF); out = ""; for (i = 1; i <= n; i++) out = out (i > 1 ? " " : "") $i; print out }'
+}
+
+# Last assistant text in a transcript, for when the Stop JSON has no
+# last_assistant_message. Malformed lines are skipped; only the newest
+# assistant text entry is returned, not a tail of earlier turns.
+transcript_tail() {
+  [ -r "$1" ] || return 0
+  tail -n 400 "$1" |
+    jq -Rr 'fromjson? | select(.type == "assistant")
+            | [.message.content[]? | select(.type == "text") | .text] | join("\n")
+            | select(length > 0) | @json' 2>/dev/null |
+    tail -n 1 |
+    jq -r '.' 2>/dev/null
+}
+
+work() {
+  # Save the raw payload (M0 only).
+  local samples="$PARLEY_HOME/logs/hook-samples"
+  mkdir -p "$samples" 2>/dev/null &&
+    printf '%s\n' "$input" >"$samples/$(date +%s)-$$-$kind.json" 2>/dev/null
+
+  [ "$(jq -r '.stop_hook_active // false' <<<"$input" 2>/dev/null)" = "true" ] && return 0
+
+  local cwd root repo text line
+  cwd="$(jq -r '.cwd // empty' <<<"$input" 2>/dev/null)"
+  root="$(git -C "${cwd:-.}" rev-parse --show-toplevel 2>/dev/null)" || root="$cwd"
+  # Repo name from the origin remote (git@host:me/api.git or https://host/me/api
+  # both give "api"); fall back to the folder name.
+  repo="$(git -C "${root:-.}" remote get-url origin 2>/dev/null)"
+  repo="${repo%/}"; repo="${repo%.git}"; repo="${repo##*[/:]}"
+  [ -z "$repo" ] && repo="$(basename "${root:-parley}")"
+
+  if [ "$kind" = notify ]; then
+    text="$(jq -r '.message // empty' <<<"$input" | strip_text)"
+    text="${text%%[,.;:]*}"
+    line="$repo needs you${text:+: $text}"
+  else
+    text="$(jq -r '.last_assistant_message // empty' <<<"$input" 2>/dev/null)"
+    if [ -z "$text" ]; then
+      text="$(transcript_tail "$(jq -r '.transcript_path // empty' <<<"$input")")"
+    fi
+    text="$(printf '%s\n' "$text" | strip_text)"
+    [ -z "$text" ] && return 0
+    line="$repo: $text"
+  fi
+
+  if [ -n "${PARLEY_DRY_RUN:-}" ]; then
+    printf '%s\n' "$line"
+  else
+    say -- "$line"
+  fi
+}
+
+if [ -n "${PARLEY_DRY_RUN:-}" ]; then
+  work
+else
+  (work) </dev/null >/dev/null 2>&1 &
+  disown 2>/dev/null
+fi
+exit 0
