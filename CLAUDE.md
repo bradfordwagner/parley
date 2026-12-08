@@ -12,7 +12,7 @@ parley: spoken summaries for Claude Code sessions, fully local. This repo is at 
 ## Hard constraints
 
 - **Nothing leaves the machine.** No cloud APIs, no telemetry, no remote model endpoints. Refuse cloud-hosted model tags.
-- **Docker for everything except GPU work.** `parleyd` and the forwarder run in Compose. Ollama and Kokoro run natively on the Mac (Docker on macOS has no GPU). Host-side pieces are limited to `parley-hook`, `parley-player`, the `parley` CLI/TUI, and `mpv`.
+- **Docker for everything except GPU work.** `parleyd` and the forwarder run in Compose. The MLX model servers and Kokoro run natively on the Mac (Docker on macOS has no GPU). Host-side pieces are limited to `parley-hook`, `parley-player`, the `parley` CLI/TUI, and `mpv`.
 - **Never block Claude Code.** The hook POSTs and exits in milliseconds; it never calls a model or plays audio.
 - **Read-only threads.** Thread tools may read repo files, run allowlisted git subcommands and search transcripts. No write, shell or network tools.
 - **Keep the repo personal.** No employer names, work machines or work tooling in code, docs, examples or commit messages.
@@ -20,7 +20,7 @@ parley: spoken summaries for Claude Code sessions, fully local. This repo is at 
 ## Stack
 
 - Python 3.12+, managed with `uv`; Textual for the TUI; SQLite for history and threads.
-- Models: `qwen3.5:4b` (summaries, thinking off), `qwen3.5:9b` (threads, thinking on) via native Ollama.
+- Models: Qwen3.5 via native `mlx_lm.server` (one server per model). Default 4B for summaries (thinking off), 9B for threads (thinking on); chosen per Mac, see "Choosing models" in the design doc.
 - Voice: native Kokoro-FastAPI; macOS `say` as fallback. Playback through one `mpv` instance.
 - Config is env vars prefixed `PARLEY_`; the full table is in the design doc.
 
