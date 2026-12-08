@@ -1,0 +1,50 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS is the target platform (BSD sed/awk in the hook); Linux catches
+        # anything that only works by accident on BSD tools.
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: uv sync --locked
+
+      - name: Python tests
+        run: uv run pytest -v
+
+      - name: Hook tests
+        env:
+          HOOK_FAST_MS: "1000"  # shared runners start processes slowly
+        # The macOS runner puts Homebrew bash 5 (and other GNU tools) ahead of
+        # the system ones. Put /bin and /usr/bin first so the hook runs under
+        # the stock /bin/bash 3.2, BSD sed and BSD awk, as it does on a Mac.
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then export PATH="/bin:/usr/bin:$PATH"; fi
+          bash --version | head -1
+          tests/hook_spike_test.sh

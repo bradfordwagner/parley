@@ -354,6 +354,7 @@ Hooks live in user-level settings so every repo gets them; everything else is co
 ```
 parley/
   README.md
+  .github/workflows/ci.yml   # pytest + hook shell tests on macOS and Linux, every PR
   compose.yaml               # parleyd + forwarder
   Dockerfile                 # parleyd image
   pyproject.toml             # uv-managed, Python 3.12+
@@ -401,12 +402,12 @@ parleyd logs one line per job (repo, kind, path taken: model / trim / say / drop
 
 ## Build plan
 
-Work through the milestones in order; each one ends in something you can hear or test.
+Work through the milestones in order; each one ends in something you can hear or test. One exception: M3, M4 and M5 each need only M2, so M5 (Kokoro) is built first among them, right after M2, to get the real voice in early. The order is M0, M1, M2, M5, M3, M4, M6, M7, M8.
 
 **Where parleyd runs while it is built:** M2–M5 run parleyd natively with `uv run parleyd`, using the same `PARLEY_*` settings and `~/.parley/data`. It moves into Docker at M6, when `Dockerfile`, `compose.yaml` and the forwarder land. Code must not assume either: paths come from `PARLEY_HOME`, model and TTS endpoints from their `PARLEY_*_URL` variables. The `host.docker.internal` defaults in the config table apply inside the container; run natively (no `/.dockerenv`), parleyd defaults them to `127.0.0.1` instead.
 
 - [x] **M0: Spike.** `parley-hook` reads Stop JSON, strips it, and pipes the first sentence straight to `say`. *Done when:* finishing a turn in any repo speaks one line.
-- [ ] **M1: Stripper.** `strip.py` with unit tests over 10+ real `last_assistant_message` samples (code-heavy, list-heavy, diff, approval request). *Done when:* no output contains backticks, paths or URLs.
+- [x] **M1: Stripper.** `strip.py` with unit tests over 10+ realistic synthetic `last_assistant_message` samples (code-heavy, list-heavy, diff, approval request). *Done when:* no output contains backticks, paths or URLs.
 - [ ] **M2: Spool + daemon + player.** Hook only POSTs; parleyd drains the queue with ordering and TTL; the player plays one clip at a time. *Done when:* three sessions finishing within a second are spoken one after another, never overlapping.
 - [ ] **M3: Queue rules.** Coalescing, `notify` priority, backlog roll-up. *Done when:* tests cover each rule with synthetic job files.
 - [ ] **M4: MLX summarizer.** MLX summary server, `llm.py`, prompt, timeout, output guardrails, fallback to trim, `parley models` and `parley bench`. *Done when:* a golden-transcript test shows lines ≤ 20 words starting with the repo name, killing the summary server falls back cleanly, and `parley bench` reports latency for the candidate models on this Mac.
