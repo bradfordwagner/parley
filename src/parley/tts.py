@@ -96,7 +96,7 @@ def parse_timings(raw: object) -> list[dict]:
         return []
 
 
-def estimate_timings(text: str, audio_bytes: int, kbps: int = 64) -> list[dict]:
+def estimate_timings(text: str, audio_bytes: int, kbps: int = 128) -> list[dict]:  # Kokoro-FastAPI mp3 is 128 kbps
     """Fallback timings: share the clip's length across words by character count."""
     words = text.split()
     if not words:

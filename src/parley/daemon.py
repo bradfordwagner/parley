@@ -124,7 +124,9 @@ class Daemon:
         self.audio_dir = settings.audio
         self.audio_dir.mkdir(parents=True, exist_ok=True)
         # Synthesis started ahead of time, by job id: the line in flight and the next one.
-        self.synth: dict[str, asyncio.Task[Path | None]] = {}
+        # Each entry keeps the text it was started for, since a stop job's line is read
+        # from its transcript and can change between prefetch and take.
+        self.synth: dict[str, tuple[str, asyncio.Task[Path | None]]] = {}
         self.wake = asyncio.Event()
         self.inflight: Item | None = None
         self.lock = asyncio.Lock()
@@ -141,6 +143,8 @@ class Daemon:
 
     def enqueue(self, body: EnqueueBody) -> Job:
         job = self.spool.add(Job(ts=now_ms(), **body.model_dump()))
+        if self.inflight is not None:
+            self._prefetch_next(self.inflight.job)  # a line queued while one plays is ready when it ends
         self.wake.set()
         return job
 
@@ -171,17 +175,20 @@ class Daemon:
         return path
 
     def _start_synth(self, job: Job, text: str) -> asyncio.Task[Path | None]:
-        task = self.synth.get(job.id)
-        if task is None:
-            task = asyncio.create_task(self._synthesize(job.id, text))
-            self.synth[job.id] = task
+        entry = self.synth.get(job.id)
+        if entry is not None and entry[0] == text:
+            return entry[1]
+        if entry is not None:
+            self._discard_audio(job)  # started for an older version of the line
+        task = asyncio.create_task(self._synthesize(job.id, text))
+        self.synth[job.id] = (text, task)
         return task
 
     def _discard_audio(self, job: Job) -> None:
         """Forget a job's clip: cancel synthesis if running, delete files. Clips that never play don't pile up."""
-        task = self.synth.pop(job.id, None)
-        if task is not None and not task.done():
-            task.cancel()
+        entry = self.synth.pop(job.id, None)
+        if entry is not None and not entry[1].done():
+            entry[1].cancel()
         path = self._audio_path(job.id)
         path.unlink(missing_ok=True)
         path.with_suffix(".json").unlink(missing_ok=True)
@@ -208,6 +215,7 @@ class Daemon:
             if text:
                 return Item(job, text, time.monotonic())
             self.spool.remove(job)
+            self._discard_audio(job)  # a prefetch may have started while it was speakable
             self.log(job, "dropped", "nothing speakable")
 
     async def next_item(self, timeout: float = LONG_POLL_S) -> Item | None:
@@ -218,10 +226,11 @@ class Daemon:
                     item = self._take()
                     if item is not None:
                         cached = self.synth.get(item.job.id)
-                        if cached is not None and cached.done() and not cached.cancelled() and cached.result() is None:
-                            # Prefetch fell back to say earlier; Kokoro may be back by now, so try again.
+                        if cached is not None and cached[1].done() and (cached[1].cancelled() or cached[1].result() is None):
+                            # Prefetch fell back to say (or was cancelled); Kokoro may be back by now, so try again.
                             self.synth.pop(item.job.id)
-                        item.audio = await self._start_synth(item.job, item.text)
+                        # Shielded: a cancelled request must not cancel the shared task and leave it cached.
+                        item.audio = await asyncio.shield(self._start_synth(item.job, item.text))
                         self.inflight = item
                         self._prefetch_next(item.job)
                 if self.inflight is not None:
@@ -260,6 +269,8 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None) -> F
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         yield
+        for _, task in daemon.synth.values():  # don't let pending synthesis hit a closed client
+            task.cancel()
         await daemon.tts.close()
 
     app = FastAPI(title="parleyd", lifespan=lifespan)

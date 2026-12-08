@@ -426,7 +426,7 @@ Work through the milestones in order; each one ends in something you can hear or
 
 - ~~Is 4B fast enough?~~ **Folded into `parley bench`** (see "Choosing models"): each Mac measures its own candidates.
 - ~~Inference runtime~~ **Resolved:** MLX only for the first release; Ollama moves to the Roadmap.
-- ~~Kokoro install~~ **Resolved:** parley runs its own Kokoro-FastAPI in `~/.parley/kokoro` on port 8890, never another tool's instance. Speech via `/v1/audio/speech`, timings via `/dev/captioned_speech`.
+- ~~Kokoro install~~ **Resolved:** parley runs its own Kokoro-FastAPI in `~/.parley/kokoro` on port 8890, never another tool's instance. parleyd uses `/dev/captioned_speech`, which returns the mp3 and word timings together.
 - ~~Should `notify` interrupt a line being spoken?~~ **Resolved:** no. It waits for the current line, then jumps ahead of queued `stop` lines.
 - ~~Per-repo voices?~~ **Resolved:** keep the repo-name prefix; per-repo voices moved to the Roadmap.
 - ~~Notification matcher values~~ **Resolved:** a captured payload confirmed `notification_type: "permission_prompt"` (message "Claude needs your permission"). `elicitation_dialog` stays in the matcher; if the value is wrong it simply never matches.
