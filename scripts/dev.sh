@@ -8,6 +8,7 @@
 #   scripts/dev.sh kokoro    run only Kokoro in this terminal (to test the say fallback, Ctrl-C it)
 #   scripts/dev.sh kokoro-bench [DEVICE...]   time Kokoro per device (default: mps cpu) to pick PARLEY_KOKORO_DEVICE
 #   scripts/dev.sh say TEXT  queue a line as if a session had finished (needs `run`)
+#   scripts/dev.sh burst     queue three sessions finishing at once (api, web, dotfiles)
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
@@ -207,6 +208,18 @@ case "${1:-}" in
     echo "parley running: finish a Claude Code turn to hear it. Ctrl-C to stop."
     wait
     ;;
+  burst)
+    need jq; need curl
+    pids=()
+    for r in api web dotfiles; do
+      jq -n --arg r "$r" '{session: $r, repo: $r, kind: "stop", text: ("## Done\nThe " + $r + " tests pass in `pytest`.")}' |
+        curl -s -f -m 2 -X POST "http://127.0.0.1:${PARLEY_PORT:-7777}/enqueue" -H 'Content-Type: application/json' --data-binary @- -o /dev/null &
+      pids+=($!)
+    done
+    failed=0
+    for p in "${pids[@]}"; do wait "$p" || failed=1; done
+    if [ "$failed" = 0 ]; then echo "queued api, web, dotfiles"; else echo "parleyd is not running (scripts/dev.sh run)" >&2; exit 1; fi
+    ;;
   say)
     shift
     need jq; need curl
@@ -215,7 +228,7 @@ case "${1:-}" in
       echo "queued" || { echo "parleyd is not running (scripts/dev.sh run)" >&2; exit 1; }
     ;;
   *)
-    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac
