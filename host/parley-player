@@ -2,9 +2,10 @@
 # parley-player: the one voice on the host. Long-polls parleyd for the next line,
 # speaks it, reports back, repeats. One loop means lines never overlap.
 #
-# M2: every line is spoken with macOS `say` (system voice). From M5 the item
-# carries an audio_url and this plays it through a single mpv instance instead,
-# falling back to `say` when the URL is empty.
+# Each item carries the sentence and, when Kokoro is up, an audio_url. The clip is
+# played with mpv, one at a time; with no clip (Kokoro down) or if mpv fails, the
+# sentence is spoken with macOS `say` instead. One long-lived mpv with an IPC
+# socket, for replay seeking, arrives with the TUI in M7.
 #
 # Env:
 #   PARLEY_PORT   parleyd port (default 7777)
@@ -13,10 +14,26 @@ set -u
 
 url="http://127.0.0.1:${PARLEY_PORT:-7777}"
 idle=0
+# No EXIT trap on purpose: with a trap, bash waits for the 25 s long-poll to end
+# before it can exit on SIGTERM. Each clip is removed right after it plays instead.
+play_clip() { # audio_url -> 0 if played
+  command -v mpv >/dev/null || return 1
+  local clip rc
+  clip="$(mktemp "${TMPDIR:-/tmp}/parley-clip.XXXXXX")" || return 1
+  if curl -s -f -m 10 -o "$clip" "$url$1"; then
+    mpv --no-video --no-terminal --really-quiet "$clip" </dev/null
+    rc=$?
+  else
+    rc=1
+  fi
+  rm -f "$clip"
+  return "$rc"
+}
 
 while true; do
-  # Long-poll: parleyd holds the request up to 25 s, then answers 204 if idle.
-  resp="$(curl -s -m 35 -w '\n%{http_code}' "$url/next?wait=25")" || resp=$'\n000'
+  # Long-poll: parleyd holds the request up to 25 s, then answers 204 if idle. It may
+  # then spend up to ~16 s synthesizing the line (Kokoro timeout), hence -m 45.
+  resp="$(curl -s -m 45 -w '\n%{http_code}' "$url/next?wait=25")" || resp=$'\n000'
   code="${resp##*$'\n'}"
   body="${resp%$'\n'*}"
 
@@ -33,6 +50,7 @@ while true; do
 
   id="$(jq -r '.id // empty' <<<"$body")"
   text="$(jq -r '.text // empty' <<<"$body")"
+  audio_url="$(jq -r '.audio_url // empty' <<<"$body")"
   if [ -z "$id" ]; then
     # 200 without a usable item (not parleyd on this port?): back off, don't spin.
     idle=$((idle < 10 ? idle + 1 : 10))
@@ -40,7 +58,13 @@ while true; do
     continue
   fi
 
-  if [ -n "$text" ] && say -- "$text"; then status=say; else status=failed; fi
+  if [ -n "$audio_url" ] && play_clip "$audio_url"; then
+    status=ok
+  elif [ -n "$text" ] && say -- "$text"; then
+    status=say
+  else
+    status=failed
+  fi
 
   curl -s -m 5 -o /dev/null -X POST "$url/played/$id" \
     -H 'Content-Type: application/json' -d "{\"status\":\"$status\"}"

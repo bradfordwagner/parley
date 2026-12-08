@@ -7,6 +7,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+def _float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    return float(raw) if raw else default
+
+
+def _in_container() -> bool:
+    return Path("/.dockerenv").exists()
+
+
 def _int(name: str, default: int) -> int:
     raw = os.environ.get(name, "").strip()
     return int(raw) if raw else default
@@ -18,6 +27,9 @@ class Settings:
     port: int
     ttl: int
     notify_ttl: int
+    tts_url: str = ""
+    voice: str = "af_heart"
+    voice_speed: float = 1.0
 
     @property
     def data(self) -> Path:
@@ -30,9 +42,19 @@ class Settings:
     @classmethod
     def from_env(cls) -> "Settings":
         home = Path(os.environ.get("PARLEY_HOME") or "~/.parley").expanduser()
+        # Inside the container the host is host.docker.internal; run natively it is 127.0.0.1.
+        host = "host.docker.internal" if _in_container() else "127.0.0.1"
+        kokoro_port = _int("PARLEY_KOKORO_PORT", 8890)
         return cls(
             home=home,
             port=_int("PARLEY_PORT", 7777),
             ttl=_int("PARLEY_TTL", 90),
             notify_ttl=_int("PARLEY_NOTIFY_TTL", 600),
+            tts_url=(os.environ.get("PARLEY_TTS_URL") or f"http://{host}:{kokoro_port}").rstrip("/"),
+            voice=os.environ.get("PARLEY_VOICE") or "af_heart",
+            voice_speed=_float("PARLEY_VOICE_SPEED", 1.0),
         )
+
+    @property
+    def audio(self) -> Path:
+        return self.data / "audio"

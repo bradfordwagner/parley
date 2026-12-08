@@ -3,13 +3,48 @@
 #
 #   scripts/dev.sh hooks     add parley's Claude Code hooks (points at this checkout)
 #   scripts/dev.sh unhooks   remove them again
-#   scripts/dev.sh run       run parleyd and the player in this terminal; Ctrl-C stops both
+#   scripts/dev.sh kokoro-install   install parley's own Kokoro into ~/.parley/kokoro (once; ~1.3 GB)
+#   scripts/dev.sh run       run Kokoro (if installed), parleyd and the player; Ctrl-C stops all
+#   scripts/dev.sh kokoro    run only Kokoro in this terminal (to test the say fallback, Ctrl-C it)
+#   scripts/dev.sh kokoro-bench [DEVICE...]   time Kokoro per device (default: mps cpu) to pick PARLEY_KOKORO_DEVICE
 #   scripts/dev.sh say TEXT  queue a line as if a session had finished (needs `run`)
+#   scripts/dev.sh burst     queue three sessions finishing at once (api, web, dotfiles)
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 settings="$HOME/.claude/settings.json"
 hook="$repo/host/parley-hook"
+
+parley_home="${PARLEY_HOME:-$HOME/.parley}"
+kokoro_dir="$parley_home/kokoro"
+kokoro_tag="v0.10.0"   # Kokoro-FastAPI release, pinned; bump deliberately
+kokoro_port="${PARLEY_KOKORO_PORT:-8890}"
+kokoro_health="http://127.0.0.1:$kokoro_port/health"
+# Where Kokoro runs, in PyTorch's device names: mps (Apple Silicon GPU, the default),
+# cpu, cuda (NVIDIA) or rocm (AMD). See "Where Kokoro runs" in the README.
+kokoro_device="${PARLEY_KOKORO_DEVICE:-mps}"
+torch_device="$kokoro_device"
+case "$kokoro_device" in
+  mps | cpu) kokoro_extra=cpu ;;   # macOS PyTorch wheels include the Apple GPU (MPS) backend
+  cuda) kokoro_extra=gpu ;;        # Linux + NVIDIA: CUDA build of PyTorch
+  rocm) kokoro_extra=rocm; torch_device=cuda ;;  # Linux + AMD: ROCm build; PyTorch names ROCm GPUs "cuda"
+  *) kokoro_extra= ;;   # rejected by need_device, only by the commands that start or install Kokoro
+esac
+need_device() {
+  [ -n "$kokoro_extra" ] || { echo "PARLEY_KOKORO_DEVICE must be mps, cpu, cuda or rocm (got: $kokoro_device)" >&2; exit 2; }
+}
+
+# Run parley's Kokoro in the foreground (upstream's start-gpu_mac.sh settings, bound
+# to 127.0.0.1 on parley's port, device from PARLEY_KOKORO_DEVICE).
+run_kokoro() {
+  [ -x "$kokoro_dir/.venv/bin/python" ] || { echo "Kokoro is not installed: scripts/dev.sh kokoro-install" >&2; return 1; }
+  cd "$kokoro_dir"
+  local gpu=true; [ "$kokoro_device" = cpu ] && gpu=false
+  USE_GPU=$gpu DEVICE_TYPE="$torch_device" PYTORCH_ENABLE_MPS_FALLBACK=1 \
+    PYTHONPATH="$kokoro_dir:$kokoro_dir/api" MODEL_DIR=src/models VOICES_DIR=src/voices/v1_0 \
+    WEB_PLAYER_PATH="$kokoro_dir/web" \
+    exec "$kokoro_dir/.venv/bin/python" -m uvicorn api.src.main:app --host 127.0.0.1 --port "$kokoro_port" --log-level warning
+}
 
 need() { command -v "$1" >/dev/null || { echo "missing: $1 (see README, Requirements)" >&2; exit 1; }; }
 
@@ -51,8 +86,95 @@ case "${1:-}" in
     install_settings
     echo "parley hooks removed from $settings (backup: $settings.bak-parley)"
     ;;
+  kokoro-install)
+    need_device; need git; need uv
+    command -v espeak-ng >/dev/null || { echo "missing: espeak-ng (brew install espeak-ng)" >&2; exit 1; }
+    if [ -d "$kokoro_dir/.git" ]; then
+      git -C "$kokoro_dir" fetch -q --depth 1 origin tag "$kokoro_tag"
+      git -C "$kokoro_dir" -c advice.detachedHead=false checkout -q "$kokoro_tag"
+    else
+      mkdir -p "$parley_home"
+      git -c advice.detachedHead=false clone -q --depth 1 --branch "$kokoro_tag" \
+        https://github.com/remsky/Kokoro-FastAPI.git "$kokoro_dir"
+    fi
+    cd "$kokoro_dir"
+    echo "Installing Kokoro-FastAPI $kokoro_tag into $kokoro_dir for $kokoro_device (PyTorch + model, ~1.3 GB on a Mac)..."
+    uv sync -q --frozen --extra "$kokoro_extra"   # PyTorch build for PARLEY_KOKORO_DEVICE
+    uv run --no-sync python docker/scripts/download_model.py --output api/src/models/v1_0
+    echo "Kokoro installed. Start it with: scripts/dev.sh run   (or scripts/dev.sh kokoro)"
+    ;;
+  kokoro-bench)
+    shift
+    need curl; need perl
+    [ -x "$kokoro_dir/.venv/bin/python" ] || { echo "Kokoro is not installed: scripts/dev.sh kokoro-install" >&2; exit 1; }
+    devices=("$@"); [ ${#devices[@]} -gt 0 ] || devices=(mps cpu)
+    rounds="${PARLEY_BENCH_ROUNDS:-3}"
+    sentences=(
+      "api: all forty two tests pass and the branch is ready for review."
+      "web: I need your approval to run the database migration before I continue."
+      "dotfiles: fixed the off by one in the pager."
+      "parley: deployed to staging and the smoke tests are green, then promoting tomorrow."
+    )
+    bench_port=$((kokoro_port + 7))   # never the Kokoro parley is using
+    if curl -s -f -m 1 "http://127.0.0.1:$bench_port/health" >/dev/null; then
+      echo "port $bench_port already answers (a Kokoro left from an earlier bench?); stop it first" >&2; exit 1
+    fi
+    kpid=
+    # Stop the temporary Kokoro however the bench ends (error, Ctrl-C), so none is left behind.
+    trap '[ -z "$kpid" ] || kill "$kpid" 2>/dev/null || true' EXIT
+    trap 'exit 130' INT TERM
+    now() { perl -MTime::HiRes=time -e 'printf "%.2f", time'; }
+    echo "Timing Kokoro on: ${devices[*]}  ($rounds rounds x ${#sentences[@]} sentences each, after one warm-up)"
+    echo "Close or note GPU-heavy apps first: they slow mps/cuda/rocm a lot and the result reflects them."
+    echo
+    printf '%-6s %8s %8s %8s %8s\n' device start median best worst
+    best_dev=""; best_med=""
+    for dev in "${devices[@]}"; do
+      case "$dev" in mps | cpu | cuda | rocm) ;; *) echo "skip $dev: must be mps, cpu, cuda or rocm" >&2; continue ;; esac
+      t0=$(now)
+      ( kokoro_device=$dev; torch_device=$dev; [ "$dev" = rocm ] && torch_device=cuda
+        kokoro_port=$bench_port; run_kokoro ) >/dev/null 2>&1 &
+      kpid=$!
+      ok=
+      for _ in $(seq 300); do
+        kill -0 $kpid 2>/dev/null || break
+        curl -s -f -m 1 "http://127.0.0.1:$bench_port/health" >/dev/null && { ok=1; break; }
+        sleep 0.2
+      done
+      if [ -z "$ok" ]; then
+        printf '%-6s %8s   (did not start: is PyTorch installed for %s? see README)\n' "$dev" "-" "$dev"
+        kill $kpid 2>/dev/null; wait $kpid 2>/dev/null || true; kpid=; continue
+      fi
+      start=$(perl -e 'printf "%.2f", $ARGV[0] - $ARGV[1]' "$(now)" "$t0")
+      req() {
+        curl -s -o /dev/null -w '%{time_total}' "http://127.0.0.1:$bench_port/dev/captioned_speech" \
+          -H 'Content-Type: application/json' \
+          -d "{\"model\":\"kokoro\",\"voice\":\"${PARLEY_VOICE:-af_heart}\",\"input\":\"$1\",\"response_format\":\"mp3\",\"stream\":false}"
+      }
+      req "warm up" >/dev/null
+      times=()
+      for _ in $(seq "$rounds"); do for line in "${sentences[@]}"; do times+=("$(req "$line")"); done; done
+      kill $kpid 2>/dev/null; wait $kpid 2>/dev/null || true; kpid=
+      read -r med lo hi < <(printf '%s\n' "${times[@]}" | sort -n | awk '{a[NR]=$1} END {print a[int((NR+1)/2)], a[1], a[NR]}')
+      printf '%-6s %7.1fs %7.2fs %7.2fs %7.2fs\n' "$dev" "$start" "$med" "$lo" "$hi"
+      if [ -z "$best_med" ] || awk -v a="$med" -v b="$best_med" 'BEGIN{exit !(a<b)}'; then best_dev=$dev; best_med=$med; fi
+    done
+    echo
+    if [ -n "$best_dev" ]; then
+      echo "Fastest typical time (median): $best_dev. To use it:  export PARLEY_KOKORO_DEVICE=$best_dev"
+      echo "A worst time far above the median means the device is shared or busy; cpu is the steady choice then."
+    fi
+    ;;
+  kokoro)
+    need_device
+    if curl -s -f -m 1 "$kokoro_health" >/dev/null; then
+      echo "Kokoro is already running on port $kokoro_port" >&2; exit 1
+    fi
+    echo "Kokoro starting on 127.0.0.1:$kokoro_port ($kokoro_device; first start loads the model, ~10-30 s). Ctrl-C to stop."
+    run_kokoro
+    ;;
   run)
-    need uv; need jq; need curl
+    need_device; need uv; need jq; need curl
     cd "$repo"
     uv sync -q
     # Stop everything this script started (parleyd, the player, its curl) on exit.
@@ -63,6 +185,15 @@ case "${1:-}" in
     if curl -s -f -m 1 "$health" >/dev/null; then
       echo "parleyd is already running on port ${PARLEY_PORT:-7777}; stop that one first" >&2
       exit 1
+    fi
+    if curl -s -f -m 1 "$kokoro_health" >/dev/null; then
+      echo "Kokoro already running on port $kokoro_port; using it"
+    elif [ -x "$kokoro_dir/.venv/bin/python" ]; then
+      mkdir -p "$parley_home/logs"
+      (run_kokoro) >>"$parley_home/logs/kokoro.log" 2>&1 &
+      echo "Kokoro starting on port $kokoro_port ($kokoro_device; log: $parley_home/logs/kokoro.log); lines use say until it is ready"
+    else
+      echo "Kokoro not installed (scripts/dev.sh kokoro-install); lines use say"
     fi
     "$repo/.venv/bin/parleyd" &
     parleyd_pid=$!
@@ -77,6 +208,18 @@ case "${1:-}" in
     echo "parley running: finish a Claude Code turn to hear it. Ctrl-C to stop."
     wait
     ;;
+  burst)
+    need jq; need curl
+    pids=()
+    for r in api web dotfiles; do
+      jq -n --arg r "$r" '{session: $r, repo: $r, kind: "stop", text: ("## Done\nThe " + $r + " tests pass in `pytest`.")}' |
+        curl -s -f -m 2 -X POST "http://127.0.0.1:${PARLEY_PORT:-7777}/enqueue" -H 'Content-Type: application/json' --data-binary @- -o /dev/null &
+      pids+=($!)
+    done
+    failed=0
+    for p in "${pids[@]}"; do wait "$p" || failed=1; done
+    if [ "$failed" = 0 ]; then echo "queued api, web, dotfiles"; else echo "parleyd is not running (scripts/dev.sh run)" >&2; exit 1; fi
+    ;;
   say)
     shift
     need jq; need curl
@@ -85,7 +228,7 @@ case "${1:-}" in
       echo "queued" || { echo "parleyd is not running (scripts/dev.sh run)" >&2; exit 1; }
     ;;
   *)
-    sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac

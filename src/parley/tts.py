@@ -1,0 +1,111 @@
+"""Kokoro TTS client: one sentence in, an mp3 plus word timings out.
+
+Uses Kokoro-FastAPI's /dev/captioned_speech (OpenAI-style speech with word
+timestamps). When Kokoro is unreachable the client says so quickly and stays
+"down" for a short while, so a stopped Kokoro costs one timeout, not one per line.
+"""
+
+from __future__ import annotations
+
+import base64
+import time
+from dataclasses import dataclass
+
+import httpx
+
+TIMEOUT_S = 15.0       # synthesis of one sentence; MPS warm-up can take a few seconds
+CONNECT_TIMEOUT_S = 1.0
+DOWN_FOR_S = 15.0      # after a failure, skip Kokoro for this long, then try again
+
+
+@dataclass
+class Speech:
+    audio: bytes                      # mp3
+    timings: list[dict]               # [{"word", "start", "end"}], seconds
+
+
+class TTSError(Exception):
+    def __init__(self, message: str, skipped: bool = False):
+        super().__init__(message)
+        self.skipped = skipped  # True when Kokoro wasn't even tried because it is marked down
+
+
+class Kokoro:
+    def __init__(self, url: str, voice: str = "af_heart", speed: float = 1.0):
+        self.url = url.rstrip("/")
+        self.voice = voice
+        self.speed = speed
+        self._down_until = 0.0
+        self._client = httpx.AsyncClient(timeout=httpx.Timeout(TIMEOUT_S, connect=CONNECT_TIMEOUT_S))
+
+    @property
+    def down(self) -> bool:
+        return time.monotonic() < self._down_until
+
+    async def ping(self) -> bool:
+        """True if Kokoro answers its /health right now (short timeout; for /health only)."""
+        try:
+            r = await self._client.get(f"{self.url}/health", timeout=0.5)
+            return r.status_code == 200
+        except httpx.HTTPError:
+            return False
+
+    async def close(self) -> None:
+        await self._client.aclose()
+
+    async def speak(self, text: str) -> Speech:
+        """Synthesize text; raises TTSError if Kokoro is down, slow or returns junk."""
+        if self.down:
+            raise TTSError("kokoro marked down", skipped=True)
+        try:
+            r = await self._client.post(
+                f"{self.url}/dev/captioned_speech",
+                json={
+                    "model": "kokoro",
+                    "input": text,
+                    "voice": self.voice,
+                    "speed": self.speed,
+                    "response_format": "mp3",
+                    "stream": False,
+                },
+            )
+            r.raise_for_status()
+            data = r.json()
+            audio = base64.b64decode(data["audio"])
+            if not audio:
+                raise ValueError("empty audio")
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            self._down_until = time.monotonic() + DOWN_FOR_S
+            raise TTSError(f"{type(exc).__name__}: {exc}") from exc
+        self._down_until = 0.0
+        timings = parse_timings(data.get("timestamps") if isinstance(data, dict) else None)
+        return Speech(audio=audio, timings=timings or estimate_timings(text, len(audio)))
+
+
+def parse_timings(raw: object) -> list[dict]:
+    """Kokoro's word timestamps; [] if missing or malformed (the caller then estimates them)."""
+    if not isinstance(raw, list):
+        return []
+    try:
+        return [
+            {"word": t["word"], "start": float(t["start_time"]), "end": float(t["end_time"])}
+            for t in raw
+            if isinstance(t, dict) and "word" in t
+        ]
+    except (KeyError, TypeError, ValueError):
+        return []
+
+
+def estimate_timings(text: str, audio_bytes: int, kbps: int = 128) -> list[dict]:  # Kokoro-FastAPI mp3 is 128 kbps
+    """Fallback timings: share the clip's length across words by character count."""
+    words = text.split()
+    if not words:
+        return []
+    duration = audio_bytes * 8 / (kbps * 1000)
+    total = sum(len(w) for w in words)
+    out, t = [], 0.0
+    for w in words:
+        d = duration * len(w) / total
+        out.append({"word": w, "start": round(t, 3), "end": round(t + d, 3)})
+        t += d
+    return out

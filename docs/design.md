@@ -31,7 +31,7 @@ flowchart TD
     R["Queue rules<br/>TTL, newest per session, notify first"]
     O["Summarizer: native MLX, Qwen3.5-4B<br/>strip code and paths, one sentence<br/>starting with the repo name"]
     F["Fallback: plain trim<br/>first sentence of the stripped text"]
-    K["Kokoro TTS (native, GPU)<br/>sentence to audio + word timings"]
+    K["Kokoro TTS (native)<br/>sentence to audio + word timings"]
     P["parley-player (host, launchd)<br/>single mpv instance plays clips in turn"]
     V["Voice in: Handy (Parakeet)<br/>dictation typed into Claude Code"]
 
@@ -56,13 +56,13 @@ Everything except the GPU workloads ships as one Docker Compose project. On the 
 | `parleyd` | Docker image built from this repo | HTTP API (`/enqueue`, `/next`, `/played`, `/health`, control, history and thread endpoints below). Spool, SQLite and audio in `~/.parley/data`, bind-mounted read-write. |
 | MLX summary server | `mlx_lm.server` on the host, launchd | Serves the summary model on port 8891 (`PARLEY_SUMMARY_PORT`). Installed in a uv venv at `~/.parley/mlx` with a pinned `mlx-lm` version. |
 | MLX thread server | `mlx_lm.server` on the host, launchd | Serves the thread model on port 8892 (`PARLEY_THREAD_PORT`). A separate process because one `mlx_lm.server` keeps only one model loaded; asking it for another model unloads the first. |
-| Kokoro | parley's own native Kokoro-FastAPI on the host | Checked out at a pinned release tag in `~/.parley/kokoro`, run by its own launchd agent on port 8890 (`PARLEY_KOKORO_PORT`) with the PyTorch Apple GPU (MPS) backend. Separate from any other local Kokoro (VoiceMode uses 8880). Speech via `/v1/audio/speech`; word timings via `/dev/captioned_speech`. |
+| Kokoro | parley's own native Kokoro-FastAPI on the host | Checked out at a pinned release tag in `~/.parley/kokoro`, run by its own launchd agent on port 8890 (`PARLEY_KOKORO_PORT`) on the Apple Silicon GPU by default (`PARLEY_KOKORO_DEVICE=mps`). Measured on an M1 Max with Kokoro-FastAPI v0.10.0, 12 sentences per run: with the GPU otherwise idle, `mps` took 0.35 s per sentence (median) against 0.61 s on `cpu`, but varied more (up to 1.4 s); with other GPU-heavy apps open, `mps` slowed to 1.6–2.6 s while `cpu` stayed near 0.6 s. Both start in about 7 s. `cpu` is the steady choice on a busy GPU; `cuda` and `rocm` are for Linux machines with NVIDIA or AMD GPUs. `scripts/dev.sh kokoro-bench` times the devices on the user's own machine and recommends one. Separate from any other local Kokoro (VoiceMode uses 8880). parleyd uses `/dev/captioned_speech`, which returns the mp3 and word timings together. Installed by `scripts/dev.sh kokoro-install` until M6. |
 | forwarder | `socat` sidecar in Compose, one process per port | The only bridge between parleyd's internal network and the host, in both directions: inbound, it publishes `127.0.0.1:${PARLEY_PORT}` to parleyd (an internal network can't publish ports itself); outbound, it passes only the two MLX ports and the Kokoro port to `host.docker.internal`. parleyd sits on the internal network only. |
 
 **Why two host scripts remain**
 
 - **Hook (`parley-hook`)**: Claude Code runs hooks on the host, so the hook is a few lines of shell that `curl -m 0.5` POSTs the hook JSON to `localhost:<port>/enqueue` and exits. If the stack is down, the POST fails silently.
-- **Player (`parley-player`)**: Docker Desktop containers on macOS can't reach the Mac's speakers, so a small launchd-run loop long-polls `GET /next`, fetches the audio, plays it through a single `mpv` instance with an IPC socket, and reports back with `POST /played/{id}`. One player loop means one voice. See "Player protocol" below.
+- **Player (`parley-player`)**: Docker Desktop containers on macOS can't reach the Mac's speakers, so a small launchd-run loop long-polls `GET /next`, fetches the clip, plays it with `mpv` (one clip at a time), and reports back with `POST /played/{id}`. With no clip, or if `mpv` fails, it speaks the sentence with `say`. The single long-lived `mpv` with an IPC socket, needed for replay seeking, arrives with the TUI in M7. One player loop means one voice. See "Player protocol" below.
 
 **Why MLX and Kokoro sit outside Docker:** Docker on macOS has no GPU access, so both would fall back to the CPU in a container. Running them natively keeps the gap between a session finishing and hearing it short. The boundary stays clean: `parleyd` only knows `PARLEY_SUMMARY_URL`, `PARLEY_THREAD_URL` and `PARLEY_TTS_URL`, and talks to the model servers through the OpenAI-style `/v1/chat/completions` API, so another runtime can be added later without touching the rest of parleyd (see Roadmap).
 
@@ -136,8 +136,10 @@ Only two writes fall outside it, because other tools fix the location: the hook 
 
 **Kokoro TTS**
 
-- Call its OpenAI-style speech endpoint with the sentence and a fixed voice; request word timestamps too (used by the replay TUI).
-- Fallback: macOS `say` from the player when parleyd reports TTS is down.
+- `POST /dev/captioned_speech` with the sentence, `PARLEY_VOICE`, `PARLEY_VOICE_SPEED` and `response_format: mp3`; the reply carries the base64 mp3 and word timestamps (used by the replay TUI). If timestamps are missing, they are estimated from each word's share of the characters.
+- parleyd synthesizes a line when it reaches the front of the queue, and starts the line after it while the current one plays, so lines follow each other without a gap.
+- Clips live in `~/.parley/data/audio/<id>.mp3` with `<id>.json` (sentence and timings). A clip is kept only when it played (`ok`); clips for lines that expire, fail or fall back to `say` are deleted at once. Played clips are pruned with history (`PARLEY_HISTORY_DAYS`).
+- Fallback: when Kokoro is unreachable, slow (15 s) or returns junk, the item goes out with no `audio_url` and the player uses macOS `say` (the system voice). parleyd then skips Kokoro for 15 s before trying again, so a stopped Kokoro costs one failed call, not one per line. `GET /health` reports `"tts": "up" | "down"` by asking Kokoro's own `/health` at that moment (0.5 s timeout).
 
 **Player protocol**
 
@@ -342,8 +344,10 @@ Hooks live in user-level settings so every repo gets them; everything else is co
 | `PARLEY_THREAD_URL` | `http://host.docker.internal:${PARLEY_THREAD_PORT}` | Thread endpoint |
 | `PARLEY_SUMMARY_TIMEOUT` | `4` | Seconds before falling back to plain trim |
 | `PARLEY_KOKORO_PORT` | `8890` | Port parley's own Kokoro listens on; the launchd agent, forwarder and `PARLEY_TTS_URL` all follow it |
-| `PARLEY_TTS_URL` | `http://host.docker.internal:${PARLEY_KOKORO_PORT}` | parley's own Kokoro-FastAPI |
+| `PARLEY_TTS_URL` | `http://host.docker.internal:${PARLEY_KOKORO_PORT}` (`http://127.0.0.1:${PARLEY_KOKORO_PORT}` when parleyd runs outside a container, as with `scripts/dev.sh run`) | parley's own Kokoro-FastAPI |
 | `PARLEY_VOICE` | `af_heart` | Kokoro voice; fixed so every session sounds the same |
+| `PARLEY_VOICE_SPEED` | `1.0` | Kokoro speaking speed |
+| `PARLEY_KOKORO_DEVICE` | `mps` | Where Kokoro runs: `mps` (Apple Silicon GPU), `cpu`, `cuda` (NVIDIA) or `rocm` (AMD). Set it before `kokoro-install` too, which installs the matching PyTorch build |
 | `PARLEY_HISTORY_DAYS` | `7` | History retention |
 | `PARLEY_THREAD_DAYS` | `30` | Thread retention |
 | `PARLEY_THREAD_SEED_TOKENS` | `16000` | Seed cap for threads |
@@ -380,7 +384,7 @@ parley/
     com.parley.mlx-summary.plist  # launchd agent: MLX summary server
     com.parley.mlx-thread.plist   # launchd agent: MLX thread server
   scripts/install-host.sh    # host setup: MLX, Kokoro, models, hooks
-  scripts/dev.sh             # until M6: add/remove hooks, run parleyd + player in a terminal
+  scripts/dev.sh             # until M6: hooks, Kokoro install/benchmark, run parleyd + player in a terminal
   tests/                     # unit tests + golden transcripts (synthetic or scrubbed, never real work)
   docs/design.md             # this file
 ```
@@ -395,7 +399,7 @@ Every failure ends in either a plainer voice line or silence, never a blocked Cl
 | Summary server down or slow | Connection error or summary timeout | Speak the stripper's first sentence, prefixed with the repo name |
 | Model rambles or leaks code | Output > 25 words or contains a path/backtick | Re-strip; if still bad, use the plain-trim line |
 | Kokoro down | HTTP error / timeout | Player speaks the sentence with macOS `say` |
-| Audio device busy or muted | `mpv` non-zero exit | Log and drop the job; never retry forever |
+| Audio device busy or muted | `mpv` non-zero exit | Speak the sentence with `say`; if that fails too, report `failed` and drop the job; never retry forever |
 | Burst of finishing sessions | Backlog over cap | One roll-up line naming the repos |
 | Hook loop | `stop_hook_active` true | Hook exits 0 without enqueueing |
 | Corrupt job file | JSON parse error | Move to `bad/`, continue |
@@ -413,7 +417,7 @@ Work through the milestones in order; each one ends in something you can hear or
 - [x] **M2: Spool + daemon + player.** Hook only POSTs; parleyd drains the queue with ordering and TTL; the player plays one clip at a time. *Done when:* three sessions finishing within a second are spoken one after another, never overlapping.
 - [ ] **M3: Queue rules.** Coalescing, `notify` priority, backlog roll-up. *Done when:* tests cover each rule with synthetic job files.
 - [ ] **M4: MLX summarizer.** MLX summary server, `llm.py`, prompt, timeout, output guardrails, fallback to trim, `parley models` and `parley bench`. *Done when:* a golden-transcript test shows lines ≤ 20 words starting with the repo name, killing the summary server falls back cleanly, and `parley bench` reports latency for the candidate models on this Mac.
-- [ ] **M5: Kokoro voice.** TTS client with word timings, `say` fallback. *Done when:* stopping Kokoro switches to `say` with no lost jobs.
+- [x] **M5: Kokoro voice.** TTS client with word timings, `say` fallback. *Done when:* stopping Kokoro switches to `say` with no lost jobs.
 - [ ] **M6: Install + control.** `compose.yaml`, `install-host.sh`, launchd plist, `parley` CLI (start, stop, restart, status, mute, flush, say). *Done when:* a fresh login starts everything, `parley mute` silences it, `parley stop` brings every piece down and `parley status` shows it, and `parley start` brings it all back healthy.
 - [ ] **M7: History and replay TUI.** History records, timings, endpoints, `mpv` control, `parley tui`. *Done when:* you can pick yesterday's line, scrub it, click a word to jump there, and open the full message.
 - [ ] **M8: Deep-dive threads.** Seed builder, read-only tool loop, thread store, egress lockdown, TUI thread pane. *Done when:* pressing `t` on a played line opens a thread that answers from the repo and transcript, and a packet capture shows no traffic leaving the Mac.
@@ -422,7 +426,7 @@ Work through the milestones in order; each one ends in something you can hear or
 
 - ~~Is 4B fast enough?~~ **Folded into `parley bench`** (see "Choosing models"): each Mac measures its own candidates.
 - ~~Inference runtime~~ **Resolved:** MLX only for the first release; Ollama moves to the Roadmap.
-- ~~Kokoro install~~ **Resolved:** parley runs its own Kokoro-FastAPI in `~/.parley/kokoro` on port 8890, never another tool's instance. Speech via `/v1/audio/speech`, timings via `/dev/captioned_speech`.
+- ~~Kokoro install~~ **Resolved:** parley runs its own Kokoro-FastAPI in `~/.parley/kokoro` on port 8890, never another tool's instance. parleyd uses `/dev/captioned_speech`, which returns the mp3 and word timings together.
 - ~~Should `notify` interrupt a line being spoken?~~ **Resolved:** no. It waits for the current line, then jumps ahead of queued `stop` lines.
 - ~~Per-repo voices?~~ **Resolved:** keep the repo-name prefix; per-repo voices moved to the Roadmap.
 - ~~Notification matcher values~~ **Resolved:** a captured payload confirmed `notification_type: "permission_prompt"` (message "Claude needs your permission"). `elicitation_dialog` stays in the matcher; if the value is wrong it simply never matches.

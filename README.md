@@ -43,22 +43,73 @@ Until M6 ships the real installer, parley runs from this checkout in a terminal.
 
    New Claude Code sessions pick the hooks up; restart any that are already open.
 
-3. Start parleyd and the player, and leave this terminal open (Ctrl-C stops both):
+3. Install parley's own Kokoro voice into `~/.parley/kokoro` (once; downloads PyTorch and the model, about 1.3 GB, a couple of minutes). Skip it and lines use the macOS voice:
+
+   ```sh
+   scripts/dev.sh kokoro-install
+   ```
+
+4. Start Kokoro, parleyd and the player, and leave this terminal open (Ctrl-C stops all three):
 
    ```sh
    scripts/dev.sh run
    ```
 
-4. Check it from a second terminal, then finish a turn in any Claude Code session:
+5. Check it from a second terminal, then finish a turn in any Claude Code session:
 
    ```sh
    scripts/dev.sh say "parley is working"
+   scripts/dev.sh burst      # three sessions finishing at once: spoken one after another
    ```
 
-Lines are spoken with the macOS system voice for now (System Settings → Accessibility → Spoken Content; the Premium voices are free downloads). Kokoro replaces it in M5.
+Lines are spoken by Kokoro (`af_heart`). Kokoro takes 10–30 s to load; until then, or whenever it is down, lines use the macOS system voice (System Settings → Accessibility → Spoken Content; the Premium voices are free downloads). Kokoro's log is in `~/.parley/logs/kokoro.log`. To hear the fallback, run Kokoro on its own with `scripts/dev.sh kokoro` before `run`, then Ctrl-C it.
 
 To remove the hooks: `scripts/dev.sh unhooks`.
 
+### Where Kokoro runs
+
+Kokoro runs on the Apple Silicon GPU by default. `PARLEY_KOKORO_DEVICE` picks another device; the names are PyTorch's:
+
+| Value | Hardware | Use it when |
+| --- | --- | --- |
+| `mps` (default) | Apple Silicon GPU (Metal Performance Shaders) | Normal use on a Mac: fastest when the GPU isn't busy (about 0.35 s per sentence on an M1 Max) |
+| `cpu` | The processor | You often run GPU-heavy apps: steady about 0.6 s per sentence, unaffected by GPU load |
+| `cuda` | NVIDIA GPU | Linux with an NVIDIA card |
+| `rocm` | AMD GPU | Linux with an AMD card (parley passes it to PyTorch as `cuda`, which is how PyTorch names ROCm GPUs) |
+
+**Not sure which to pick?** Measure it on your machine. This starts a temporary Kokoro on each device (never the one parley is using), times the same sentences on each, and recommends the fastest. It takes about 30 seconds per device:
+
+```sh
+scripts/dev.sh kokoro-bench            # mps and cpu
+scripts/dev.sh kokoro-bench cuda cpu   # any devices you installed PyTorch for
+```
+
+```
+device    start   median     best    worst
+mps        6.8s    0.36s    0.25s    0.75s
+cpu        6.2s    0.62s    0.43s    0.74s
+
+Fastest typical time (median): mps. To use it:  export PARLEY_KOKORO_DEVICE=mps
+```
+
+Read it like this: **median** is the typical time to synthesize one sentence, the number to compare. **worst** shows how steady the device is; a worst time far above the median means something else is using it. Run it the way you normally work: with GPU-heavy apps open, `mps` can slow down several times over while `cpu` doesn't, so a benchmark on an idle GPU flatters it. Set `PARLEY_BENCH_ROUNDS` (default 3) for a longer run.
+
+On a Mac, `mps` and `cpu` use the same install, so switching is just:
+
+```sh
+PARLEY_KOKORO_DEVICE=cpu scripts/dev.sh run
+```
+
+`cuda` and `rocm` need a different PyTorch build, so set the variable for the install as well, then for every run:
+
+```sh
+export PARLEY_KOKORO_DEVICE=cuda      # or rocm
+scripts/dev.sh kokoro-install
+scripts/dev.sh run
+```
+
+Put the `export` in your shell profile to make the choice stick. `scripts/dev.sh run` prints the device it started Kokoro on.
+
 ## Status
 
-Building: M0–M2 done (hook, stripper, queue, daemon, player). See [docs/design.md](docs/design.md) for the architecture and build plan.
+Building: M0–M2 and M5 done (hook, stripper, queue, daemon, player, Kokoro voice). See [docs/design.md](docs/design.md) for the architecture and build plan.

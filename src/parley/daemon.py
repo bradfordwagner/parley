@@ -1,11 +1,13 @@
 """parleyd: the only speaker. Takes jobs from the spool and hands one line at a time to the player.
 
-M2 path per job: strip -> plain-trim line -> player speaks it with `say`.
-The summary model (M4) and Kokoro (M5) slot in later; the HTTP contract stays.
+Path per job: strip -> plain-trim line -> Kokoro mp3 (+ word timings) -> player.
+If Kokoro is down the item has no audio_url and the player speaks the text with
+`say`; the job is never lost. The summary model (M4) slots in before Kokoro.
 
 Endpoints (see "Player protocol" in docs/design.md):
     POST /enqueue        from parley-hook; writes a job file
     GET  /next           long-poll from parley-player; 200 with an item, 204 when idle
+    GET  /audio/{id}     the clip for the item in flight
     POST /played/{id}    from parley-player; ok | say | failed
     GET  /health
 """
@@ -23,12 +25,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, HTTPException, Response
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from .config import Settings
 from .queue import Job, Spool, now_ms
 from .strip import fallback_line, strip
+from .tts import DOWN_FOR_S, Kokoro, TTSError
+
+DOWN_NOTE = f"{DOWN_FOR_S:.0f} s"
 
 LONG_POLL_S = 25.0
 TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024  # read only the end of a transcript; they grow to tens of MB
@@ -52,6 +60,7 @@ class Item:
     job: Job
     text: str
     handed_at: float
+    audio: Path | None = None  # mp3 from Kokoro; None means the player uses `say`
 
     def payload(self) -> dict:
         return {
@@ -59,7 +68,7 @@ class Item:
             "repo": self.job.repo,
             "kind": self.job.kind,
             "text": self.text,
-            "audio_url": "",  # empty until Kokoro (M5): the player speaks text with `say`
+            "audio_url": f"/audio/{self.job.id}" if self.audio else "",
         }
 
 
@@ -108,9 +117,16 @@ def spoken_line(job: Job) -> str:
 
 
 class Daemon:
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, tts: Kokoro | None = None):
         self.settings = settings
         self.spool = Spool(settings.spool, settings.ttl, settings.notify_ttl)
+        self.tts = tts if tts is not None else Kokoro(settings.tts_url, settings.voice, settings.voice_speed)
+        self.audio_dir = settings.audio
+        self.audio_dir.mkdir(parents=True, exist_ok=True)
+        # Synthesis started ahead of time, by job id: the line in flight and the next one.
+        # Each entry keeps the text it was started for, since a stop job's line is read
+        # from its transcript and can change between prefetch and take.
+        self.synth: dict[str, tuple[str, asyncio.Task[Path | None]]] = {}
         self.wake = asyncio.Event()
         self.inflight: Item | None = None
         self.lock = asyncio.Lock()
@@ -127,13 +143,71 @@ class Daemon:
 
     def enqueue(self, body: EnqueueBody) -> Job:
         job = self.spool.add(Job(ts=now_ms(), **body.model_dump()))
+        if self.inflight is not None:
+            self._prefetch_next(self.inflight.job)  # a line queued while one plays is ready when it ends
         self.wake.set()
         return job
+
+    # --- audio -------------------------------------------------------------
+
+    def _audio_path(self, job_id: str) -> Path:
+        return self.audio_dir / f"{job_id}.mp3"
+
+    async def _synthesize(self, job_id: str, text: str) -> Path | None:
+        try:
+            speech = await self.tts.speak(text)
+        except TTSError as exc:
+            if not exc.skipped:  # log the failure once, not every line while Kokoro stays down
+                print(f"parleyd: kokoro unavailable, using say for {DOWN_NOTE} ({exc})", flush=True)
+            return None
+        except Exception as exc:  # noqa: BLE001  a cached task that raises would wedge /next forever
+            print(f"parleyd: synthesis failed, using say ({type(exc).__name__}: {exc})", flush=True)
+            return None
+        path = self._audio_path(job_id)
+        try:
+            path.write_bytes(speech.audio)
+            path.with_suffix(".json").write_text(json.dumps({"text": text, "timings": speech.timings}))
+        except OSError as exc:
+            print(f"parleyd: cannot write clip, using say ({exc})", flush=True)
+            path.unlink(missing_ok=True)
+            path.with_suffix(".json").unlink(missing_ok=True)
+            return None
+        return path
+
+    def _start_synth(self, job: Job, text: str) -> asyncio.Task[Path | None]:
+        entry = self.synth.get(job.id)
+        if entry is not None and entry[0] == text:
+            return entry[1]
+        if entry is not None:
+            self._discard_audio(job)  # started for an older version of the line
+        task = asyncio.create_task(self._synthesize(job.id, text))
+        self.synth[job.id] = (text, task)
+        return task
+
+    def _discard_audio(self, job: Job) -> None:
+        """Forget a job's clip: cancel synthesis if running, delete files. Clips that never play don't pile up."""
+        entry = self.synth.pop(job.id, None)
+        if entry is not None and not entry[1].done():
+            entry[1].cancel()
+        path = self._audio_path(job.id)
+        path.unlink(missing_ok=True)
+        path.with_suffix(".json").unlink(missing_ok=True)
+
+    def _prefetch_next(self, current: Job) -> None:
+        """Start synthesizing the line after the one in flight, so there's no gap between lines."""
+        nxt = self.spool.peek(exclude=current.path)
+        if nxt is not None and nxt.id not in self.synth:
+            text = spoken_line(nxt)
+            if text:
+                self._start_synth(nxt, text)
+
+    # --- queue ---------------------------------------------------------------
 
     def _take(self) -> Item | None:
         while True:
             job, dropped = self.spool.next_job()
             for d in dropped:
+                self._discard_audio(d)
                 self.log(d, "dropped", "stale")
             if job is None:
                 return None
@@ -141,6 +215,7 @@ class Daemon:
             if text:
                 return Item(job, text, time.monotonic())
             self.spool.remove(job)
+            self._discard_audio(job)  # a prefetch may have started while it was speakable
             self.log(job, "dropped", "nothing speakable")
 
     async def next_item(self, timeout: float = LONG_POLL_S) -> Item | None:
@@ -148,7 +223,25 @@ class Daemon:
         while not self.stopping:
             async with self.lock:
                 if self.inflight is None:
-                    self.inflight = self._take()
+                    item = self._take()
+                    if item is not None:
+                        cached = self.synth.get(item.job.id)
+                        if cached is not None and cached[1].done() and (cached[1].cancelled() or cached[1].result() is None):
+                            # Prefetch fell back to say (or was cancelled); Kokoro may be back by now, so try again.
+                            self.synth.pop(item.job.id)
+                        # Shielded: a cancelled request must not cancel the shared task and leave it cached.
+                        task = self._start_synth(item.job, item.text)
+                        try:
+                            item.audio = await asyncio.shield(task)
+                        except asyncio.CancelledError:
+                            current = asyncio.current_task()
+                            if current is not None and current.cancelling():
+                                raise  # this request itself is being cancelled
+                            # The synthesis was cancelled under us: speak with say, retry Kokoro next time.
+                            self.synth.pop(item.job.id, None)
+                            item.audio = None
+                        self.inflight = item
+                        self._prefetch_next(item.job)
                 if self.inflight is not None:
                     # A player that restarts mid-line gets the same item again.
                     return self.inflight
@@ -166,24 +259,37 @@ class Daemon:
         async with self.lock:
             if self.inflight is None or self.inflight.job.id != item_id:
                 return False
-            job = self.inflight.job
+            job, had_audio = self.inflight.job, self.inflight.audio is not None
             self.spool.remove(job)
             self.inflight = None
-            self.log(job, "trim+" + status)
+            self.synth.pop(job.id, None)
+            if status != "ok":
+                self._discard_audio(job)  # kept only when played; history (M7) uses it
+            voice = {"ok": "kokoro", "say": "say", "failed": "failed"}[status]
+            self.log(job, f"trim+{voice}", "" if had_audio or status != "say" else "(kokoro down)")
         self.wake.set()
         return True
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, tts: Kokoro | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
-    daemon = Daemon(settings)
+    daemon = Daemon(settings, tts)
 
-    app = FastAPI(title="parleyd")
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        yield
+        for _, task in daemon.synth.values():  # don't let pending synthesis hit a closed client
+            task.cancel()
+        await daemon.tts.close()
+
+    app = FastAPI(title="parleyd", lifespan=lifespan)
     app.state.daemon = daemon
 
     @app.get("/health")
     async def health() -> dict:
-        return {"ok": True, "queued": len(daemon.spool.pending())}
+        # Ask Kokoro itself: the 15 s "skip Kokoro" window after a failure says nothing
+        # about whether it is up now.
+        return {"ok": True, "queued": len(daemon.spool.pending()), "tts": "up" if await daemon.tts.ping() else "down"}
 
     @app.post("/enqueue", status_code=202)
     async def enqueue(body: EnqueueBody) -> dict:
@@ -199,6 +305,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # 503 while shutting down so the player backs off instead of re-polling at once.
             return Response(status_code=503 if daemon.stopping else 204)
         return item.payload()
+
+    @app.get("/audio/{item_id}")
+    async def audio(item_id: str):
+        item = daemon.inflight
+        if item is None or item.job.id != item_id or item.audio is None or not item.audio.exists():
+            raise HTTPException(404, "no clip for that item")
+        return FileResponse(item.audio, media_type="audio/mpeg")
 
     @app.post("/played/{item_id}")
     async def played(item_id: str, body: PlayedBody) -> dict:
