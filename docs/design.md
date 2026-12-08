@@ -139,7 +139,7 @@ Only two writes fall outside it, because other tools fix the location: the hook 
 - `POST /dev/captioned_speech` with the sentence, `PARLEY_VOICE`, `PARLEY_VOICE_SPEED` and `response_format: mp3`; the reply carries the base64 mp3 and word timestamps (used by the replay TUI). If timestamps are missing, they are estimated from each word's share of the characters.
 - parleyd synthesizes a line when it reaches the front of the queue, and starts the line after it while the current one plays, so lines follow each other without a gap.
 - Clips live in `~/.parley/data/audio/<id>.mp3` with `<id>.json` (sentence and timings). A clip is kept only when it played (`ok`); clips for lines that expire, fail or fall back to `say` are deleted at once. Played clips are pruned with history (`PARLEY_HISTORY_DAYS`).
-- Fallback: when Kokoro is unreachable, slow (15 s) or returns junk, the item goes out with no `audio_url` and the player uses macOS `say` (the system voice). parleyd then skips Kokoro for 15 s before trying again, so a stopped Kokoro costs one failed call, not one per line. `GET /health` reports `"tts": "up" | "down"`.
+- Fallback: when Kokoro is unreachable, slow (15 s) or returns junk, the item goes out with no `audio_url` and the player uses macOS `say` (the system voice). parleyd then skips Kokoro for 15 s before trying again, so a stopped Kokoro costs one failed call, not one per line. `GET /health` reports `"tts": "up" | "down"` by asking Kokoro's own `/health` at that moment (0.5 s timeout).
 
 **Player protocol**
 

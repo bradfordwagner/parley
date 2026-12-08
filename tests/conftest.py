@@ -24,5 +24,8 @@ class FakeTTS:
             raise TTSError("connection refused")
         return Speech(audio=b"ID3fake-mp3:" + text.encode(), timings=[{"word": w, "start": i, "end": i + 1} for i, w in enumerate(text.split())])
 
+    async def ping(self) -> bool:
+        return self.up
+
     async def close(self) -> None:
         pass

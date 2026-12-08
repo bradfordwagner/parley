@@ -225,3 +225,12 @@ def test_malformed_timestamps_are_estimated():
     assert parse_timings([{"word": "hi", "start_time": None, "end_time": 1}]) == []
     assert parse_timings("junk") == []
     assert parse_timings([{"word": "hi", "start_time": 0, "end_time": 0.5}]) == [{"word": "hi", "start": 0.0, "end": 0.5}]
+
+
+async def test_health_reports_kokoro_state_live(tmp_path):
+    tts = FakeTTS(up=True)
+    app = kokoro_app(tmp_path, tts)
+    async with client(app) as c:
+        assert (await c.get("/health")).json()["tts"] == "up"
+        tts.up = False
+        assert (await c.get("/health")).json()["tts"] == "down"

@@ -267,7 +267,9 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None) -> F
 
     @app.get("/health")
     async def health() -> dict:
-        return {"ok": True, "queued": len(daemon.spool.pending()), "tts": "down" if daemon.tts.down else "up"}
+        # Ask Kokoro itself: the 15 s "skip Kokoro" window after a failure says nothing
+        # about whether it is up now.
+        return {"ok": True, "queued": len(daemon.spool.pending()), "tts": "up" if await daemon.tts.ping() else "down"}
 
     @app.post("/enqueue", status_code=202)
     async def enqueue(body: EnqueueBody) -> dict:

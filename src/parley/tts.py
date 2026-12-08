@@ -42,6 +42,14 @@ class Kokoro:
     def down(self) -> bool:
         return time.monotonic() < self._down_until
 
+    async def ping(self) -> bool:
+        """True if Kokoro answers its /health right now (short timeout; for /health only)."""
+        try:
+            r = await self._client.get(f"{self.url}/health", timeout=0.5)
+            return r.status_code == 200
+        except httpx.HTTPError:
+            return False
+
     async def close(self) -> None:
         await self._client.aclose()
 
