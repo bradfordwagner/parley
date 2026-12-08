@@ -56,7 +56,7 @@ Everything except the GPU workloads ships as one Docker Compose project. On the 
 | `parleyd` | Docker image built from this repo | HTTP API (`/enqueue`, `/next`, `/played`, `/health`, control, history and thread endpoints below). Spool, SQLite and audio in `~/.parley/data`, bind-mounted read-write. |
 | MLX summary server | `mlx_lm.server` on the host, launchd | Serves the summary model on port 8891 (`PARLEY_SUMMARY_PORT`). Installed in a uv venv at `~/.parley/mlx` with a pinned `mlx-lm` version. |
 | MLX thread server | `mlx_lm.server` on the host, launchd | Serves the thread model on port 8892 (`PARLEY_THREAD_PORT`). A separate process because one `mlx_lm.server` keeps only one model loaded; asking it for another model unloads the first. |
-| Kokoro | parley's own native Kokoro-FastAPI on the host | Checked out at a pinned release tag in `~/.parley/kokoro`, run by its own launchd agent on port 8890 (`PARLEY_KOKORO_PORT`) on the CPU by default (`PARLEY_KOKORO_DEVICE=cpu`): for this 82M model, CPU measured 2–3× faster than the Apple GPU (M1 Max, Kokoro-FastAPI v0.10.0: 0.5–1.0 s vs 1.6–2.6 s per sentence); `mps` stays selectable. Separate from any other local Kokoro (VoiceMode uses 8880). parleyd uses `/dev/captioned_speech`, which returns the mp3 and word timings together. Installed by `scripts/dev.sh kokoro-install` until M6. |
+| Kokoro | parley's own native Kokoro-FastAPI on the host | Checked out at a pinned release tag in `~/.parley/kokoro`, run by its own launchd agent on port 8890 (`PARLEY_KOKORO_PORT`) on the Apple Silicon GPU by default (`PARLEY_KOKORO_DEVICE=mps`). Measured on an M1 Max with Kokoro-FastAPI v0.10.0, 12 sentences per run: with the GPU otherwise idle, `mps` took 0.35 s per sentence (median) against 0.61 s on `cpu`, but varied more (up to 1.4 s); with other GPU-heavy apps open, `mps` slowed to 1.6–2.6 s while `cpu` stayed near 0.6 s. Both start in about 7 s. `cpu` is the steady choice on a busy GPU; `cuda` and `rocm` are for Linux machines with NVIDIA or AMD GPUs. Separate from any other local Kokoro (VoiceMode uses 8880). parleyd uses `/dev/captioned_speech`, which returns the mp3 and word timings together. Installed by `scripts/dev.sh kokoro-install` until M6. |
 | forwarder | `socat` sidecar in Compose, one process per port | The only bridge between parleyd's internal network and the host, in both directions: inbound, it publishes `127.0.0.1:${PARLEY_PORT}` to parleyd (an internal network can't publish ports itself); outbound, it passes only the two MLX ports and the Kokoro port to `host.docker.internal`. parleyd sits on the internal network only. |
 
 **Why two host scripts remain**
@@ -347,7 +347,7 @@ Hooks live in user-level settings so every repo gets them; everything else is co
 | `PARLEY_TTS_URL` | `http://host.docker.internal:${PARLEY_KOKORO_PORT}` | parley's own Kokoro-FastAPI |
 | `PARLEY_VOICE` | `af_heart` | Kokoro voice; fixed so every session sounds the same |
 | `PARLEY_VOICE_SPEED` | `1.0` | Kokoro speaking speed |
-| `PARLEY_KOKORO_DEVICE` | `cpu` | `cpu` or `mps`; CPU measured faster for Kokoro on Apple Silicon |
+| `PARLEY_KOKORO_DEVICE` | `mps` | Where Kokoro runs: `mps` (Apple Silicon GPU), `cpu`, `cuda` (NVIDIA) or `rocm` (AMD). Set it before `kokoro-install` too, which installs the matching PyTorch build |
 | `PARLEY_HISTORY_DAYS` | `7` | History retention |
 | `PARLEY_THREAD_DAYS` | `30` | Thread retention |
 | `PARLEY_THREAD_SEED_TOKENS` | `16000` | Seed cap for threads |

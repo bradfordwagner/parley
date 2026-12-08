@@ -18,9 +18,16 @@ kokoro_dir="$parley_home/kokoro"
 kokoro_tag="v0.10.0"   # Kokoro-FastAPI release, pinned; bump deliberately
 kokoro_port="${PARLEY_KOKORO_PORT:-8890}"
 kokoro_health="http://127.0.0.1:$kokoro_port/health"
-# CPU is the default: for this small model it measured 2-3x faster than the Apple GPU
-# (M1 Max: 0.5-1.0 s vs 1.6-2.6 s per sentence). PARLEY_KOKORO_DEVICE=mps to compare.
-kokoro_device="${PARLEY_KOKORO_DEVICE:-cpu}"
+# Where Kokoro runs, in PyTorch's device names: mps (Apple Silicon GPU, the default),
+# cpu, cuda (NVIDIA) or rocm (AMD). See "Where Kokoro runs" in the README.
+kokoro_device="${PARLEY_KOKORO_DEVICE:-mps}"
+torch_device="$kokoro_device"
+case "$kokoro_device" in
+  mps | cpu) kokoro_extra=cpu ;;   # macOS PyTorch wheels include the Apple GPU (MPS) backend
+  cuda) kokoro_extra=gpu ;;        # Linux + NVIDIA: CUDA build of PyTorch
+  rocm) kokoro_extra=rocm; torch_device=cuda ;;  # Linux + AMD: ROCm build; PyTorch names ROCm GPUs "cuda"
+  *) echo "PARLEY_KOKORO_DEVICE must be mps, cpu, cuda or rocm (got: $kokoro_device)" >&2; exit 2 ;;
+esac
 
 # Run parley's Kokoro in the foreground (upstream's start-gpu_mac.sh settings, bound
 # to 127.0.0.1 on parley's port, device from PARLEY_KOKORO_DEVICE).
@@ -28,7 +35,7 @@ run_kokoro() {
   [ -x "$kokoro_dir/.venv/bin/python" ] || { echo "Kokoro is not installed: scripts/dev.sh kokoro-install" >&2; return 1; }
   cd "$kokoro_dir"
   local gpu=true; [ "$kokoro_device" = cpu ] && gpu=false
-  USE_GPU=$gpu DEVICE_TYPE="$kokoro_device" PYTORCH_ENABLE_MPS_FALLBACK=1 \
+  USE_GPU=$gpu DEVICE_TYPE="$torch_device" PYTORCH_ENABLE_MPS_FALLBACK=1 \
     PYTHONPATH="$kokoro_dir:$kokoro_dir/api" MODEL_DIR=src/models VOICES_DIR=src/voices/v1_0 \
     WEB_PLAYER_PATH="$kokoro_dir/web" \
     exec "$kokoro_dir/.venv/bin/python" -m uvicorn api.src.main:app --host 127.0.0.1 --port "$kokoro_port" --log-level warning
@@ -86,8 +93,8 @@ case "${1:-}" in
         https://github.com/remsky/Kokoro-FastAPI.git "$kokoro_dir"
     fi
     cd "$kokoro_dir"
-    echo "Installing Kokoro-FastAPI $kokoro_tag into $kokoro_dir (PyTorch + model, ~2 GB)..."
-    uv sync -q --frozen --extra cpu    # macOS PyTorch wheels include the Apple GPU (MPS) backend
+    echo "Installing Kokoro-FastAPI $kokoro_tag into $kokoro_dir for $kokoro_device (PyTorch + model, ~1.3 GB on a Mac)..."
+    uv sync -q --frozen --extra "$kokoro_extra"   # PyTorch build for PARLEY_KOKORO_DEVICE
     uv run --no-sync python docker/scripts/download_model.py --output api/src/models/v1_0
     echo "Kokoro installed. Start it with: scripts/dev.sh run   (or scripts/dev.sh kokoro)"
     ;;

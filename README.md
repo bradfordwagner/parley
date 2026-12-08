@@ -65,6 +65,33 @@ Lines are spoken by Kokoro (`af_heart`). Kokoro takes 10–30 s to load; until t
 
 To remove the hooks: `scripts/dev.sh unhooks`.
 
+### Where Kokoro runs
+
+Kokoro runs on the Apple Silicon GPU by default. `PARLEY_KOKORO_DEVICE` picks another device; the names are PyTorch's:
+
+| Value | Hardware | Use it when |
+| --- | --- | --- |
+| `mps` (default) | Apple Silicon GPU (Metal Performance Shaders) | Normal use on a Mac: fastest when the GPU isn't busy (about 0.35 s per sentence on an M1 Max) |
+| `cpu` | The processor | You often run GPU-heavy apps: steady about 0.6 s per sentence, unaffected by GPU load |
+| `cuda` | NVIDIA GPU | Linux with an NVIDIA card |
+| `rocm` | AMD GPU | Linux with an AMD card (parley passes it to PyTorch as `cuda`, which is how PyTorch names ROCm GPUs) |
+
+On a Mac, `mps` and `cpu` use the same install, so switching is just:
+
+```sh
+PARLEY_KOKORO_DEVICE=cpu scripts/dev.sh run
+```
+
+`cuda` and `rocm` need a different PyTorch build, so set the variable for the install as well, then for every run:
+
+```sh
+export PARLEY_KOKORO_DEVICE=cuda      # or rocm
+scripts/dev.sh kokoro-install
+scripts/dev.sh run
+```
+
+Put the `export` in your shell profile to make the choice stick. `scripts/dev.sh run` prints the device it started Kokoro on.
+
 ## Status
 
 Building: M0–M2 and M5 done (hook, stripper, queue, daemon, player, Kokoro voice). See [docs/design.md](docs/design.md) for the architecture and build plan.
