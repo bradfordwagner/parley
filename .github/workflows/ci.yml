@@ -47,4 +47,4 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = macOS ]; then export PATH="/bin:/usr/bin:$PATH"; fi
           bash --version | head -1
-          tests/hook_spike_test.sh
+          tests/hook_test.sh

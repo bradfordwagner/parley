@@ -4,10 +4,20 @@ version = "0.1.0"
 description = "Spoken summaries for Claude Code sessions, fully local."
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "fastapi>=0.165.2",
+    "uvicorn>=0.56.0",
+]
+
+[project.scripts]
+parleyd = "parley.daemon:main"
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = [
+    "httpx>=0.29.0",
+    "pytest>=8",
+    "pytest-asyncio>=1.5.0",
+]
 
 [build-system]
 requires = ["hatchling"]
@@ -18,3 +28,5 @@ packages = ["src/parley"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

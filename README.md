@@ -24,6 +24,41 @@ brew install mpv jq uv espeak-ng
 
 parley runs its own Kokoro-FastAPI instance, separate from any other local Kokoro (for example VoiceMode's on port 8880). `scripts/install-host.sh` sets it up, installs MLX in its own environment, recommends Qwen models for your Mac's memory and downloads them from Hugging Face into `~/.parley/models`. Run `parley bench` to measure them on your machine.
 
+## Install (development)
+
+Until M6 ships the real installer, parley runs from this checkout in a terminal. Nothing starts at login yet; when parleyd isn't running, the hooks stay silent.
+
+1. Install the requirements above, then:
+
+   ```sh
+   git clone https://github.com/bradfordwagner/parley.git
+   cd parley
+   ```
+
+2. Add parley's Claude Code hooks to `~/.claude/settings.json` (a `Stop` hook and a `Notification` hook for permission prompts). Your other hooks are kept, running it twice is safe, and the previous file is saved as `settings.json.bak-parley`:
+
+   ```sh
+   scripts/dev.sh hooks
+   ```
+
+   New Claude Code sessions pick the hooks up; restart any that are already open.
+
+3. Start parleyd and the player, and leave this terminal open (Ctrl-C stops both):
+
+   ```sh
+   scripts/dev.sh run
+   ```
+
+4. Check it from a second terminal, then finish a turn in any Claude Code session:
+
+   ```sh
+   scripts/dev.sh say "parley is working"
+   ```
+
+Lines are spoken with the macOS system voice for now (System Settings → Accessibility → Spoken Content; the Premium voices are free downloads). Kokoro replaces it in M5.
+
+To remove the hooks: `scripts/dev.sh unhooks`.
+
 ## Status
 
-Design stage. See [docs/design.md](docs/design.md) for the architecture and build plan.
+Building: M0–M2 done (hook, stripper, queue, daemon, player). See [docs/design.md](docs/design.md) for the architecture and build plan.

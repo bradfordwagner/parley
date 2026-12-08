@@ -143,7 +143,7 @@ Only two writes fall outside it, because other tools fix the location: the hook 
 
 | Endpoint | Caller | Behaviour |
 | --- | --- | --- |
-| `GET /next` | player | Long-polls. Returns `{"id", "repo", "kind", "text", "audio_url"}`; `audio_url` is empty when TTS is down, and the player speaks `text` with `say`. Returns nothing while held or muted. |
+| `GET /next?wait=25` | player | Long-polls up to `wait` seconds (max 60); `204` when idle. Returns `{"id", "repo", "kind", "text", "audio_url"}`; `audio_url` is empty when TTS is down, and the player speaks `text` with `say`. Returns nothing while held or muted. |
 | `GET /audio/{id}` | player | The clip for a pending item. |
 | `POST /played/{id}` | player | Reports `{"status": "ok" \| "say" \| "failed"}`. parleyd writes history only for `ok` or `say`, and only then deletes the job. |
 | `POST /mute`, `POST /unmute` | CLI | While muted, the hook still enqueues and parleyd drops jobs as they reach the front. State survives restarts (`~/.parley/data/muted`). |
@@ -360,7 +360,8 @@ parley/
   pyproject.toml             # uv-managed, Python 3.12+
   src/parley/
     daemon.py                # parleyd main loop + HTTP API
-    queue.py                 # ordering, TTL, coalescing, roll-up
+    config.py                # PARLEY_* settings
+    queue.py                 # spool: ordering, TTL, coalescing, roll-up
     strip.py                 # markdown/code/path stripper
     llm.py                   # OpenAI-style chat client for the MLX servers
     models.py                # hardware detection, tiers, bench
@@ -379,6 +380,7 @@ parley/
     com.parley.mlx-summary.plist  # launchd agent: MLX summary server
     com.parley.mlx-thread.plist   # launchd agent: MLX thread server
   scripts/install-host.sh    # host setup: MLX, Kokoro, models, hooks
+  scripts/dev.sh             # until M6: add/remove hooks, run parleyd + player in a terminal
   tests/                     # unit tests + golden transcripts (synthetic or scrubbed, never real work)
   docs/design.md             # this file
 ```
@@ -408,7 +410,7 @@ Work through the milestones in order; each one ends in something you can hear or
 
 - [x] **M0: Spike.** `parley-hook` reads Stop JSON, strips it, and pipes the first sentence straight to `say`. *Done when:* finishing a turn in any repo speaks one line.
 - [x] **M1: Stripper.** `strip.py` with unit tests over 10+ realistic synthetic `last_assistant_message` samples (code-heavy, list-heavy, diff, approval request). *Done when:* no output contains backticks, paths or URLs.
-- [ ] **M2: Spool + daemon + player.** Hook only POSTs; parleyd drains the queue with ordering and TTL; the player plays one clip at a time. *Done when:* three sessions finishing within a second are spoken one after another, never overlapping.
+- [x] **M2: Spool + daemon + player.** Hook only POSTs; parleyd drains the queue with ordering and TTL; the player plays one clip at a time. *Done when:* three sessions finishing within a second are spoken one after another, never overlapping.
 - [ ] **M3: Queue rules.** Coalescing, `notify` priority, backlog roll-up. *Done when:* tests cover each rule with synthetic job files.
 - [ ] **M4: MLX summarizer.** MLX summary server, `llm.py`, prompt, timeout, output guardrails, fallback to trim, `parley models` and `parley bench`. *Done when:* a golden-transcript test shows lines ≤ 20 words starting with the repo name, killing the summary server falls back cleanly, and `parley bench` reports latency for the candidate models on this Mac.
 - [ ] **M5: Kokoro voice.** TTS client with word timings, `say` fallback. *Done when:* stopping Kokoro switches to `say` with no lost jobs.
@@ -423,5 +425,5 @@ Work through the milestones in order; each one ends in something you can hear or
 - ~~Kokoro install~~ **Resolved:** parley runs its own Kokoro-FastAPI in `~/.parley/kokoro` on port 8890, never another tool's instance. Speech via `/v1/audio/speech`, timings via `/dev/captioned_speech`.
 - ~~Should `notify` interrupt a line being spoken?~~ **Resolved:** no. It waits for the current line, then jumps ahead of queued `stop` lines.
 - ~~Per-repo voices?~~ **Resolved:** keep the repo-name prefix; per-repo voices moved to the Roadmap.
-- Notification matcher values: no Notification payload was captured during M0. Confirm `permission_prompt` and `elicitation_dialog` from `~/.parley/logs/hook-samples` before M2 rewrites the hook.
+- ~~Notification matcher values~~ **Resolved:** a captured payload confirmed `notification_type: "permission_prompt"` (message "Claude needs your permission"). `elicitation_dialog` stays in the matcher; if the value is wrong it simply never matches.
 - ~~Docker network~~ **Resolved:** the `socat` forwarder carries traffic both ways; parleyd stays on the internal network only.
