@@ -112,9 +112,15 @@ def _clean_inline(line: str) -> str:
     return line
 
 
-def strip(text: str, limit: int = MAX_CHARS) -> str:
-    """Return speakable prose: no code, diffs, tables, URLs, paths or markdown markers."""
+def strip(text: str, limit: int = MAX_CHARS, skip_title: bool = False) -> str:
+    """Return speakable prose: no code, diffs, tables, URLs, paths or markdown markers.
+
+    skip_title: drop short headings (3 words or fewer, like "## Done") that come
+    before any other text, as long as some other text follows. A message that is
+    only a heading still returns that heading.
+    """
     out: list[str] = []
+    held_title = ""
     in_fence = in_diff = diff_gap = False
     for raw in (text or "").splitlines():
         if _FENCE.match(raw):
@@ -148,8 +154,13 @@ def strip(text: str, limit: int = MAX_CHARS) -> str:
         line = _clean_inline(line).strip()
         if not line:
             continue
+        if skip_title and not out and _HEADING.match(raw) and len(line.split()) <= 3:
+            held_title = _end_clause(line)
+            continue
         out.append(_end_clause(line) if standalone else line)
 
+    if not out and held_title:
+        out.append(held_title)
     prose = " ".join(out)
     prev = None
     while prev != prose:  # "imports in <gap> and <gap>." -> "imports."
@@ -171,8 +182,8 @@ def strip(text: str, limit: int = MAX_CHARS) -> str:
 
 
 def first_sentence(text: str, max_words: int = MAX_WORDS) -> str:
-    """First sentence of the stripped text, capped at max_words."""
-    prose = strip(text)
+    """First sentence of the stripped text, capped at max_words. Skips a short leading title."""
+    prose = strip(text, skip_title=True)
     if not prose:
         return ""
     sentence = _SENTENCE_END.split(prose, maxsplit=1)[0].strip()

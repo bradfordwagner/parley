@@ -141,4 +141,23 @@ def test_bullets_after_raw_diff_survive():
 
 
 def test_fallback_line():
-    assert fallback_line("api", "## Done\n\nTests pass.") == "api: Done."
+    assert fallback_line("api", "## Done\n\nTests pass.") == "api: Tests pass."
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("## Done\nUpdated `src/app.py` and ./README.md, see https://example.com → all green ✅. Next.", "Updated, then all green."),
+        ("## Done", "Done."),  # heading only: still spoken
+        ("## Done\n```sh\nmake\n```", "Done."),  # nothing speakable after it
+        ("# Summary\n## Changes\nBumped the version.", "Bumped the version."),
+        ("## Tests pass and the PR is ready\nDetails below.", "Tests pass and the PR is ready."),  # long heading kept
+        ("Intro line.\n## Done\nMore.", "Intro line."),  # only leading titles are skipped
+    ],
+)
+def test_short_leading_title_skipped(text: str, expected: str):
+    assert first_sentence(text) == expected
+
+
+def test_strip_keeps_title_by_default():
+    assert strip("## Done\nTests pass.") == "Done. Tests pass."

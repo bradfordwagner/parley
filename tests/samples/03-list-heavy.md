@@ -1,4 +1,4 @@
-<!-- expect: Summary. -->
+<!-- expect: Renamed UserStore to AccountStore in 6 files. -->
 ## Summary
 
 - Renamed `UserStore` to `AccountStore` in 6 files
