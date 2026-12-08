@@ -10,6 +10,7 @@ the host (launchd agent com.parley.player).
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 import subprocess
 import sys
@@ -32,6 +33,7 @@ class Player:
         self.proc: subprocess.Popen | None = None
         self.mpv = MPV(self.sock)
         self.http = httpx.AsyncClient(timeout=httpx.Timeout(POLL_S + 20, connect=2))
+        self.audio_wait = float(os.environ.get("PARLEY_AUDIO_WAIT") or 0.5)
 
     # --- mpv ------------------------------------------------------------------------
 
@@ -48,6 +50,10 @@ class Player:
         self.sock.unlink(missing_ok=True)
         self.proc = subprocess.Popen(
             [mpv_bin, "--idle=yes", "--no-video", "--no-terminal", "--keep-open=no",
+             # Audio devices (USB DACs especially) drop the first few hundred ms while they
+             # wake up, which cut off the opening "<repo>:". Wait after opening the device,
+             # and feed it silence while open so it doesn't fall asleep between lines.
+             f"--audio-wait-open={self.audio_wait}", "--audio-stream-silence=yes",
              f"--input-ipc-server={self.sock}"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
