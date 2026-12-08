@@ -354,6 +354,7 @@ Hooks live in user-level settings so every repo gets them; everything else is co
 ```
 parley/
   README.md
+  .github/workflows/ci.yml   # pytest + hook shell tests on macOS and Linux, every PR
   compose.yaml               # parleyd + forwarder
   Dockerfile                 # parleyd image
   pyproject.toml             # uv-managed, Python 3.12+
