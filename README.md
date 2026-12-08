@@ -49,13 +49,26 @@ Until M6 ships the real installer, parley runs from this checkout in a terminal.
    scripts/dev.sh kokoro-install
    ```
 
-4. Start Kokoro, parleyd and the player, and leave this terminal open (Ctrl-C stops all three):
+4. Install MLX and the summary model into `~/.parley` (once; about 3 GB, a few minutes; needs Apple Silicon). Skip it and lines are the reply's first sentence, trimmed:
+
+   ```sh
+   scripts/dev.sh mlx-install
+   ```
+
+   To see what your Mac can run, and to time the models you have:
+
+   ```sh
+   uv run parley models
+   uv run parley bench
+   ```
+
+5. Start the summary model, Kokoro, parleyd and the player, and leave this terminal open (Ctrl-C stops everything):
 
    ```sh
    scripts/dev.sh run
    ```
 
-5. Check it from a second terminal, then finish a turn in any Claude Code session:
+6. Check it from a second terminal, then finish a turn in any Claude Code session:
 
    ```sh
    scripts/dev.sh say "parley is working"
@@ -65,7 +78,7 @@ Until M6 ships the real installer, parley runs from this checkout in a terminal.
 
    `burst` makes three sessions finish at once; you hear them one after another. `burst 6` goes over the backlog cap (4), so the waiting sessions are spoken as one roll-up line instead: "6 sessions finished: …" (or, if the player picked up the first session before the rest arrived, that one on its own and then "5 sessions finished: …").
 
-Lines are spoken by Kokoro (`af_heart`). Kokoro takes 10–30 s to load; until then, or whenever it is down, lines use the macOS system voice (System Settings → Accessibility → Spoken Content; the Premium voices are free downloads). Kokoro's log is in `~/.parley/logs/kokoro.log`. To hear the fallback, run Kokoro on its own with `scripts/dev.sh kokoro` before `run`, then Ctrl-C it.
+Lines are spoken by Kokoro (`af_heart`). Kokoro takes 10–30 s to load; until then, or whenever it is down, lines use the macOS system voice (System Settings → Accessibility → Spoken Content; the Premium voices are free downloads). Each line is written by the summary model (one sentence, under 20 words, starting with the repo name); if the model is down or slow, it's the reply's first sentence, trimmed. Logs: `~/.parley/logs/mlx-summary.log` and `~/.parley/logs/kokoro.log`. To hear the fallback, run Kokoro on its own with `scripts/dev.sh kokoro` before `run`, then Ctrl-C it.
 
 To remove the hooks: `scripts/dev.sh unhooks`.
 
@@ -115,4 +128,4 @@ Put the `export` in your shell profile to make the choice stick. `scripts/dev.sh
 
 ## Status
 
-Building: M0–M3 and M5 done (hook, stripper, queue rules, daemon, player, Kokoro voice). See [docs/design.md](docs/design.md) for the architecture and build plan.
+Building: M0–M5 done (hook, stripper, queue, daemon, player, summary model, Kokoro voice). See [docs/design.md](docs/design.md) for the architecture and build plan.

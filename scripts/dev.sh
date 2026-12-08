@@ -4,7 +4,8 @@
 #   scripts/dev.sh hooks     add parley's Claude Code hooks (points at this checkout)
 #   scripts/dev.sh unhooks   remove them again
 #   scripts/dev.sh kokoro-install   install parley's own Kokoro into ~/.parley/kokoro (once; ~1.3 GB)
-#   scripts/dev.sh run       run Kokoro (if installed), parleyd and the player; Ctrl-C stops all
+#   scripts/dev.sh mlx-install      install MLX and the summary model into ~/.parley (once; ~3 GB)
+#   scripts/dev.sh run       run the summary model and Kokoro (if installed), parleyd and the player; Ctrl-C stops all
 #   scripts/dev.sh kokoro    run only Kokoro in this terminal (to test the say fallback, Ctrl-C it)
 #   scripts/dev.sh kokoro-bench [DEVICE...]   time Kokoro per device (default: mps cpu) to pick PARLEY_KOKORO_DEVICE
 #   scripts/dev.sh say TEXT  queue a line as if a session had finished (needs `run`)
@@ -46,6 +47,32 @@ run_kokoro() {
     exec "$kokoro_dir/.venv/bin/python" -m uvicorn api.src.main:app --host 127.0.0.1 --port "$kokoro_port" --log-level warning
 }
 
+# Summary model: parley's own mlx_lm.server, one model per process (see design doc, "Why MLX").
+# ~/.parley/env is written by `parley models use`. A PARLEY_MODEL already exported in
+# this shell wins over it, as it does for `parley models` and `parley bench`.
+env_model="${PARLEY_MODEL:-}"
+env_thread_model="${PARLEY_THREAD_MODEL:-}"
+if [ -f "$parley_home/env" ]; then . "$parley_home/env"; fi
+[ -z "$env_model" ] || export PARLEY_MODEL="$env_model"
+[ -z "$env_thread_model" ] || export PARLEY_THREAD_MODEL="$env_thread_model"
+mlx_dir="$parley_home/mlx"
+mlx_version="0.32.2"   # mlx-lm release, pinned; bump deliberately
+summary_model="${PARLEY_MODEL:-mlx-community/Qwen3.5-4B-MLX-4bit}"
+summary_port="${PARLEY_SUMMARY_PORT:-8891}"
+summary_health="http://127.0.0.1:$summary_port/v1/models"
+export HF_HOME="$parley_home/models"
+
+# Run one MLX model server in the foreground, offline (models were downloaded at install).
+run_mlx() { # model port
+  [ -x "$mlx_dir/bin/mlx_lm.server" ] || { echo "MLX is not installed: scripts/dev.sh mlx-install" >&2; return 1; }
+  HF_HUB_OFFLINE=1 exec "$mlx_dir/bin/mlx_lm.server" --model "$1" --host 127.0.0.1 --port "$2" --log-level WARNING
+}
+
+# Download a model into ~/.parley/models (HF_HOME) with the MLX environment's Hugging Face client.
+fetch_model() {
+  "$mlx_dir/bin/python" -c 'import sys; from huggingface_hub import snapshot_download; print(snapshot_download(sys.argv[1]))' "$1"
+}
+
 need() { command -v "$1" >/dev/null || { echo "missing: $1 (see README, Requirements)" >&2; exit 1; }; }
 
 # Remove parley-hook commands from a hook event's matcher groups. Other hooks in the
@@ -85,6 +112,16 @@ case "${1:-}" in
       "$settings.bak-parley" >"$settings.tmp"
     install_settings
     echo "parley hooks removed from $settings (backup: $settings.bak-parley)"
+    ;;
+  mlx-install)
+    need uv
+    [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || { echo "MLX needs a Mac with Apple Silicon" >&2; exit 1; }
+    echo "Installing mlx-lm $mlx_version into $mlx_dir..."
+    [ -x "$mlx_dir/bin/python" ] || uv venv -q --python 3.12 "$mlx_dir"
+    VIRTUAL_ENV="$mlx_dir" uv pip install -q "mlx-lm==$mlx_version"
+    echo "Downloading $summary_model into $HF_HOME (about 3 GB for the default)..."
+    fetch_model "$summary_model" >/dev/null
+    echo "Summary model ready. scripts/dev.sh run starts it on port $summary_port."
     ;;
   kokoro-install)
     need_device; need git; need uv
@@ -186,6 +223,15 @@ case "${1:-}" in
       echo "parleyd is already running on port ${PARLEY_PORT:-7777}; stop that one first" >&2
       exit 1
     fi
+    if curl -s -f -m 1 "$summary_health" >/dev/null; then
+      echo "Summary model already running on port $summary_port; using it"
+    elif [ -x "$mlx_dir/bin/mlx_lm.server" ]; then
+      mkdir -p "$parley_home/logs"
+      (run_mlx "$summary_model" "$summary_port") >>"$parley_home/logs/mlx-summary.log" 2>&1 &
+      echo "Summary model $summary_model starting on port $summary_port (log: $parley_home/logs/mlx-summary.log); lines use plain trim until it is ready"
+    else
+      echo "MLX not installed (scripts/dev.sh mlx-install); lines use plain trim"
+    fi
     if curl -s -f -m 1 "$kokoro_health" >/dev/null; then
       echo "Kokoro already running on port $kokoro_port; using it"
     elif [ -x "$kokoro_dir/.venv/bin/python" ]; then
@@ -233,7 +279,7 @@ case "${1:-}" in
       echo "queued" || { echo "parleyd is not running (scripts/dev.sh run)" >&2; exit 1; }
     ;;
   *)
-    sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac

@@ -23,6 +23,10 @@ jobs:
         # anything that only works by accident on BSD tools.
         os: [macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
+    # macOS is advisory for now: free macOS runners often queue or get cancelled for
+    # lack of capacity, and that shouldn't block merges. A real macOS failure still
+    # shows red on the job. Tracked to revert (bead parley-isr).
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     steps:
       - uses: actions/checkout@v7
         with:

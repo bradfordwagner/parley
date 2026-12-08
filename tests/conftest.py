@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 
+from parley.llm import LLMError
 from parley.tts import Speech, TTSError
 
 
@@ -14,7 +15,10 @@ class FakeTTS:
         self.up = up
         self.delay = delay
         self.calls: list[str] = []
-        self.down = False
+
+    @property
+    def down(self) -> bool:
+        return not self.up
 
     async def speak(self, text: str) -> Speech:
         self.calls.append(text)
@@ -23,6 +27,37 @@ class FakeTTS:
         if not self.up:
             raise TTSError("connection refused")
         return Speech(audio=b"ID3fake-mp3:" + text.encode(), timings=[{"word": w, "start": i, "end": i + 1} for i, w in enumerate(text.split())])
+
+    async def ping(self) -> bool:
+        return self.up
+
+    async def close(self) -> None:
+        pass
+
+
+class FakeLLM:
+    """Stands in for the MLX summary server. up=False behaves like a stopped server.
+
+    reply: a fixed answer, or a function of (system, user) -> answer.
+    """
+
+    def __init__(self, up: bool = False, reply=None, delay: float = 0.0):
+        self.up = up
+        self.reply = reply
+        self.delay = delay
+        self.calls: list[str] = []
+
+    @property
+    def down(self) -> bool:
+        return not self.up
+
+    async def chat(self, system: str, user: str, **kwargs) -> str:
+        self.calls.append(user)
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if not self.up:
+            raise LLMError("connection refused")
+        return self.reply(system, user) if callable(self.reply) else (self.reply or "")
 
     async def ping(self) -> bool:
         return self.up

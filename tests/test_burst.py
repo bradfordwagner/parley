@@ -21,7 +21,7 @@ import uvicorn
 from parley.config import Settings
 from parley.daemon import create_app
 
-from conftest import FakeTTS
+from conftest import FakeLLM, FakeTTS
 
 ROOT = Path(__file__).resolve().parent.parent
 pytestmark = pytest.mark.skipif(
@@ -39,7 +39,7 @@ def free_port() -> int:
 def test_three_sessions_spoken_in_turn(tmp_path, kokoro_up):
     port = free_port()
     server = uvicorn.Server(
-        uvicorn.Config(create_app(Settings(home=tmp_path / "home", port=port, ttl=90, notify_ttl=600), FakeTTS(up=kokoro_up)),
+        uvicorn.Config(create_app(Settings(home=tmp_path / "home", port=port, ttl=90, notify_ttl=600), FakeTTS(up=kokoro_up), FakeLLM()),
                        host="127.0.0.1", port=port, log_level="warning")
     )
     threading.Thread(target=server.run, daemon=True).start()

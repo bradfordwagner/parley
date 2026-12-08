@@ -34,6 +34,8 @@ from pydantic import BaseModel
 from .config import Settings
 from .queue import Job, Pick, Spool, now_ms, rollup_line
 from .strip import fallback_line, strip
+from .llm import MLXChat
+from .summarize import summarize
 from .tts import DOWN_FOR_S, Kokoro, TTSError
 
 DOWN_NOTE = f"{DOWN_FOR_S:.0f} s"
@@ -63,6 +65,7 @@ class Item:
     text: str
     handed_at: float
     audio: Path | None = None  # mp3 from Kokoro; None means the player uses `say`
+    via: str = "trim"          # how the line was written: "model" (summary model) or "trim"
 
     @property
     def id(self) -> str:
@@ -88,6 +91,17 @@ class Item:
             "text": self.text,
             "audio_url": f"/audio/{self.id}" if self.audio else "",
         }
+
+
+@dataclass
+class Prepared:
+    """A line made ready ahead of time: its final words, how they were made, and its clip."""
+
+    text: str
+    via: str
+    audio: Path | None
+    model_failed: bool = False  # the summary model was unreachable or slow
+    tts_failed: bool = False    # Kokoro was unreachable or failed
 
 
 def last_assistant_text(transcript_path: str) -> str:
@@ -140,17 +154,18 @@ def spoken_line(job: Job) -> str:
 
 
 class Daemon:
-    def __init__(self, settings: Settings, tts: Kokoro | None = None):
+    def __init__(self, settings: Settings, tts: Kokoro | None = None, llm: MLXChat | None = None):
         self.settings = settings
         self.spool = Spool(settings.spool, settings.ttl, settings.notify_ttl, settings.max_backlog)
         self.tts = tts if tts is not None else Kokoro(settings.tts_url, settings.voice, settings.voice_speed)
+        self.llm = llm if llm is not None else MLXChat(settings.summary_url, settings.model)
         self.audio_dir = settings.audio
         self.audio_dir.mkdir(parents=True, exist_ok=True)
-        # Synthesis started ahead of time, by item id (a job id, or rollup-<id>):
-        # the line in flight and the next one.
-        # Each entry keeps the text it was started for, since a stop job's line is read
-        # from its transcript and can change between prefetch and take.
-        self.synth: dict[str, tuple[str, asyncio.Task[Path | None]]] = {}
+        # Lines prepared ahead of time (summary, then clip), by item id (a job id, or
+        # rollup-<id>): the line in flight and the next one. Each entry keeps the
+        # plain-trim line it was started for, since a stop job's text is read from its
+        # transcript and can change between prefetch and take.
+        self.synth: dict[str, tuple[str, asyncio.Task[Prepared]]] = {}
         self.wake = asyncio.Event()
         self.inflight: Item | None = None
         self.lock = asyncio.Lock()
@@ -206,14 +221,50 @@ class Daemon:
             return None
         return path
 
-    def _start_synth(self, key: str, text: str) -> asyncio.Task[Path | None]:
+    async def _prepare(self, key: str, pick: Pick, fallback: str, known: Prepared | None = None) -> Prepared:
+        """Summary model first (stop jobs only), then Kokoro. Each step falls back on its own.
+
+        known: an earlier attempt whose summary worked; only the clip is redone.
+        """
+        text, via, model_down = fallback, "trim", False
+        if known is not None:
+            text, via = known.text, known.via
+        elif not pick.rollup and pick.jobs[0].kind == "stop":
+            job = pick.jobs[0]
+            source = job.text or last_assistant_text(job.transcript_path)
+            line, via, err = await summarize(self.llm, job.repo, source, self.settings.summary_timeout)
+            if err is not None:
+                # Only a server marked down is worth retrying at take; a slow one (timeout)
+                # would cost the listener another full timeout before this line plays.
+                model_down = self.llm.down
+                if not err.skipped:  # log once, not every line while the model stays down
+                    print(f"parleyd: summary model unavailable, using plain trim ({err})", flush=True)
+            text = line or fallback
+        audio = await self._synthesize(key, text)
+        return Prepared(text, via, audio, model_failed=model_down, tts_failed=audio is None)
+
+    def _worth_retrying(self, p: Prepared) -> Prepared | None | bool:
+        """For a finished prefetch: False to keep it; True to redo all; a Prepared to redo only the clip.
+
+        A failed step is retried only if its server isn't currently marked down, so a
+        stopped model or Kokoro never costs a second attempt per line.
+        """
+        model_retry = p.model_failed and not self.llm.down
+        tts_retry = p.tts_failed and not self.tts.down
+        if model_retry:
+            return True
+        if tts_retry:
+            return p  # keep the summary, redo the clip
+        return False
+
+    def _start_synth(self, key: str, fallback: str, pick: Pick, known: Prepared | None = None) -> asyncio.Task[Prepared]:
         entry = self.synth.get(key)
-        if entry is not None and entry[0] == text:
+        if entry is not None and entry[0] == fallback:
             return entry[1]
         if entry is not None:
             self._discard_audio(key)  # started for an older version of the line
-        task = asyncio.create_task(self._synthesize(key, text))
-        self.synth[key] = (text, task)
+        task = asyncio.create_task(self._prepare(key, pick, fallback, known))
+        self.synth[key] = (fallback, task)
         return task
 
     def _discard_audio(self, key: str) -> None:
@@ -234,7 +285,7 @@ class Daemon:
             # its line grows, and _start_synth restarts only when the text changed.
             text = line_for(pick)
             if text:
-                self._start_synth(pick.id, text)
+                self._start_synth(pick.id, text, pick)
 
     def _prune_synth(self, keep: set[str]) -> None:
         """Drop prefetched clips whose line will no longer be spoken (e.g. a roll-up whose jobs changed)."""
@@ -270,20 +321,28 @@ class Daemon:
                     item = self._take()
                     if item is not None:
                         cached = self.synth.get(item.id)
-                        if cached is not None and cached[1].done() and (cached[1].cancelled() or cached[1].result() is None):
-                            # Prefetch fell back to say (or was cancelled); Kokoro may be back by now, so try again.
-                            self.synth.pop(item.id)
+                        known = None
+                        if cached is not None and cached[1].done():
+                            retry = True if cached[1].cancelled() else self._worth_retrying(cached[1].result())
+                            if retry is not False:
+                                # The prefetch fell back (model or Kokoro unavailable) or was cancelled,
+                                # and that server may be back: try again, keeping a good summary.
+                                # A summary made for an older version of the line is not kept.
+                                if isinstance(retry, Prepared) and cached[0] == item.text:
+                                    known = retry
+                                self._discard_audio(item.id)
                         # Shielded: a cancelled request must not cancel the shared task and leave it cached.
-                        task = self._start_synth(item.id, item.text)
+                        task = self._start_synth(item.id, item.text, item.pick, known)
                         try:
-                            item.audio = await asyncio.shield(task)
+                            prepared = await asyncio.shield(task)
                         except asyncio.CancelledError:
                             current = asyncio.current_task()
                             if current is not None and current.cancelling():
                                 raise  # this request itself is being cancelled
-                            # The synthesis was cancelled under us: speak with say, retry Kokoro next time.
+                            # Preparation was cancelled under us: plain trim with say, retry next time.
                             self.synth.pop(item.id, None)
-                            item.audio = None
+                            prepared = Prepared(item.text, "trim", None, model_failed=True, tts_failed=True)
+                        item.text, item.via, item.audio = prepared.text, prepared.via, prepared.audio
                         self.inflight = item
                         self._prefetch_next()
                 if self.inflight is not None:
@@ -313,14 +372,14 @@ class Daemon:
             if status != "ok":
                 self._discard_audio(item.id)  # kept only when played; history (M7) uses it
             voice = {"ok": "kokoro", "say": "say", "failed": "failed"}[status]
-            self.log_item(item, f"trim+{voice}", "" if had_audio or status != "say" else "(kokoro down)")
+            self.log_item(item, f"{item.via}+{voice}", "" if had_audio or status != "say" else "(kokoro down)")
         self.wake.set()
         return True
 
 
-def create_app(settings: Settings | None = None, tts: Kokoro | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm: MLXChat | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
-    daemon = Daemon(settings, tts)
+    daemon = Daemon(settings, tts, llm)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -328,6 +387,7 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None) -> F
         for _, task in daemon.synth.values():  # don't let pending synthesis hit a closed client
             task.cancel()
         await daemon.tts.close()
+        await daemon.llm.close()
 
     app = FastAPI(title="parleyd", lifespan=lifespan)
     app.state.daemon = daemon
@@ -336,7 +396,13 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None) -> F
     async def health() -> dict:
         # Ask Kokoro itself: the 15 s "skip Kokoro" window after a failure says nothing
         # about whether it is up now.
-        return {"ok": True, "queued": len(daemon.spool.pending()), "tts": "up" if await daemon.tts.ping() else "down"}
+        tts_up, model_up = await asyncio.gather(daemon.tts.ping(), daemon.llm.ping())
+        return {
+            "ok": True,
+            "queued": len(daemon.spool.pending()),
+            "tts": "up" if tts_up else "down",
+            "model": "up" if model_up else "down",
+        }
 
     @app.post("/enqueue", status_code=202)
     async def enqueue(body: EnqueueBody) -> dict:
