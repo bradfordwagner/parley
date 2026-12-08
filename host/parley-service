@@ -4,8 +4,9 @@
 #   parley-service kokoro        parley's own Kokoro-FastAPI (127.0.0.1:$PARLEY_KOKORO_PORT)
 #   parley-service mlx-summary   the summary model's mlx_lm.server (127.0.0.1:$PARLEY_SUMMARY_PORT)
 #   parley-service daemon        once at login: wait for Docker, then start parleyd and the forwarder
+#   parley-service player        the player loop (so it also reads ~/.parley/env, e.g. PARLEY_PORT)
 #
-# Used by the launchd agents (com.parley.kokoro, .mlx-summary, .daemon) and by
+# Used by the launchd agents (com.parley.kokoro, .mlx-summary, .daemon, .player) and by
 # scripts/dev.sh run, so both start the services the same way. Settings come from
 # ~/.parley/env (written by the installer and `parley models use`); a PARLEY_*
 # value already exported in the environment wins over the file.
@@ -50,6 +51,9 @@ case "${1:-}" in
     HF_HOME="$parley_home/models" HF_HUB_OFFLINE=1 \
       exec "$server" --model "$model" --host 127.0.0.1 --port "$port" --log-level WARNING
     ;;
+  player)
+    exec "$(dirname "$0")/parley-player"
+    ;;
   daemon)
     # Containers stopped by `parley stop` stay stopped across reboots (restart:
     # unless-stopped), so this agent brings them back at login. Colima or Docker
@@ -61,7 +65,7 @@ case "${1:-}" in
     exec docker compose -f "$repo/compose.yaml" --project-directory "$repo" up -d
     ;;
   *)
-    sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
     ;;
 esac

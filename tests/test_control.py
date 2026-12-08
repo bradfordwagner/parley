@@ -127,3 +127,35 @@ def test_mute_and_say_post_to_parleyd(s, monkeypatch, capsys):
     assert [p for p, _ in sent] == ["/mute", "/flush", "/enqueue"]
     assert sent[2][1]["text"] == "hello there"
     assert "flushed 2 waiting lines" in capsys.readouterr().out
+
+
+# --- review regressions ----------------------------------------------------------------
+
+
+def test_compose_failure_shows_dockers_error(s, monkeypatch):
+    import subprocess
+
+    install(s, "player")
+    f = Fake(monkeypatch)
+
+    def broken(*args, **kw):
+        if args[0] == "up":
+            raise subprocess.CalledProcessError(1, ["docker", "compose", "up"], output="", stderr="Bind for 127.0.0.1:7777 failed: port is already allocated")
+        return f.compose(*args, **kw)
+
+    monkeypatch.setattr(control, "compose", broken)
+    with pytest.raises(SystemExit) as e:
+        control.start(["daemon"], s)
+    assert "port is already allocated" in str(e.value)
+
+
+def test_control_commands_use_port_from_env_file(tmp_path, monkeypatch):
+    from parley import cli, models
+
+    monkeypatch.setenv("PARLEY_HOME", str(tmp_path))
+    monkeypatch.delenv("PARLEY_PORT", raising=False)
+    models.write_env(tmp_path, {"PARLEY_PORT": "7788"})
+    seen = {}
+    monkeypatch.setattr(control, "cmd_status", lambda args, s: seen.setdefault("port", s.port))
+    cli.main(["status"])
+    assert seen["port"] == 7788

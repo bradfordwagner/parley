@@ -230,7 +230,7 @@ class Daemon:
 
     def enqueue(self, body: EnqueueBody) -> Job:
         job = self.spool.add(Job(ts=now_ms(), **body.model_dump()))
-        if self.inflight is not None:
+        if self.inflight is not None and not self.muted:
             self._prefetch_next()  # a line queued while one plays is ready when it ends
         self.wake.set()
         return job

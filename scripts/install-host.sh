@@ -83,7 +83,7 @@ else
   model="$recommended"
   if [ -z "$yes" ] && [ -t 0 ]; then
     read -r -p "Use $recommended for summaries? [Y/n or another repo id] " answer
-    case "$answer" in "" | y | Y | yes) ;; n | N | no) die "pick one later with: parley models use --summary <repo>";; *) model="$answer" ;; esac
+    case "$answer" in "" | y | Y | yes) ;; n | N | no) die "stopped; run scripts/install-host.sh again and enter a repo id at this prompt";; *) model="$answer" ;; esac
   fi
 fi
 uv run --quiet parley models use --summary "$model"
@@ -121,7 +121,7 @@ done
 echo "installed: ${agents[*]} (start at login; logs in $parley_home/logs)"
 
 say "Starting parley"
-parley start || "$HOME/.local/bin/parley" start
+if command -v parley >/dev/null; then parley start; else "$HOME/.local/bin/parley" start; fi
 
 cat <<EOF
 

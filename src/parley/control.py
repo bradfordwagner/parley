@@ -246,7 +246,10 @@ def start(names: list[str], s: Settings) -> None:
             continue
         if name == "daemon":
             print("starting parleyd and the forwarder ...")
-            compose("up", "-d", "--build", "--quiet-pull", quiet=True)
+            try:
+                compose("up", "-d", "--build", "--quiet-pull", quiet=True)
+            except subprocess.CalledProcessError as exc:
+                sys.exit(f"parley: docker compose up failed:\n{(exc.stderr or exc.stdout or '').strip()}")
         elif not agent_installed(name):
             print(f"skip {name}: not installed (scripts/install-host.sh)")
         elif healthy(name, s) and agent_pid(name) is None:

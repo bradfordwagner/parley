@@ -370,6 +370,8 @@ Hooks live in user-level settings so every repo gets them; everything else is co
 | `PARLEY_THREAD_DAYS` | `30` | Thread retention |
 | `PARLEY_THREAD_SEED_TOKENS` | `16000` | Seed cap for threads |
 | `PARLEY_REPO_ROOTS` | unset | Folders mounted read-only for threads; validated (see "Keeping it on the machine") |
+| `PARLEY_REPO` | set by `install-host.sh` | The parley checkout; `parley start` and the login agent run Compose from it |
+| `PARLEY_HOOK_PATH` | `host/parley-hook` in the checkout | Hook path `scripts/dev.sh hooks` writes; the installer sets it to `~/.parley/bin/parley-hook` |
 
 **Repo layout**
 
@@ -379,6 +381,7 @@ parley/
   .github/workflows/ci.yml   # pytest + hook shell tests on macOS and Linux, every PR
   compose.yaml               # parleyd + forwarder
   Dockerfile                 # parleyd image
+  .dockerignore              # keeps tests, docs and host scripts out of the image
   pyproject.toml             # uv-managed, Python 3.12+
   src/parley/
     daemon.py                # parleyd main loop + HTTP API

@@ -17,6 +17,14 @@ settings="$HOME/.claude/settings.json"
 hook="${PARLEY_HOOK_PATH:-$repo/host/parley-hook}"   # the installer points hooks at ~/.parley/bin instead
 
 parley_home="${PARLEY_HOME:-$HOME/.parley}"
+# ~/.parley/env is written by `parley models use` and the installer. Load it before
+# anything reads PARLEY_*, as host/parley-service does; a value already exported in
+# this shell wins over the file.
+if [ -f "$parley_home/env" ]; then
+  saved="$(export -p | grep -E '^(declare -x|export) PARLEY_' || true)"
+  . "$parley_home/env"
+  eval "$saved"
+fi
 kokoro_dir="$parley_home/kokoro"
 kokoro_tag="v0.10.0"   # Kokoro-FastAPI release, pinned; bump deliberately
 kokoro_port="${PARLEY_KOKORO_PORT:-8890}"
@@ -39,13 +47,6 @@ need_device() {
 run_kokoro() { exec "$repo/host/parley-service" kokoro; }
 
 # Summary model: parley's own mlx_lm.server, one model per process (see design doc, "Why MLX").
-# ~/.parley/env is written by `parley models use`. A PARLEY_MODEL already exported in
-# this shell wins over it, as it does for `parley models` and `parley bench`.
-env_model="${PARLEY_MODEL:-}"
-env_thread_model="${PARLEY_THREAD_MODEL:-}"
-if [ -f "$parley_home/env" ]; then . "$parley_home/env"; fi
-[ -z "$env_model" ] || export PARLEY_MODEL="$env_model"
-[ -z "$env_thread_model" ] || export PARLEY_THREAD_MODEL="$env_thread_model"
 mlx_dir="$parley_home/mlx"
 mlx_version="0.32.2"   # mlx-lm release, pinned; bump deliberately
 summary_model="${PARLEY_MODEL:-mlx-community/Qwen3.5-4B-MLX-4bit}"

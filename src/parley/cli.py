@@ -254,6 +254,11 @@ def main(argv: list[str] | None = None) -> None:
 
     args = p.parse_args(argv)
     s = Settings.from_env()
+    if args.cmd not in ("models", "bench"):
+        # ~/.parley/env settings (PARLEY_PORT, ports, voice) apply to the control commands,
+        # as they do to Compose and the launchd agents; exported values still win.
+        control.load_env(s)
+        s = Settings.from_env()
     if args.cmd == "models":
         (cmd_models_use if args.action == "use" else cmd_models)(args, s)
     elif args.cmd == "bench":

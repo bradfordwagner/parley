@@ -6,7 +6,7 @@
 <dict>
   <key>Label</key><string>com.parley.player</string>
   <key>ProgramArguments</key>
-  <array><string>@PARLEY_HOME@/bin/parley-player</string></array>
+  <array><string>@PARLEY_HOME@/bin/parley-service</string><string>player</string></array>
   <key>EnvironmentVariables</key>
   <dict>
     <key>HOME</key><string>@HOME@</string>

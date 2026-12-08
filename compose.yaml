@@ -15,7 +15,7 @@ services:
     restart: unless-stopped
     networks: [internal]
     environment:
-      PARLEY_HOME: ${HOME}/.parley
+      PARLEY_HOME: ${PARLEY_HOME:-${HOME}/.parley}
       PARLEY_PORT: "7777"
       PARLEY_TTS_URL: http://forwarder:${PARLEY_KOKORO_PORT:-8890}
       PARLEY_SUMMARY_URL: http://forwarder:${PARLEY_SUMMARY_PORT:-8891}
@@ -28,7 +28,7 @@ services:
       PARLEY_SUMMARY_TIMEOUT: ${PARLEY_SUMMARY_TIMEOUT:-4}
     volumes:
       # Same absolute paths as on the host, so paths in jobs work unchanged.
-      - ${HOME}/.parley/data:${HOME}/.parley/data
+      - ${PARLEY_HOME:-${HOME}/.parley}/data:${PARLEY_HOME:-${HOME}/.parley}/data
       - ${HOME}/.claude/projects:${HOME}/.claude/projects:ro
 
   forwarder:

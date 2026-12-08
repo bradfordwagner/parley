@@ -554,3 +554,19 @@ async def test_flush_keeps_line_in_flight(tmp_path):
         assert (await c.post(f"/played/{first['id']}", json={"status": "ok"})).status_code == 200
         assert (await c.get("/next?wait=0.1")).status_code == 204
     assert [p.stem for p in (tmp_path / "data/audio").glob("*.mp3")] == [first["id"]]
+
+
+async def test_no_prefetch_while_muted(tmp_path):
+    llm = FakeLLM(up=True, reply="api: x.")
+    tts = FakeTTS()
+    app = kokoro_app(tmp_path, tts, llm)
+    async with client(app) as c:
+        await c.post("/enqueue", json=body("a", text="Playing."))
+        first = (await c.get("/next?wait=1")).json()
+        calls = len(tts.calls)
+        await c.post("/mute")
+        for s in ("b", "c"):
+            await c.post("/enqueue", json=body(s, text="Unheard."))
+        await asyncio.sleep(0.05)
+        assert len(tts.calls) == calls and "Unheard." not in llm.calls
+        await c.post(f"/played/{first['id']}", json={"status": "ok"})
