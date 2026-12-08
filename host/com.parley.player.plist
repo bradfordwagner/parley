@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- parley launchd agent (player). Rendered by scripts/install-host.sh into
+     ~/.parley/launchd/ and symlinked into ~/Library/LaunchAgents/. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.parley.player</string>
+  <key>ProgramArguments</key>
+  <array><string>@PARLEY_HOME@/bin/parley-service</string><string>player</string></array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key><string>@HOME@</string>
+    <key>PARLEY_HOME</key><string>@PARLEY_HOME@</string>
+    <key>PATH</key><string>@PATH@</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>StandardOutPath</key><string>@PARLEY_HOME@/logs/player.log</string>
+  <key>StandardErrorPath</key><string>@PARLEY_HOME@/logs/player.log</string>
+</dict>
+</plist>

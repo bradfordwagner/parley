@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# parley-service: run one of parley's native GPU services in the foreground.
+#
+#   parley-service kokoro        parley's own Kokoro-FastAPI (127.0.0.1:$PARLEY_KOKORO_PORT)
+#   parley-service mlx-summary   the summary model's mlx_lm.server (127.0.0.1:$PARLEY_SUMMARY_PORT)
+#   parley-service daemon        once at login: wait for Docker, then start parleyd and the forwarder
+#   parley-service player        the player loop (so it also reads ~/.parley/env, e.g. PARLEY_PORT)
+#
+# Used by the launchd agents (com.parley.kokoro, .mlx-summary, .daemon, .player) and by
+# scripts/dev.sh run, so both start the services the same way. Settings come from
+# ~/.parley/env (written by the installer and `parley models use`); a PARLEY_*
+# value already exported in the environment wins over the file.
+set -euo pipefail
+
+parley_home="${PARLEY_HOME:-$HOME/.parley}"
+
+# Load ~/.parley/env without overriding values already set by the caller.
+if [ -f "$parley_home/env" ]; then
+  saved="$(export -p | grep -E '^(declare -x|export) PARLEY_' || true)"
+  # shellcheck disable=SC1091
+  . "$parley_home/env"
+  eval "$saved"
+fi
+
+case "${1:-}" in
+  kokoro)
+    dir="$parley_home/kokoro"
+    port="${PARLEY_KOKORO_PORT:-8890}"
+    device="${PARLEY_KOKORO_DEVICE:-mps}"
+    torch_device="$device"
+    case "$device" in
+      mps | cpu | cuda) ;;
+      rocm) torch_device=cuda ;;  # PyTorch names ROCm GPUs "cuda"
+      *) echo "parley-service: PARLEY_KOKORO_DEVICE must be mps, cpu, cuda or rocm (got: $device)" >&2; exit 2 ;;
+    esac
+    [ -x "$dir/.venv/bin/python" ] || { echo "parley-service: Kokoro is not installed (scripts/dev.sh kokoro-install)" >&2; exit 1; }
+    gpu=true; [ "$device" = cpu ] && gpu=false
+    cd "$dir"
+    echo "parley-service: Kokoro on 127.0.0.1:$port ($device)"
+    USE_GPU=$gpu DEVICE_TYPE="$torch_device" PYTORCH_ENABLE_MPS_FALLBACK=1 \
+      PYTHONPATH="$dir:$dir/api" MODEL_DIR=src/models VOICES_DIR=src/voices/v1_0 WEB_PLAYER_PATH="$dir/web" \
+      exec "$dir/.venv/bin/python" -m uvicorn api.src.main:app --host 127.0.0.1 --port "$port" --log-level warning
+    ;;
+  mlx-summary)
+    server="$parley_home/mlx/bin/mlx_lm.server"
+    model="${PARLEY_MODEL:-mlx-community/Qwen3.5-4B-MLX-4bit}"
+    port="${PARLEY_SUMMARY_PORT:-8891}"
+    [ -x "$server" ] || { echo "parley-service: MLX is not installed (scripts/dev.sh mlx-install)" >&2; exit 1; }
+    echo "parley-service: summary model $model on 127.0.0.1:$port"
+    # Offline: models were downloaded at install; the server never contacts Hugging Face.
+    HF_HOME="$parley_home/models" HF_HUB_OFFLINE=1 \
+      exec "$server" --model "$model" --host 127.0.0.1 --port "$port" --log-level WARNING
+    ;;
+  player)
+    exec "$(dirname "$0")/parley-player"
+    ;;
+  daemon)
+    # Containers stopped by `parley stop` stay stopped across reboots (restart:
+    # unless-stopped), so this agent brings them back at login. Colima or Docker
+    # Desktop may start after us: wait up to 5 minutes for the engine.
+    repo="${PARLEY_REPO:?PARLEY_REPO not set in ~/.parley/env (run scripts/install-host.sh)}"
+    for _ in $(seq 150); do docker info >/dev/null 2>&1 && break; sleep 2; done
+    docker info >/dev/null 2>&1 || { echo "parley-service: Docker did not come up; run: parley start" >&2; exit 1; }
+    echo "parley-service: starting parleyd and the forwarder"
+    exec docker compose -f "$repo/compose.yaml" --project-directory "$repo" up -d
+    ;;
+  *)
+    sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//' >&2
+    exit 2
+    ;;
+esac

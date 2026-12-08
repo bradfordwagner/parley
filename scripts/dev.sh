@@ -14,9 +14,17 @@ set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 settings="$HOME/.claude/settings.json"
-hook="$repo/host/parley-hook"
+hook="${PARLEY_HOOK_PATH:-$repo/host/parley-hook}"   # the installer points hooks at ~/.parley/bin instead
 
 parley_home="${PARLEY_HOME:-$HOME/.parley}"
+# ~/.parley/env is written by `parley models use` and the installer. Load it before
+# anything reads PARLEY_*, as host/parley-service does; a value already exported in
+# this shell wins over the file.
+if [ -f "$parley_home/env" ]; then
+  saved="$(export -p | grep -E '^(declare -x|export) PARLEY_' || true)"
+  . "$parley_home/env"
+  eval "$saved"
+fi
 kokoro_dir="$parley_home/kokoro"
 kokoro_tag="v0.10.0"   # Kokoro-FastAPI release, pinned; bump deliberately
 kokoro_port="${PARLEY_KOKORO_PORT:-8890}"
@@ -35,26 +43,10 @@ need_device() {
   [ -n "$kokoro_extra" ] || { echo "PARLEY_KOKORO_DEVICE must be mps, cpu, cuda or rocm (got: $kokoro_device)" >&2; exit 2; }
 }
 
-# Run parley's Kokoro in the foreground (upstream's start-gpu_mac.sh settings, bound
-# to 127.0.0.1 on parley's port, device from PARLEY_KOKORO_DEVICE).
-run_kokoro() {
-  [ -x "$kokoro_dir/.venv/bin/python" ] || { echo "Kokoro is not installed: scripts/dev.sh kokoro-install" >&2; return 1; }
-  cd "$kokoro_dir"
-  local gpu=true; [ "$kokoro_device" = cpu ] && gpu=false
-  USE_GPU=$gpu DEVICE_TYPE="$torch_device" PYTORCH_ENABLE_MPS_FALLBACK=1 \
-    PYTHONPATH="$kokoro_dir:$kokoro_dir/api" MODEL_DIR=src/models VOICES_DIR=src/voices/v1_0 \
-    WEB_PLAYER_PATH="$kokoro_dir/web" \
-    exec "$kokoro_dir/.venv/bin/python" -m uvicorn api.src.main:app --host 127.0.0.1 --port "$kokoro_port" --log-level warning
-}
+# Run parley's Kokoro in the foreground: the same script the launchd agent uses.
+run_kokoro() { exec "$repo/host/parley-service" kokoro; }
 
 # Summary model: parley's own mlx_lm.server, one model per process (see design doc, "Why MLX").
-# ~/.parley/env is written by `parley models use`. A PARLEY_MODEL already exported in
-# this shell wins over it, as it does for `parley models` and `parley bench`.
-env_model="${PARLEY_MODEL:-}"
-env_thread_model="${PARLEY_THREAD_MODEL:-}"
-if [ -f "$parley_home/env" ]; then . "$parley_home/env"; fi
-[ -z "$env_model" ] || export PARLEY_MODEL="$env_model"
-[ -z "$env_thread_model" ] || export PARLEY_THREAD_MODEL="$env_thread_model"
 mlx_dir="$parley_home/mlx"
 mlx_version="0.32.2"   # mlx-lm release, pinned; bump deliberately
 summary_model="${PARLEY_MODEL:-mlx-community/Qwen3.5-4B-MLX-4bit}"
@@ -62,11 +54,8 @@ summary_port="${PARLEY_SUMMARY_PORT:-8891}"
 summary_health="http://127.0.0.1:$summary_port/v1/models"
 export HF_HOME="$parley_home/models"
 
-# Run one MLX model server in the foreground, offline (models were downloaded at install).
-run_mlx() { # model port
-  [ -x "$mlx_dir/bin/mlx_lm.server" ] || { echo "MLX is not installed: scripts/dev.sh mlx-install" >&2; return 1; }
-  HF_HUB_OFFLINE=1 exec "$mlx_dir/bin/mlx_lm.server" --model "$1" --host 127.0.0.1 --port "$2" --log-level WARNING
-}
+# Run the summary model server in the foreground: the same script the launchd agent uses.
+run_mlx() { PARLEY_MODEL="$1" PARLEY_SUMMARY_PORT="$2" exec "$repo/host/parley-service" mlx-summary; }
 
 # Download a model into ~/.parley/models (HF_HOME) with the MLX environment's Hugging Face client.
 fetch_model() {
@@ -119,6 +108,7 @@ case "${1:-}" in
     echo "Installing mlx-lm $mlx_version into $mlx_dir..."
     [ -x "$mlx_dir/bin/python" ] || uv venv -q --python 3.12 "$mlx_dir"
     VIRTUAL_ENV="$mlx_dir" uv pip install -q "mlx-lm==$mlx_version"
+    if [ "${2:-}" = --runtime-only ]; then echo "MLX installed (no model downloaded)"; exit 0; fi
     echo "Downloading $summary_model into $HF_HOME (about 3 GB for the default)..."
     fetch_model "$summary_model" >/dev/null
     echo "Summary model ready. scripts/dev.sh run starts it on port $summary_port."
@@ -169,8 +159,7 @@ case "${1:-}" in
     for dev in "${devices[@]}"; do
       case "$dev" in mps | cpu | cuda | rocm) ;; *) echo "skip $dev: must be mps, cpu, cuda or rocm" >&2; continue ;; esac
       t0=$(now)
-      ( kokoro_device=$dev; torch_device=$dev; [ "$dev" = rocm ] && torch_device=cuda
-        kokoro_port=$bench_port; run_kokoro ) >/dev/null 2>&1 &
+      ( export PARLEY_KOKORO_DEVICE="$dev" PARLEY_KOKORO_PORT="$bench_port"; run_kokoro ) >/dev/null 2>&1 &
       kpid=$!
       ok=
       for _ in $(seq 300); do

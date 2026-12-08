@@ -24,51 +24,56 @@ brew install mpv jq uv espeak-ng
 
 parley runs its own Kokoro-FastAPI instance, separate from any other local Kokoro (for example VoiceMode's on port 8880). `scripts/install-host.sh` sets it up, installs MLX in its own environment, recommends Qwen models for your Mac's memory and downloads them from Hugging Face into `~/.parley/models`. Run `parley bench` to measure them on your machine.
 
-## Install (development)
+## Install
 
-Until M6 ships the real installer, parley runs from this checkout in a terminal. Nothing starts at login yet; when parleyd isn't running, the hooks stay silent.
+```sh
+git clone https://github.com/bradfordwagner/parley.git
+cd parley
+scripts/install-host.sh
+```
 
-1. Install the requirements above, then:
+The installer checks the requirements above and that Docker is running (Colima or Docker Desktop), installs parley's own Kokoro voice (about 1.3 GB) and the MLX summary model (about 3 GB, the right size for your Mac's memory, asked once), adds the Claude Code hooks (your other hooks are kept), installs the `parley` command, and sets everything to start at login. Then it starts parley. Re-run it any time to update; `scripts/install-host.sh --uninstall` removes it (keeping `~/.parley`).
 
-   ```sh
-   git clone https://github.com/bradfordwagner/parley.git
-   cd parley
-   ```
+With Colima, run `brew services start colima` once so Docker is up at login.
 
-2. Add parley's Claude Code hooks to `~/.claude/settings.json` (a `Stop` hook and a `Notification` hook for permission prompts). Your other hooks are kept, running it twice is safe, and the previous file is saved as `settings.json.bak-parley`:
+Then finish a turn in any new Claude Code session: you hear one line, in a local voice, written by a local model.
+
+| Command | What it does |
+| --- | --- |
+| `parley status` | One row per piece: Kokoro, the summary model, parleyd, the forwarder, the player |
+| `parley mute` / `parley unmute` | Quiet; everything stays running and warm |
+| `parley stop` / `parley start` | Stop everything to free memory (until the next login), and back |
+| `parley restart [piece]` | One of `kokoro`, `mlx-summary`, `daemon`, `player`, or everything |
+| `parley say` | Speak a test line |
+| `parley flush` | Drop every waiting line |
+| `parley models` / `parley bench` | See and time the models this Mac can run |
+
+Logs are in `~/.parley/logs` (Kokoro, the summary model, the player) and `docker compose logs` (parleyd).
+
+## Development
+
+Run everything from the checkout in one terminal instead of the installed agents. Stop the installed parley first (`parley stop`), since both use the same ports.
+
+1. Add parley's Claude Code hooks, pointing at this checkout (your other hooks are kept; the previous file is saved as `settings.json.bak-parley`):
 
    ```sh
    scripts/dev.sh hooks
    ```
 
-   New Claude Code sessions pick the hooks up; restart any that are already open.
-
-3. Install parley's own Kokoro voice into `~/.parley/kokoro` (once; downloads PyTorch and the model, about 1.3 GB, a couple of minutes). Skip it and lines use the macOS voice:
+2. Install Kokoro and the summary model, if the installer hasn't:
 
    ```sh
    scripts/dev.sh kokoro-install
-   ```
-
-4. Install MLX and the summary model into `~/.parley` (once; about 3 GB, a few minutes; needs Apple Silicon). Skip it and lines are the reply's first sentence, trimmed:
-
-   ```sh
    scripts/dev.sh mlx-install
    ```
 
-   To see what your Mac can run, and to time the models you have:
-
-   ```sh
-   uv run parley models
-   uv run parley bench
-   ```
-
-5. Start the summary model, Kokoro, parleyd and the player, and leave this terminal open (Ctrl-C stops everything):
+3. Run the summary model, Kokoro, parleyd and the player in this terminal (Ctrl-C stops everything):
 
    ```sh
    scripts/dev.sh run
    ```
 
-6. Check it from a second terminal, then finish a turn in any Claude Code session:
+4. From a second terminal:
 
    ```sh
    scripts/dev.sh say "parley is working"
@@ -76,11 +81,11 @@ Until M6 ships the real installer, parley runs from this checkout in a terminal.
    scripts/dev.sh burst 6
    ```
 
-   `burst` makes three sessions finish at once; you hear them one after another. `burst 6` goes over the backlog cap (4), so the waiting sessions are spoken as one roll-up line instead: "6 sessions finished: …" (or, if the player picked up the first session before the rest arrived, that one on its own and then "5 sessions finished: …").
+   `burst` makes three sessions finish at once; you hear them one after another. `burst 6` goes over the backlog cap (4): usually the first line plays while the rest arrive, then one roll-up line covers them, "5 sessions finished: …".
 
-Lines are spoken by Kokoro (`af_heart`). Kokoro takes 10–30 s to load; until then, or whenever it is down, lines use the macOS system voice (System Settings → Accessibility → Spoken Content; the Premium voices are free downloads). Each line is written by the summary model (one sentence, under 20 words, starting with the repo name); if the model is down or slow, it's the reply's first sentence, trimmed. Logs: `~/.parley/logs/mlx-summary.log` and `~/.parley/logs/kokoro.log`. To hear the fallback, run Kokoro on its own with `scripts/dev.sh kokoro` before `run`, then Ctrl-C it.
+Each line is written by the summary model (one sentence, under 20 words, starting with the repo name); if the model is down or slow, it's the reply's first sentence, trimmed. Kokoro speaks it; when Kokoro is down, the macOS system voice does. Logs: `~/.parley/logs/`.
 
-To remove the hooks: `scripts/dev.sh unhooks`.
+`scripts/install-host.sh` re-points the hooks at the installed copy; `scripts/dev.sh unhooks` removes them.
 
 ### Where Kokoro runs
 
@@ -124,8 +129,8 @@ scripts/dev.sh kokoro-install
 scripts/dev.sh run
 ```
 
-Put the `export` in your shell profile to make the choice stick. `scripts/dev.sh run` prints the device it started Kokoro on.
+With the installed parley, add the line to `~/.parley/env` instead (for example `export PARLEY_KOKORO_DEVICE=cpu`) and run `parley restart kokoro`; the launchd agent reads that file. `scripts/dev.sh run` prints the device it started Kokoro on.
 
 ## Status
 
-Building: M0–M5 done (hook, stripper, queue, daemon, player, summary model, Kokoro voice). See [docs/design.md](docs/design.md) for the architecture and build plan.
+Building: M0–M6 done (installer, login agents, `parley` command, queue, summary model, Kokoro voice). Next: replay TUI (M7), then deep-dive threads (M8). See [docs/design.md](docs/design.md) for the architecture and build plan.

@@ -507,3 +507,66 @@ async def test_stale_summary_not_reused_when_line_changed(tmp_path):
         await c.post(f"/played/{first['id']}", json={"status": "say"})
         second = (await c.get("/next?wait=1")).json()
         assert second["text"] == "api: Summary of New message."
+
+
+# --- M6: mute and flush -------------------------------------------------------------
+
+
+async def test_mute_drops_jobs_and_survives_restart(tmp_path, capsys):
+    app = kokoro_app(tmp_path, FakeTTS())
+    async with client(app) as c:
+        assert (await c.post("/mute")).json() == {"muted": True}
+        await c.post("/enqueue", json=body("a", text="Quiet please."))
+        assert (await c.get("/next?wait=0.2")).status_code == 204
+        assert (await c.get("/health")).json()["muted"] is True
+        assert (await c.get("/health")).json()["queued"] == 0
+    out = capsys.readouterr().out
+    assert "api stop dropped" in out and out.rstrip().endswith("muted")
+    app2 = kokoro_app(tmp_path, FakeTTS())  # a restarted parleyd stays muted
+    async with client(app2) as c:
+        assert (await c.get("/health")).json()["muted"] is True
+        await c.post("/unmute")
+        await c.post("/enqueue", json=body("b", text="Loud again."))
+        assert (await c.get("/next?wait=1")).json()["text"] == "api: Loud again."
+
+
+async def test_unmute_wakes_waiting_player(tmp_path):
+    app = kokoro_app(tmp_path, FakeTTS())
+    async with client(app) as c:
+        await c.post("/mute")
+        waiter = asyncio.create_task(c.get("/next?wait=3"))
+        await asyncio.sleep(0.1)
+        await c.post("/unmute")
+        await c.post("/enqueue", json=body(text="Back."))
+        r = await asyncio.wait_for(waiter, 2)
+        assert r.json()["text"] == "api: Back."
+
+
+async def test_flush_keeps_line_in_flight(tmp_path):
+    app = kokoro_app(tmp_path, FakeTTS())
+    async with client(app) as c:
+        await c.post("/enqueue", json=body("a", text="Playing."))
+        first = (await c.get("/next?wait=1")).json()
+        for s in ("b", "c", "d"):
+            await c.post("/enqueue", json=body(s, text="Waiting."))
+        await asyncio.sleep(0.05)
+        assert (await c.post("/flush")).json() == {"flushed": 3}
+        assert (await c.post(f"/played/{first['id']}", json={"status": "ok"})).status_code == 200
+        assert (await c.get("/next?wait=0.1")).status_code == 204
+    assert [p.stem for p in (tmp_path / "data/audio").glob("*.mp3")] == [first["id"]]
+
+
+async def test_no_prefetch_while_muted(tmp_path):
+    llm = FakeLLM(up=True, reply="api: x.")
+    tts = FakeTTS()
+    app = kokoro_app(tmp_path, tts, llm)
+    async with client(app) as c:
+        await c.post("/enqueue", json=body("a", text="Playing."))
+        first = (await c.get("/next?wait=1")).json()
+        calls = len(tts.calls)
+        await c.post("/mute")
+        for s in ("b", "c"):
+            await c.post("/enqueue", json=body(s, text="Unheard."))
+        await asyncio.sleep(0.05)
+        assert len(tts.calls) == calls and "Unheard." not in llm.calls
+        await c.post(f"/played/{first['id']}", json={"status": "ok"})
