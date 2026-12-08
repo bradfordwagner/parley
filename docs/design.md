@@ -101,7 +101,7 @@ Only two writes fall outside it, because other tools fix the location: the hook 
 **parley-hook** (Bash + `jq` + `curl`)
 
 - Registered for `Stop` (turn finished) and `Notification` (needs approval or input). Not for `SubagentStop`, so subagents stay silent.
-- `Notification` is registered only for permission and input prompts, not the idle "waiting for your input" reminder (the Stop line already covered that turn). This uses a hook matcher on the notification type; confirm the matcher values at M0.
+- `Notification` is registered only for permission and input prompts, not the idle "waiting for your input" reminder (the Stop line already covered that turn). This uses a hook matcher on the notification type; the values (`permission_prompt|elicitation_dialog`) are still unconfirmed (see Open questions).
 - Reads `session_id`, `cwd`, `transcript_path`, `stop_hook_active`, `last_assistant_message` (Stop) or `message` (Notification).
 - Computes `repo` itself, since parleyd can't run git on host paths it hasn't mounted: the name of the `origin` remote with `.git` dropped (`git@github.com:me/api.git` and `https://github.com/me/api` both give `api`). With no `origin`, the basename of the git root (`git -C "$cwd" rev-parse --show-toplevel`); outside git, the basename of `cwd`. Folder names often carry local prefixes, so the remote name wins. A session started in a folder that holds several repos (but is not one itself) is named after that folder; parley does not guess which sub-repo a turn touched.
 - Uses `last_assistant_message` from the Stop JSON (confirmed present at M0, Claude Code 2.1.332). If it is ever missing, sends an empty `text` and parleyd reads the last assistant turn from `transcript_path`.
@@ -422,4 +422,5 @@ Work through the milestones in order; each one ends in something you can hear or
 - ~~Kokoro install~~ **Resolved:** parley runs its own Kokoro-FastAPI in `~/.parley/kokoro` on port 8890, never another tool's instance. Speech via `/v1/audio/speech`, timings via `/dev/captioned_speech`.
 - ~~Should `notify` interrupt a line being spoken?~~ **Resolved:** no. It waits for the current line, then jumps ahead of queued `stop` lines.
 - ~~Per-repo voices?~~ **Resolved:** keep the repo-name prefix; per-repo voices moved to the Roadmap.
+- Notification matcher values: no Notification payload was captured during M0. Confirm `permission_prompt` and `elicitation_dialog` from `~/.parley/logs/hook-samples` before M2 rewrites the hook.
 - ~~Docker network~~ **Resolved:** the `socat` forwarder carries traffic both ways; parleyd stays on the internal network only.

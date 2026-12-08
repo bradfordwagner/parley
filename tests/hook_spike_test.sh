@@ -33,6 +33,21 @@ printf '%s\n' '{"type":"user","message":{"content":"hi"}}' \
 out="$(jq -n --arg c "$repo_dir" --arg t "$tmp/t.jsonl" '{cwd:$c,transcript_path:$t}' | run stop)"
 check "falls back to transcript" "api: Fixed the flaky login test." "$out"
 
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Old turn line one.\nOld two."}]}}' \
+  'not json{' \
+  '{"type":"assistant","message":{"content":[{"type":"text","text":"New turn."}]}}' >"$tmp/t2.jsonl"
+out="$(jq -n --arg c "$repo_dir" --arg t "$tmp/t2.jsonl" '{cwd:$c,transcript_path:$t}' | run stop)"
+check "transcript fallback uses newest turn" "api: New turn." "$out"
+
+out="$(jq -n --arg c "$repo_dir" '{cwd:$c,last_assistant_message:"Updated strip.py today. More."}' | run stop)"
+check "bare filename removed" "api: Updated today." "$out"
+
+out="$(jq -n --arg c "$repo_dir" '{cwd:$c,last_assistant_message:"e.g. the parser broke. More."}' | run stop)"
+check "e.g. does not end the sentence" "api: for example the parser broke." "$out"
+
+out="$(jq -n --arg c "$repo_dir" '{cwd:$c,last_assistant_message:"Renamed foo_bar_baz and kept **bold** text."}' | run stop)"
+check "snake_case kept, emphasis stripped" "api: Renamed foo_bar_baz and kept bold text." "$out"
+
 out="$(jq -n --arg c "$repo_dir" '{cwd:$c,message:"Claude needs your permission to use Bash, then more"}' | run notify)"
 check "notify line" "api needs you: Claude needs your permission to use Bash" "$out"
 
@@ -50,9 +65,13 @@ ls "$PARLEY_HOME/logs/hook-samples/"*.json >/dev/null 2>&1 && check "payload cap
 # Non-dry-run must return quickly (work is backgrounded).
 unset PARLEY_DRY_RUN
 start=$(perl -MTime::HiRes=time -e 'printf "%d", time*1000')
-PATH="$tmp/bin:$PATH"; mkdir -p "$tmp/bin"; printf '#!/bin/sh\nsleep 2\n' >"$tmp/bin/say"; chmod +x "$tmp/bin/say"
+PATH="$tmp/bin:$PATH"; mkdir -p "$tmp/bin"; printf '#!/bin/sh\ntouch "%s/said"\nsleep 2\n' "$tmp" >"$tmp/bin/say"; chmod +x "$tmp/bin/say"
 jq -n --arg c "$repo_dir" '{cwd:$c,last_assistant_message:"Slow speech."}' | "$hook" stop
 ms=$(( $(perl -MTime::HiRes=time -e 'printf "%d", time*1000') - start ))
 [ "$ms" -lt 300 ] && check "hook returns fast (${ms} ms)" ok ok || check "hook returns fast" "<300 ms" "${ms} ms"
+# Wait for the background job to reach the stub before the trap deletes it,
+# or it falls through to the real `say` and speaks during the test run.
+for _ in $(seq 50); do [ -e "$tmp/said" ] && break; sleep 0.1; done
+[ -e "$tmp/said" ] && check "background job calls say" ok ok || check "background job calls say" ok missing
 
 exit $fail
