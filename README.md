@@ -76,6 +76,23 @@ Kokoro runs on the Apple Silicon GPU by default. `PARLEY_KOKORO_DEVICE` picks an
 | `cuda` | NVIDIA GPU | Linux with an NVIDIA card |
 | `rocm` | AMD GPU | Linux with an AMD card (parley passes it to PyTorch as `cuda`, which is how PyTorch names ROCm GPUs) |
 
+**Not sure which to pick?** Measure it on your machine. This starts a temporary Kokoro on each device (never the one parley is using), times the same sentences on each, and recommends the fastest. It takes about 30 seconds per device:
+
+```sh
+scripts/dev.sh kokoro-bench            # mps and cpu
+scripts/dev.sh kokoro-bench cuda cpu   # any devices you installed PyTorch for
+```
+
+```
+device    start   median     best    worst
+mps        6.8s    0.36s    0.25s    0.75s
+cpu        6.2s    0.62s    0.43s    0.74s
+
+Fastest typical time (median): mps. To use it:  export PARLEY_KOKORO_DEVICE=mps
+```
+
+Read it like this: **median** is the typical time to synthesize one sentence, the number to compare. **worst** shows how steady the device is; a worst time far above the median means something else is using it. Run it the way you normally work: with GPU-heavy apps open, `mps` can slow down several times over while `cpu` doesn't, so a benchmark on an idle GPU flatters it. Set `PARLEY_BENCH_ROUNDS` (default 3) for a longer run.
+
 On a Mac, `mps` and `cpu` use the same install, so switching is just:
 
 ```sh
