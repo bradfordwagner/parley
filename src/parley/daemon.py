@@ -230,7 +230,16 @@ class Daemon:
                             # Prefetch fell back to say (or was cancelled); Kokoro may be back by now, so try again.
                             self.synth.pop(item.job.id)
                         # Shielded: a cancelled request must not cancel the shared task and leave it cached.
-                        item.audio = await asyncio.shield(self._start_synth(item.job, item.text))
+                        task = self._start_synth(item.job, item.text)
+                        try:
+                            item.audio = await asyncio.shield(task)
+                        except asyncio.CancelledError:
+                            current = asyncio.current_task()
+                            if current is not None and current.cancelling():
+                                raise  # this request itself is being cancelled
+                            # The synthesis was cancelled under us: speak with say, retry Kokoro next time.
+                            self.synth.pop(item.job.id, None)
+                            item.audio = None
                         self.inflight = item
                         self._prefetch_next(item.job)
                 if self.inflight is not None:

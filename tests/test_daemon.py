@@ -234,3 +234,77 @@ async def test_health_reports_kokoro_state_live(tmp_path):
         assert (await c.get("/health")).json()["tts"] == "up"
         tts.up = False
         assert (await c.get("/health")).json()["tts"] == "down"
+
+
+# --- second M5 review: regressions ------------------------------------------------
+
+
+async def test_prefetch_redone_when_line_changes(tmp_path):
+    """A prefetched clip whose sentence changed (re-read transcript) is synthesized again."""
+    t = tmp_path / "t.jsonl"
+
+    def say_in_transcript(text):
+        t.write_text(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}))
+
+    tts = FakeTTS()
+    app = kokoro_app(tmp_path, tts)
+    async with client(app) as c:
+        await c.post("/enqueue", json=body("a", text="First."))
+        say_in_transcript("Old line.")
+        await c.post("/enqueue", json={**body("b", text=""), "transcript_path": str(t)})
+        first = (await c.get("/next?wait=1")).json()
+        await asyncio.sleep(0.05)
+        assert "api: Old line." in tts.calls  # prefetched while A plays
+        say_in_transcript("New line.")
+        await c.post(f"/played/{first['id']}", json={"status": "ok"})
+        second = (await c.get("/next?wait=1")).json()
+        assert second["text"] == "api: New line."
+        assert (await c.get(second["audio_url"])).content == b"ID3fake-mp3:api: New line."
+
+
+async def test_enqueue_during_playback_prefetches(tmp_path):
+    tts = FakeTTS()
+    app = kokoro_app(tmp_path, tts)
+    async with client(app) as c:
+        await c.post("/enqueue", json=body("a", text="First."))
+        await c.get("/next?wait=1")
+        await c.post("/enqueue", json=body("b", text="Arrives mid-play."))
+        await asyncio.sleep(0.05)
+        assert tts.calls == ["api: First.", "api: Arrives mid-play."]
+
+
+async def test_unspeakable_at_take_drops_prefetched_clip(tmp_path):
+    t = tmp_path / "t.jsonl"
+    t.write_text(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Speakable."}]}}))
+    app = kokoro_app(tmp_path, FakeTTS())
+    async with client(app) as c:
+        await c.post("/enqueue", json=body("a", text="First."))
+        await c.post("/enqueue", json={**body("b", text=""), "transcript_path": str(t)})
+        first = (await c.get("/next?wait=1")).json()
+        await asyncio.sleep(0.05)
+        t.write_text(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "```\ncode\n```"}]}}))
+        await c.post(f"/played/{first['id']}", json={"status": "ok"})
+        assert (await c.get("/next?wait=0.1")).status_code == 204
+    assert [p.stem for p in (tmp_path / "data/audio").glob("*.mp3")] == [first["id"]]
+    assert app.state.daemon.synth == {}
+
+
+async def test_cancelled_synthesis_is_retried(tmp_path):
+    tts = FakeTTS(delay=0.5)
+    app = kokoro_app(tmp_path, tts)
+    async with client(app) as c:
+        await c.post("/enqueue", json=body(text="Retry me."))
+        waiter = asyncio.create_task(c.get("/next?wait=2"))
+        await asyncio.sleep(0.1)
+        for _, task in list(app.state.daemon.synth.values()):
+            task.cancel()
+        r = await asyncio.wait_for(waiter, 5)
+        assert r.status_code == 200 and r.json()["text"] == "api: Retry me."
+
+
+def test_estimated_timings_match_kokoro_bitrate():
+    from parley.tts import estimate_timings
+
+    one_second_at_128k = 16000
+    timings = estimate_timings("one two three four", one_second_at_128k)
+    assert timings[-1]["end"] == pytest.approx(1.0, abs=0.01)
