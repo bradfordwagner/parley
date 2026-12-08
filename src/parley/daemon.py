@@ -32,7 +32,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from .config import Settings
-from .queue import Job, Spool, now_ms
+from .queue import Job, Pick, Spool, now_ms, rollup_line
 from .strip import fallback_line, strip
 from .tts import DOWN_FOR_S, Kokoro, TTSError
 
@@ -57,18 +57,36 @@ class PlayedBody(BaseModel):
 
 @dataclass
 class Item:
-    job: Job
+    """One spoken line: a single job, or a roll-up covering several stop jobs."""
+
+    pick: Pick
     text: str
     handed_at: float
     audio: Path | None = None  # mp3 from Kokoro; None means the player uses `say`
 
+    @property
+    def id(self) -> str:
+        return self.pick.id
+
+    @property
+    def jobs(self) -> list[Job]:
+        return self.pick.jobs
+
+    @property
+    def kind(self) -> str:
+        return "rollup" if self.pick.rollup else self.jobs[0].kind
+
+    @property
+    def repo(self) -> str:
+        return "" if self.pick.rollup else self.jobs[0].repo
+
     def payload(self) -> dict:
         return {
-            "id": self.job.id,
-            "repo": self.job.repo,
-            "kind": self.job.kind,
+            "id": self.id,
+            "repo": self.repo,
+            "kind": self.kind,
             "text": self.text,
-            "audio_url": f"/audio/{self.job.id}" if self.audio else "",
+            "audio_url": f"/audio/{self.id}" if self.audio else "",
         }
 
 
@@ -104,6 +122,11 @@ def last_assistant_text(transcript_path: str) -> str:
     return ""
 
 
+def line_for(pick: Pick) -> str:
+    """The sentence for a pick: the roll-up line, or the single job's line."""
+    return rollup_line(pick.jobs) if pick.rollup else spoken_line(pick.jobs[0])
+
+
 def spoken_line(job: Job) -> str:
     """The sentence to speak for a job, starting with the repo name; '' if nothing speakable."""
     if job.kind == "notify":
@@ -119,11 +142,12 @@ def spoken_line(job: Job) -> str:
 class Daemon:
     def __init__(self, settings: Settings, tts: Kokoro | None = None):
         self.settings = settings
-        self.spool = Spool(settings.spool, settings.ttl, settings.notify_ttl)
+        self.spool = Spool(settings.spool, settings.ttl, settings.notify_ttl, settings.max_backlog)
         self.tts = tts if tts is not None else Kokoro(settings.tts_url, settings.voice, settings.voice_speed)
         self.audio_dir = settings.audio
         self.audio_dir.mkdir(parents=True, exist_ok=True)
-        # Synthesis started ahead of time, by job id: the line in flight and the next one.
+        # Synthesis started ahead of time, by item id (a job id, or rollup-<id>):
+        # the line in flight and the next one.
         # Each entry keeps the text it was started for, since a stop job's line is read
         # from its transcript and can change between prefetch and take.
         self.synth: dict[str, tuple[str, asyncio.Task[Path | None]]] = {}
@@ -141,10 +165,18 @@ class Daemon:
         latency = (now_ms() - job.ts) / 1000
         print(f"parleyd: {job.repo} {job.kind} {path} {latency:.2f}s {extra}".rstrip(), flush=True)
 
+    def log_item(self, item: Item, path: str, extra: str = "") -> None:
+        if item.pick.rollup:
+            latency = (now_ms() - item.jobs[0].ts) / 1000
+            repos = ",".join(dict.fromkeys(j.repo for j in item.jobs))
+            print(f"parleyd: rollup({len(item.jobs)}: {repos}) {path} {latency:.2f}s {extra}".rstrip(), flush=True)
+        else:
+            self.log(item.jobs[0], path, extra)
+
     def enqueue(self, body: EnqueueBody) -> Job:
         job = self.spool.add(Job(ts=now_ms(), **body.model_dump()))
         if self.inflight is not None:
-            self._prefetch_next(self.inflight.job)  # a line queued while one plays is ready when it ends
+            self._prefetch_next()  # a line queued while one plays is ready when it ends
         self.wake.set()
         return job
 
@@ -174,48 +206,60 @@ class Daemon:
             return None
         return path
 
-    def _start_synth(self, job: Job, text: str) -> asyncio.Task[Path | None]:
-        entry = self.synth.get(job.id)
+    def _start_synth(self, key: str, text: str) -> asyncio.Task[Path | None]:
+        entry = self.synth.get(key)
         if entry is not None and entry[0] == text:
             return entry[1]
         if entry is not None:
-            self._discard_audio(job)  # started for an older version of the line
-        task = asyncio.create_task(self._synthesize(job.id, text))
-        self.synth[job.id] = (text, task)
+            self._discard_audio(key)  # started for an older version of the line
+        task = asyncio.create_task(self._synthesize(key, text))
+        self.synth[key] = (text, task)
         return task
 
-    def _discard_audio(self, job: Job) -> None:
-        """Forget a job's clip: cancel synthesis if running, delete files. Clips that never play don't pile up."""
-        entry = self.synth.pop(job.id, None)
+    def _discard_audio(self, key: str) -> None:
+        """Forget a line's clip: cancel synthesis if running, delete files. Clips that never play don't pile up."""
+        entry = self.synth.pop(key, None)
         if entry is not None and not entry[1].done():
             entry[1].cancel()
-        path = self._audio_path(job.id)
+        path = self._audio_path(key)
         path.unlink(missing_ok=True)
         path.with_suffix(".json").unlink(missing_ok=True)
 
-    def _prefetch_next(self, current: Job) -> None:
+    def _prefetch_next(self) -> None:
         """Start synthesizing the line after the one in flight, so there's no gap between lines."""
-        nxt = self.spool.peek(exclude=current.path)
-        if nxt is not None and nxt.id not in self.synth:
-            text = spoken_line(nxt)
+        busy = {j.path for j in self.inflight.jobs} if self.inflight else set()
+        pick, _ = self.spool.select(exclude=busy, apply=False)
+        if pick is not None:
+            # Not skipped when pick.id is already cached: a roll-up keeps its id while
+            # its line grows, and _start_synth restarts only when the text changed.
+            text = line_for(pick)
             if text:
-                self._start_synth(nxt, text)
+                self._start_synth(pick.id, text)
+
+    def _prune_synth(self, keep: set[str]) -> None:
+        """Drop prefetched clips whose line will no longer be spoken (e.g. a roll-up whose jobs changed)."""
+        for key in [k for k in self.synth if k not in keep]:
+            self._discard_audio(key)
 
     # --- queue ---------------------------------------------------------------
 
     def _take(self) -> Item | None:
         while True:
-            job, dropped = self.spool.next_job()
-            for d in dropped:
-                self._discard_audio(d)
-                self.log(d, "dropped", "stale")
-            if job is None:
+            pick, dropped = self.spool.select()
+            for job, reason in dropped:
+                self._discard_audio(job.id)
+                self.log(job, "dropped", reason)
+            if pick is None:
+                self._prune_synth(set())
                 return None
-            text = spoken_line(job)
+            waiting = {j.id for j in pick.jobs} | {p.stem for p in self.spool.pending()}
+            self._prune_synth(waiting | {pick.id})
+            text = line_for(pick)
             if text:
-                return Item(job, text, time.monotonic())
+                return Item(pick, text, time.monotonic())
+            job = pick.jobs[0]  # only a single job can be unspeakable; a roll-up always has words
             self.spool.remove(job)
-            self._discard_audio(job)  # a prefetch may have started while it was speakable
+            self._discard_audio(job.id)  # a prefetch may have started while it was speakable
             self.log(job, "dropped", "nothing speakable")
 
     async def next_item(self, timeout: float = LONG_POLL_S) -> Item | None:
@@ -225,12 +269,12 @@ class Daemon:
                 if self.inflight is None:
                     item = self._take()
                     if item is not None:
-                        cached = self.synth.get(item.job.id)
+                        cached = self.synth.get(item.id)
                         if cached is not None and cached[1].done() and (cached[1].cancelled() or cached[1].result() is None):
                             # Prefetch fell back to say (or was cancelled); Kokoro may be back by now, so try again.
-                            self.synth.pop(item.job.id)
+                            self.synth.pop(item.id)
                         # Shielded: a cancelled request must not cancel the shared task and leave it cached.
-                        task = self._start_synth(item.job, item.text)
+                        task = self._start_synth(item.id, item.text)
                         try:
                             item.audio = await asyncio.shield(task)
                         except asyncio.CancelledError:
@@ -238,10 +282,10 @@ class Daemon:
                             if current is not None and current.cancelling():
                                 raise  # this request itself is being cancelled
                             # The synthesis was cancelled under us: speak with say, retry Kokoro next time.
-                            self.synth.pop(item.job.id, None)
+                            self.synth.pop(item.id, None)
                             item.audio = None
                         self.inflight = item
-                        self._prefetch_next(item.job)
+                        self._prefetch_next()
                 if self.inflight is not None:
                     # A player that restarts mid-line gets the same item again.
                     return self.inflight
@@ -257,16 +301,19 @@ class Daemon:
 
     async def played(self, item_id: str, status: str) -> bool:
         async with self.lock:
-            if self.inflight is None or self.inflight.job.id != item_id:
+            if self.inflight is None or self.inflight.id != item_id:
                 return False
-            job, had_audio = self.inflight.job, self.inflight.audio is not None
-            self.spool.remove(job)
+            item, had_audio = self.inflight, self.inflight.audio is not None
+            for job in item.jobs:
+                self.spool.remove(job)
+                if item.pick.rollup:
+                    self._discard_audio(job.id)  # a single-line prefetch for a job the roll-up covered
             self.inflight = None
-            self.synth.pop(job.id, None)
+            self.synth.pop(item.id, None)
             if status != "ok":
-                self._discard_audio(job)  # kept only when played; history (M7) uses it
+                self._discard_audio(item.id)  # kept only when played; history (M7) uses it
             voice = {"ok": "kokoro", "say": "say", "failed": "failed"}[status]
-            self.log(job, f"trim+{voice}", "" if had_audio or status != "say" else "(kokoro down)")
+            self.log_item(item, f"trim+{voice}", "" if had_audio or status != "say" else "(kokoro down)")
         self.wake.set()
         return True
 
@@ -309,7 +356,7 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None) -> F
     @app.get("/audio/{item_id}")
     async def audio(item_id: str):
         item = daemon.inflight
-        if item is None or item.job.id != item_id or item.audio is None or not item.audio.exists():
+        if item is None or item.id != item_id or item.audio is None or not item.audio.exists():
             raise HTTPException(404, "no clip for that item")
         return FileResponse(item.audio, media_type="audio/mpeg")
 

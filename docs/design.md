@@ -172,11 +172,13 @@ Launchd pieces (`com.parley.*`) run with `KeepAlive`, so a plain kill would just
 
 One daemon is the only thing allowed to make sound, so sessions queue by construction; the rules below decide what gets said and in what order.
 
-1. **Order:** oldest job first. File names start with epoch milliseconds, so a sorted directory listing *is* the queue.
-2. **Staleness:** drop any `stop` job older than `PARLEY_TTL` (default 90 s) when it reaches the front. `notify` jobs get a longer TTL (default 10 min), since "needs approval" stays true until you act.
-3. **Coalescing:** if a session has several jobs waiting, speak only its newest `stop` job and delete the older ones. A session's `stop` also deletes its own pending `notify`.
-4. **Priority:** `notify` jumps ahead of `stop` jobs, because a blocked session is costing you time; a finished one isn't.
-5. **Backlog cap:** if more than `PARLEY_MAX_BACKLOG` (default 4) jobs are queued after coalescing, speak one roll-up instead: "3 sessions finished: api, web, dotfiles."
+1. **Order:** oldest job first. File names start with epoch milliseconds, so a sorted directory listing *is* the queue. (Jobs from different sessions in the same millisecond sort by session name; that is the only tie-break.)
+2. **Staleness:** drop any `stop` job older than `PARLEY_TTL` (default 90 s) before anything else is decided. `notify` jobs get a longer TTL (default 10 min), since "needs approval" stays true until you act.
+3. **Coalescing:** if a session has several jobs waiting, speak only its newest `stop` job and delete the older ones. A session's `stop` also deletes its own `notify` jobs that arrived before it (the question was answered); a `notify` that arrived after the `stop` stays. Of a session's remaining `notify` jobs, only the newest is kept.
+4. **Priority:** `notify` jumps ahead of `stop` jobs (oldest `notify` first), because a blocked session is costing you time; a finished one isn't. This holds even when the backlog is over the cap.
+5. **Backlog cap:** if more than `PARLEY_MAX_BACKLOG` (default 4) `stop` jobs are waiting after coalescing and no `notify` is, speak one roll-up line covering all of them instead: "6 sessions finished: api, web, dotfiles, infra, notes and 1 more." Repo names are de-duplicated in arrival order, at most five shown. The roll-up is one item (`kind: "rollup"`, id `rollup-<first job id>`); playing it completes every job it covers. Exactly at the cap, lines are spoken one by one.
+
+All five rules live in one pure function, `plan()` in `queue.py`, so each is unit-tested on in-memory jobs. Every drop is logged with its reason (`stale`, `superseded`, `answered`), and a dropped job's prefetched clip is deleted.
 6. **Prefix:** every line starts with the repo name so you know which terminal to look at.
 7. **Single instance:** parleyd takes an exclusive lock on `~/.parley/data` at startup and exits if it can't; Compose restarts it if it dies.
 
@@ -415,7 +417,7 @@ Work through the milestones in order; each one ends in something you can hear or
 - [x] **M0: Spike.** `parley-hook` reads Stop JSON, strips it, and pipes the first sentence straight to `say`. *Done when:* finishing a turn in any repo speaks one line.
 - [x] **M1: Stripper.** `strip.py` with unit tests over 10+ realistic synthetic `last_assistant_message` samples (code-heavy, list-heavy, diff, approval request). *Done when:* no output contains backticks, paths or URLs.
 - [x] **M2: Spool + daemon + player.** Hook only POSTs; parleyd drains the queue with ordering and TTL; the player plays one clip at a time. *Done when:* three sessions finishing within a second are spoken one after another, never overlapping.
-- [ ] **M3: Queue rules.** Coalescing, `notify` priority, backlog roll-up. *Done when:* tests cover each rule with synthetic job files.
+- [x] **M3: Queue rules.** Coalescing, `notify` priority, backlog roll-up. *Done when:* tests cover each rule with synthetic job files.
 - [ ] **M4: MLX summarizer.** MLX summary server, `llm.py`, prompt, timeout, output guardrails, fallback to trim, `parley models` and `parley bench`. *Done when:* a golden-transcript test shows lines ≤ 20 words starting with the repo name, killing the summary server falls back cleanly, and `parley bench` reports latency for the candidate models on this Mac.
 - [x] **M5: Kokoro voice.** TTS client with word timings, `say` fallback. *Done when:* stopping Kokoro switches to `say` with no lost jobs.
 - [ ] **M6: Install + control.** `compose.yaml`, `install-host.sh`, launchd plist, `parley` CLI (start, stop, restart, status, mute, flush, say). *Done when:* a fresh login starts everything, `parley mute` silences it, `parley stop` brings every piece down and `parley status` shows it, and `parley start` brings it all back healthy.

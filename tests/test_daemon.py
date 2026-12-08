@@ -308,3 +308,85 @@ def test_estimated_timings_match_kokoro_bitrate():
     one_second_at_128k = 16000
     timings = estimate_timings("one two three four", one_second_at_128k)
     assert timings[-1]["end"] == pytest.approx(1.0, abs=0.01)
+
+
+# --- M3: queue rules through the API ------------------------------------------------
+
+
+async def test_rollup_through_api(tmp_path):
+    app = kokoro_app(tmp_path, FakeTTS())
+    async with client(app) as c:
+        for r in ("api", "web", "dotfiles", "infra", "notes"):
+            await c.post("/enqueue", json=body(r, repo=r, text=f"{r} done."))
+        item = (await c.get("/next?wait=1")).json()
+        assert item["kind"] == "rollup" and item["repo"] == ""
+        # Same-millisecond arrivals from different sessions sort by session name, so check the set.
+        assert item["text"].startswith("5 sessions finished: ")
+        assert set(item["text"][21:-1].replace(" and ", ", ").split(", ")) == {"api", "web", "dotfiles", "infra", "notes"}
+        assert (await c.get(item["audio_url"])).status_code == 200
+        await c.post(f"/played/{item['id']}", json={"status": "ok"})
+        assert (await c.get("/health")).json()["queued"] == 0
+        assert (await c.get("/next?wait=0.1")).status_code == 204
+
+
+async def test_notify_spoken_before_waiting_stops(tmp_path):
+    app = kokoro_app(tmp_path, FakeTTS(up=False))
+    async with client(app) as c:
+        await c.post("/enqueue", json=body("a", repo="api", text="Done."))
+        await c.post("/enqueue", json=body("b", repo="web", kind="notify", text="Claude needs your permission"))
+        item = (await c.get("/next?wait=1")).json()
+        assert item["text"] == "web needs you: Claude needs your permission"
+
+
+async def test_coalesced_job_loses_its_prefetched_clip(tmp_path):
+    tts = FakeTTS()
+    app = kokoro_app(tmp_path, tts)
+    async with client(app) as c:
+        await c.post("/enqueue", json=body("x", text="Playing."))
+        first = (await c.get("/next?wait=1")).json()
+        await c.post("/enqueue", json=body("a", text="Old line from a."))
+        await asyncio.sleep(0.05)  # prefetched while x plays
+        await c.post("/enqueue", json=body("a", text="New line from a."))
+        await c.post(f"/played/{first['id']}", json={"status": "ok"})
+        second = (await c.get("/next?wait=1")).json()
+        assert second["text"] == "api: New line from a."
+    clips = sorted(p.stem for p in (tmp_path / "data/audio").glob("*.mp3"))
+    assert clips == sorted([first["id"], second["id"]])  # the superseded prefetch is gone
+
+
+async def test_rollup_discards_single_prefetches_of_covered_jobs(tmp_path):
+    tts = FakeTTS()
+    app = kokoro_app(tmp_path, tts)
+    async with client(app) as c:
+        await c.post("/enqueue", json=body("x", text="Playing."))
+        first = (await c.get("/next?wait=1")).json()
+        await c.post("/enqueue", json=body("a", repo="api", text="One."))
+        await asyncio.sleep(0.05)  # single-line prefetch for a
+        for r in ("b", "c", "d", "e"):
+            await c.post("/enqueue", json=body(r, repo=r, text="Done."))
+        await c.post(f"/played/{first['id']}", json={"status": "ok"})
+        item = (await c.get("/next?wait=1")).json()
+        assert item["kind"] == "rollup"
+        await c.post(f"/played/{item['id']}", json={"status": "ok"})
+    clips = sorted(p.stem for p in (tmp_path / "data/audio").glob("*.mp3"))
+    assert clips == sorted([first["id"], item["id"]])
+
+
+async def test_prefetched_rollup_redone_when_it_grows(tmp_path):
+    tts = FakeTTS()
+    app = kokoro_app(tmp_path, tts)
+    async with client(app) as c:
+        await c.post("/enqueue", json=body("x", text="Playing."))
+        first = (await c.get("/next?wait=1")).json()
+        for r in ("a", "b", "c", "d", "e"):
+            await c.post("/enqueue", json=body(r, repo=r, text="Done."))
+        await asyncio.sleep(0.05)
+        assert any(t.startswith("5 sessions finished") for t in tts.calls)
+        await c.post("/enqueue", json=body("f", repo="f", text="Done."))
+        await asyncio.sleep(0.05)
+        assert any(t.startswith("6 sessions finished") for t in tts.calls)  # redone while x still plays
+        await c.post(f"/played/{first['id']}", json={"status": "ok"})
+        item = (await c.get("/next?wait=1")).json()
+        assert item["text"].startswith("6 sessions finished") and item["audio_url"]
+        # The grown roll-up was synthesized once, ahead of time, not again at take.
+        assert sum(t.startswith("6 sessions finished") for t in tts.calls) == 1
