@@ -1,4 +1,9 @@
-"""The `parley` command. M4 ships `models` and `bench`; start/stop/status/mute/say/flush/tui come in M6-M7.
+"""The `parley` command.
+
+    parley start|stop [PIECE]                      everything, or one of: kokoro, mlx-summary, daemon, player
+    parley restart [PIECE]
+    parley status                                  one row per piece; exits non-zero if anything is down
+    parley mute | unmute | flush | say TEXT
 
     parley models                                  this Mac, the recommended tier, models in use and on disk
     parley models use --summary REPO [--thread REPO|off]   download if needed, save to ~/.parley/env
@@ -20,7 +25,7 @@ from pathlib import Path
 
 import httpx
 
-from . import models
+from . import control, models
 from .config import Settings
 from .llm import MLXChat
 from .summarize import summarize
@@ -228,12 +233,33 @@ def main(argv: list[str] | None = None) -> None:
     pb.add_argument("--download", action="store_true", help="download candidates that aren't on disk")
     pb.add_argument("-v", "--verbose", action="store_true", help="print every line each model wrote")
 
+    for name, fn, help_ in (
+        ("start", control.cmd_start, "start everything (or one piece) and wait until healthy"),
+        ("stop", control.cmd_stop, "stop everything (or one piece) until the next login or start"),
+        ("restart", control.cmd_restart, "stop then start everything (or one piece)"),
+    ):
+        sp = sub.add_parser(name, help=help_)
+        sp.add_argument("piece", nargs="?", choices=control.COMPONENTS)
+        sp.set_defaults(fn=fn)
+    for name, fn, help_ in (
+        ("status", control.cmd_status, "one row per piece; exit 1 if anything is down"),
+        ("mute", control.cmd_mute, "drop lines until unmuted; everything keeps running"),
+        ("unmute", control.cmd_unmute, "speak again"),
+        ("flush", control.cmd_flush, "delete every waiting line"),
+    ):
+        sub.add_parser(name, help=help_).set_defaults(fn=fn)
+    ps = sub.add_parser("say", help="queue a line through the normal path (for testing)")
+    ps.add_argument("text", nargs="+")
+    ps.set_defaults(fn=control.cmd_say)
+
     args = p.parse_args(argv)
     s = Settings.from_env()
     if args.cmd == "models":
         (cmd_models_use if args.action == "use" else cmd_models)(args, s)
     elif args.cmd == "bench":
         cmd_bench(args, s)
+    else:
+        args.fn(args, s)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,329 @@
+"""`parley start|stop|restart|status|mute|unmute|say|flush`: control the installed pieces.
+
+Pieces and how each runs (see docs/design.md, "parley CLI"):
+    kokoro        launchd agent com.parley.kokoro       (native, GPU)
+    mlx-summary   launchd agent com.parley.mlx-summary  (native, GPU)
+    daemon        parleyd + forwarder in Docker Compose
+    player        launchd agent com.parley.player       (host audio)
+
+Launchd agents run with KeepAlive, so a plain kill respawns them: stop uses
+`launchctl bootout` (unloaded for this login only; the plist stays in
+~/Library/LaunchAgents and loads again at the next login), start uses
+`launchctl bootstrap` then `kickstart`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import httpx
+
+from . import models
+from .config import Settings
+
+LAUNCH_AGENTS = Path.home() / "Library" / "LaunchAgents"
+START_ORDER = ["kokoro", "mlx-summary", "daemon", "player"]
+COMPONENTS = START_ORDER
+
+
+def load_env(s: Settings) -> None:
+    """Bring ~/.parley/env into this process (for compose and launchctl); exported values win."""
+    for k, v in models.read_env(s.home).items():
+        os.environ.setdefault(k, v)
+
+
+def repo_dir() -> Path:
+    env = os.environ.get("PARLEY_REPO")
+    if env:
+        return Path(env).expanduser()
+    here = Path(__file__).resolve().parents[2]  # editable install / dev checkout
+    if (here / "compose.yaml").exists():
+        return here
+    sys.exit("parley: can't find the parley checkout; set PARLEY_REPO in ~/.parley/env (scripts/install-host.sh does)")
+
+
+# --- launchd ---------------------------------------------------------------------------
+
+
+def _label(name: str) -> str:
+    return f"com.parley.{name}"
+
+
+def _domain() -> str:
+    return f"gui/{os.getuid()}"
+
+
+def _launchctl(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["launchctl", *args], capture_output=True, text=True)
+
+
+def agent_installed(name: str) -> bool:
+    return (LAUNCH_AGENTS / f"{_label(name)}.plist").exists()
+
+
+def agent_pid(name: str) -> int | None:
+    """PID if the agent is loaded and running, else None."""
+    r = _launchctl("print", f"{_domain()}/{_label(name)}")
+    if r.returncode != 0:
+        return None
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if line.startswith("pid = "):
+            return int(line.split("=", 1)[1])
+    return None
+
+
+def agent_loaded(name: str) -> bool:
+    return _launchctl("print", f"{_domain()}/{_label(name)}").returncode == 0
+
+
+def agent_start(name: str) -> None:
+    if not agent_loaded(name):
+        _launchctl("bootstrap", _domain(), str(LAUNCH_AGENTS / f"{_label(name)}.plist"))
+    _launchctl("kickstart", f"{_domain()}/{_label(name)}")
+
+
+def agent_stop(name: str) -> None:
+    if agent_loaded(name):
+        _launchctl("bootout", f"{_domain()}/{_label(name)}")
+
+
+# --- docker compose -------------------------------------------------------------------
+
+
+def compose(*args: str, check: bool = True, quiet: bool = False) -> subprocess.CompletedProcess:
+    repo = repo_dir()
+    cmd = ["docker", "compose", "-f", str(repo / "compose.yaml"), "--project-directory", str(repo), *args]
+    return subprocess.run(cmd, check=check, text=True, capture_output=quiet)
+
+
+def docker_up() -> bool:
+    return subprocess.run(["docker", "info"], capture_output=True).returncode == 0
+
+
+def containers() -> dict[str, str]:
+    """{service: state} for parley's containers, or {} if Docker isn't answering."""
+    if not docker_up():
+        return {}
+    r = compose("ps", "--all", "--format", "json", check=False, quiet=True)
+    out = {}
+    for line in (r.stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rows = json.loads(line)
+        except ValueError:
+            continue
+        for row in rows if isinstance(rows, list) else [rows]:
+            out[row.get("Service", "?")] = row.get("State", "?")
+    return out
+
+
+# --- health -----------------------------------------------------------------------------
+
+
+def _get(url: str, timeout: float = 1.0) -> httpx.Response | None:
+    try:
+        return httpx.get(url, timeout=timeout)
+    except httpx.HTTPError:
+        return None
+
+
+def _ports(s: Settings) -> dict[str, int]:
+    return {
+        "kokoro": int(os.environ.get("PARLEY_KOKORO_PORT") or 8890),
+        "mlx-summary": int(os.environ.get("PARLEY_SUMMARY_PORT") or 8891),
+        "daemon": s.port,
+    }
+
+
+def healthy(name: str, s: Settings) -> bool:
+    p = _ports(s)
+    if name == "kokoro":
+        r = _get(f"http://127.0.0.1:{p['kokoro']}/health")
+    elif name == "mlx-summary":
+        r = _get(f"http://127.0.0.1:{p['mlx-summary']}/v1/models")
+    elif name == "daemon":
+        r = _get(f"http://127.0.0.1:{p['daemon']}/health")
+    else:  # player: running is healthy
+        return agent_pid("player") is not None
+    return r is not None and r.status_code == 200
+
+
+@dataclass
+class Row:
+    name: str
+    runs_as: str
+    running: bool
+    healthy: bool
+    detail: str = ""
+
+
+def rows(s: Settings) -> list[Row]:
+    p = _ports(s)
+    c = containers()
+    out = []
+    for name in ("kokoro", "mlx-summary"):
+        pid = agent_pid(name)
+        ok = healthy(name, s)
+        how = "launchd" if agent_installed(name) else "not installed"
+        detail = f"127.0.0.1:{p[name]}" + (f", pid {pid}" if pid else "")
+        if ok and not pid:
+            detail += " (not parley's agent: dev run?)"
+        out.append(Row(name, how, bool(pid) or ok, ok, detail))
+    for svc in ("parleyd", "forwarder"):
+        state = c.get(svc, "absent")
+        ok = state == "running" and (svc != "parleyd" or healthy("daemon", s))
+        out.append(Row(svc, "docker", state == "running", ok, state if svc != "parleyd" else f"127.0.0.1:{p['daemon']}, {state}"))
+    pid = agent_pid("player")
+    out.append(Row("player", "launchd" if agent_installed("player") else "not installed", bool(pid), bool(pid), f"pid {pid}" if pid else ""))
+    return out
+
+
+def health_json(s: Settings) -> dict:
+    r = _get(f"http://127.0.0.1:{s.port}/health")
+    return r.json() if r is not None and r.status_code == 200 else {}
+
+
+# --- commands ----------------------------------------------------------------------------
+
+
+def print_status(s: Settings) -> bool:
+    all_ok = True
+    print(f"{'piece':12s} {'runs as':14s} {'state':9s} detail")
+    for row in rows(s):
+        state = "ok" if row.healthy else ("starting" if row.running else "down")
+        all_ok &= row.healthy
+        print(f"{row.name:12s} {row.runs_as:14s} {state:9s} {row.detail}")
+    h = health_json(s)
+    if h:
+        print(f"\nsummary model: {models.in_use(s.home)}   voice: {s.voice}   "
+              f"muted: {'yes' if h.get('muted') else 'no'}   queued: {h.get('queued', 0)}")
+    return all_ok
+
+
+def cmd_status(args, s: Settings) -> None:
+    load_env(s)
+    sys.exit(0 if print_status(s) else 1)
+
+
+def _wait_healthy(names: list[str], s: Settings, timeout: float = 90) -> list[str]:
+    deadline = time.time() + timeout
+    pending = list(names)
+    while pending and time.time() < deadline:
+        pending = [n for n in pending if not healthy(n, s)]
+        if pending:
+            time.sleep(0.5)
+    return pending
+
+
+def _dev_run_active(s: Settings) -> bool:
+    """parleyd answers but isn't the container: scripts/dev.sh run owns the port."""
+    return healthy("daemon", s) and containers().get("parleyd") != "running"
+
+
+def start(names: list[str], s: Settings) -> None:
+    load_env(s)
+    if "daemon" in names:
+        if not docker_up():
+            sys.exit("parley: Docker isn't running (start Colima or Docker Desktop), then run parley start again")
+        if _dev_run_active(s):
+            sys.exit(f"parley: a development parleyd (scripts/dev.sh run) is using port {s.port}; stop it first")
+    for name in START_ORDER:
+        if name not in names:
+            continue
+        if name == "daemon":
+            print("starting parleyd and the forwarder ...")
+            compose("up", "-d", "--build", "--quiet-pull", quiet=True)
+        elif not agent_installed(name):
+            print(f"skip {name}: not installed (scripts/install-host.sh)")
+        elif healthy(name, s) and agent_pid(name) is None:
+            print(f"skip {name}: already running outside launchd (dev run?)")
+        else:
+            print(f"starting {name} ...")
+            agent_start(name)
+    waiting = [n for n in names if n != "player" and (n == "daemon" or agent_installed(n))]
+    late = _wait_healthy(waiting, s)
+    print()
+    print_status(s)
+    # Only the pieces asked for decide the exit code: `parley start kokoro` succeeds
+    # when Kokoro is healthy, whatever else is down.
+    if late:
+        sys.exit(f"\nparley: not healthy after 90 s: {', '.join(late)} (logs in {s.home / 'logs'}, or docker compose logs)")
+
+
+def stop(names: list[str], s: Settings) -> None:
+    load_env(s)
+    for name in reversed(START_ORDER):
+        if name not in names:
+            continue
+        if name == "daemon":
+            if docker_up():
+                print("stopping parleyd and the forwarder ...")
+                compose("stop", quiet=True, check=False)
+        elif agent_loaded(name):
+            print(f"stopping {name} ...")
+            agent_stop(name)
+    print()
+    print_status(s)
+
+
+def _pieces(arg: str | None) -> list[str]:
+    if not arg:
+        return list(COMPONENTS)
+    if arg not in COMPONENTS:
+        sys.exit(f"parley: unknown piece {arg!r}; one of: {', '.join(COMPONENTS)}")
+    return [arg]
+
+
+def cmd_start(args, s): start(_pieces(getattr(args, "piece", None)), s)
+
+
+def cmd_stop(args, s):
+    stop(_pieces(getattr(args, "piece", None)), s)
+
+
+def cmd_restart(args, s):
+    names = _pieces(args.piece)
+    stop(names, s)
+    print()
+    start(names, s)
+
+
+def _post(s: Settings, path: str, payload: dict | None = None) -> dict:
+    try:
+        r = httpx.post(f"http://127.0.0.1:{s.port}{path}", json=payload, timeout=3)
+        r.raise_for_status()
+        return r.json()
+    except httpx.HTTPError:
+        sys.exit("parley: parleyd isn't answering (parley start)")
+
+
+def cmd_mute(args, s):
+    _post(s, "/mute")
+    print("muted: lines are dropped until parley unmute (everything keeps running)")
+
+
+def cmd_unmute(args, s):
+    _post(s, "/unmute")
+    print("unmuted")
+
+
+def cmd_flush(args, s):
+    n = _post(s, "/flush")["flushed"]
+    print(f"flushed {n} waiting line{'s' if n != 1 else ''}")
+
+
+def cmd_say(args, s):
+    text = " ".join(args.text).strip()
+    if not text:
+        sys.exit("parley say: give some text")
+    _post(s, "/enqueue", {"session": "parley-say", "repo": "parley", "kind": "stop", "text": text})
+    print("queued")

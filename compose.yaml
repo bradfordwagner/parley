@@ -1,0 +1,53 @@
+# parley: parleyd + the forwarder. The model servers and Kokoro run
+# natively on the host for the GPU (see docs/design.md, "Packaging").
+#
+#   docker compose up -d --build     (parley start does this, with ~/.parley/env loaded)
+#
+# parleyd sits on an internal network with no route out. The forwarder is the only
+# bridge: it publishes the API on the host's 127.0.0.1, and passes exactly the
+# Kokoro and summary-model ports through to the host.
+name: parley
+
+services:
+  parleyd:
+    build: .
+    image: parley/parleyd:local
+    restart: unless-stopped
+    networks: [internal]
+    environment:
+      PARLEY_HOME: ${HOME}/.parley
+      PARLEY_PORT: "7777"
+      PARLEY_TTS_URL: http://forwarder:${PARLEY_KOKORO_PORT:-8890}
+      PARLEY_SUMMARY_URL: http://forwarder:${PARLEY_SUMMARY_PORT:-8891}
+      PARLEY_VOICE: ${PARLEY_VOICE:-af_heart}
+      PARLEY_VOICE_SPEED: ${PARLEY_VOICE_SPEED:-1.0}
+      PARLEY_MODEL: ${PARLEY_MODEL:-mlx-community/Qwen3.5-4B-MLX-4bit}
+      PARLEY_TTL: ${PARLEY_TTL:-90}
+      PARLEY_NOTIFY_TTL: ${PARLEY_NOTIFY_TTL:-600}
+      PARLEY_MAX_BACKLOG: ${PARLEY_MAX_BACKLOG:-4}
+      PARLEY_SUMMARY_TIMEOUT: ${PARLEY_SUMMARY_TIMEOUT:-4}
+    volumes:
+      # Same absolute paths as on the host, so paths in jobs work unchanged.
+      - ${HOME}/.parley/data:${HOME}/.parley/data
+      - ${HOME}/.claude/projects:${HOME}/.claude/projects:ro
+
+  forwarder:
+    image: alpine/socat:1.8.1.1
+    restart: unless-stopped
+    networks: [internal, egress]
+    ports:
+      - "127.0.0.1:${PARLEY_PORT:-7777}:7777"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        socat TCP-LISTEN:7777,fork,reuseaddr TCP:parleyd:7777 &
+        socat TCP-LISTEN:${PARLEY_KOKORO_PORT:-8890},fork,reuseaddr TCP:host.docker.internal:${PARLEY_KOKORO_PORT:-8890} &
+        socat TCP-LISTEN:${PARLEY_SUMMARY_PORT:-8891},fork,reuseaddr TCP:host.docker.internal:${PARLEY_SUMMARY_PORT:-8891} &
+        wait
+
+networks:
+  internal:
+    internal: true
+  egress: {}

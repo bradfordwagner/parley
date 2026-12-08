@@ -62,13 +62,25 @@ Everything except the GPU workloads ships as one Docker Compose project. On the 
 **Why two host scripts remain**
 
 - **Hook (`parley-hook`)**: Claude Code runs hooks on the host, so the hook is a few lines of shell that `curl -m 0.5` POSTs the hook JSON to `localhost:<port>/enqueue` and exits. If the stack is down, the POST fails silently.
-- **Player (`parley-player`)**: Docker Desktop containers on macOS can't reach the Mac's speakers, so a small launchd-run loop long-polls `GET /next`, fetches the clip, plays it with `mpv` (one clip at a time), and reports back with `POST /played/{id}`. With no clip, or if `mpv` fails, it speaks the sentence with `say`. The single long-lived `mpv` with an IPC socket, needed for replay seeking, arrives with the TUI in M7. One player loop means one voice. See "Player protocol" below.
+- **Player (`parley-player`)**: containers on macOS (Docker Desktop or Colima) can't reach the Mac's speakers, so a small launchd-run loop long-polls `GET /next`, fetches the clip, plays it with `mpv` (one clip at a time), and reports back with `POST /played/{id}`. With no clip, or if `mpv` fails, it speaks the sentence with `say`. The single long-lived `mpv` with an IPC socket, needed for replay seeking, arrives with the TUI in M7. One player loop means one voice. See "Player protocol" below.
 
 **Why MLX and Kokoro sit outside Docker:** Docker on macOS has no GPU access, so both would fall back to the CPU in a container. Running them natively keeps the gap between a session finishing and hearing it short. The boundary stays clean: `parleyd` only knows `PARLEY_SUMMARY_URL`, `PARLEY_THREAD_URL` and `PARLEY_TTS_URL`, and talks to the model servers through the OpenAI-style `/v1/chat/completions` API, so another runtime can be added later without touching the rest of parleyd (see Roadmap).
 
 **Why MLX:** it is Apple's own open-source library, installed from PyPI, usually the fastest runtime on Apple Silicon, and it has no separate vendor app, auto-updater or model registry. Models come from Hugging Face (`mlx-community` builds of Qwen3.5) and live under `~/.parley/models`. Known limits, from the `mlx-lm` source and docs: one model per server process; thinking is switched per request with `chat_template_kwargs: {"enable_thinking": ...}` (in the source, not the docs, so `mlx-lm` is pinned); `mlx_lm.server` is "not recommended for production" because its security checks are basic, so it listens only on `127.0.0.1`. Voice input stays out of this project: Handy with Parakeet already handles dictation into Claude Code.
 
-**Shipping it:** `docker compose up -d` plus `scripts/install-host.sh`, which sets up the MLX venv in `~/.parley/mlx` and parley's own Kokoro in `~/.parley/kokoro`, picks models for this Mac and downloads them (see "Choosing models"), checks the Homebrew requirements (see README), copies the two scripts to `~/.parley/bin`, adds the hooks to `~/.claude/settings.json`, and loads the launchd agents.
+**Shipping it:** one command, `scripts/install-host.sh` (safe to re-run; `--uninstall` reverses it). In order, it:
+1. checks the Homebrew requirements and that Docker answers (Docker Desktop or Colima; with Colima it reminds you to `brew services start colima` so Docker is up at login), and refuses to run while a development parley (`scripts/dev.sh run`) holds the port;
+2. installs parley's own Kokoro (`~/.parley/kokoro`) and the MLX runtime (`~/.parley/mlx`), if missing;
+3. proposes the summary model for this Mac's memory (asks to confirm; `--yes` accepts), keeps a choice you already made, and downloads it with `parley models use`;
+4. installs the `parley` command with `uv tool install --editable` (`~/.local/bin/parley`);
+5. copies `parley-hook`, `parley-player` and `parley-service` to `~/.parley/bin` and records `PARLEY_REPO` (the checkout, for Compose) in `~/.parley/env`;
+6. points the Claude Code hooks at `~/.parley/bin/parley-hook` (other hooks kept, backup made);
+7. renders the launchd agents into `~/.parley/launchd/` and symlinks them into `~/Library/LaunchAgents/`;
+8. runs `parley start`.
+
+**Login:** four agents, all `RunAtLoad`. `com.parley.kokoro`, `com.parley.mlx-summary` and `com.parley.player` are `KeepAlive` services started through `parley-service` (the same script `scripts/dev.sh run` uses). `com.parley.daemon` runs once: it waits up to 5 minutes for Docker, then `docker compose up -d`. It exists because Compose's `restart: unless-stopped` does not restart containers that `parley stop` stopped, even after a reboot. The agents get `PATH` with Homebrew (`/opt/homebrew/bin`) so the player finds `mpv`, `jq` and `curl`.
+
+**Inside Compose:** parleyd is on an `internal: true` network. The forwarder (`alpine/socat`) sits on that network and a normal one: it publishes `127.0.0.1:${PARLEY_PORT}` to parleyd, and listens on the Kokoro and summary ports to pass them to `host.docker.internal`. parleyd's `PARLEY_TTS_URL` and `PARLEY_SUMMARY_URL` point at `http://forwarder:<port>`. Verified with Colima: from parleyd, the internet and `host.docker.internal` are unreachable; only the forwarder's ports answer. `~/.parley/data` (read-write) and `~/.claude/projects` (read-only) are mounted at the same absolute paths. The image is `python:3.12.13-slim` with dependencies from `uv.lock`; the forwarder is pinned to `alpine/socat:1.8.1.1`.
 
 **Where parley writes on the host:** everything parley creates lives under `PARLEY_HOME` (default `~/.parley`):
 
@@ -152,6 +164,7 @@ Only two writes fall outside it, because other tools fix the location: the hook 
 | `GET /audio/{id}` | player | The clip for a pending item. |
 | `POST /played/{id}` | player | Reports `{"status": "ok" \| "say" \| "failed"}`. parleyd writes history only for `ok` or `say`. Every status deletes the job; `failed` drops it without history, so a line that can't be played is never retried. |
 | `POST /mute`, `POST /unmute` | CLI | While muted, the hook still enqueues and parleyd drops jobs as they reach the front. State survives restarts (`~/.parley/data/muted`). |
+| `POST /flush` | CLI | Deletes every waiting job and its prepared clip; returns `{"flushed": n}`. |
 | `POST /hold`, `POST /release` | TUI | Pause and resume the live queue during replays and threads. |
 | `POST /replay/{id}` | TUI | Queues a history clip for the player to load next, ahead of live lines. |
 
@@ -161,11 +174,11 @@ Only two writes fall outside it, because other tools fix the location: the hook 
 | --- | --- |
 | `parley start` | Starts every piece in order: Kokoro, the MLX servers, `docker compose up -d` (parleyd and the forwarder), then the player. Waits for each health check (Kokoro `/health`, MLX `/v1/models`, parleyd `/health`) up to a timeout, then prints the same table as `status`. Already-running pieces are left alone, so it is safe to run twice. Exits non-zero if any piece fails to come up, naming it. If Docker Desktop is not running, says so and stops there. |
 | `parley stop` | Stops everything in reverse order: player, `docker compose stop`, MLX servers, Kokoro. Frees the model memory (several GB). Jobs already in the spool stay there and are handled after the next start, subject to their TTL. Login autostart is unchanged, so everything comes back at the next login unless you stop it again. |
-| `parley restart [component]` | `stop` then `start`, for everything or one piece: `player`, `daemon`, `mlx-summary`, `mlx-thread`, `kokoro`. |
+| `parley start [piece]`, `parley stop [piece]`, `parley restart [piece]` | Everything, or one piece: `kokoro`, `mlx-summary`, `daemon` (parleyd and the forwarder), `player` (`mlx-thread` joins in M8). With one piece, only that piece decides the exit code. `start` skips a service already answering outside launchd (a development run) and refuses to start the daemon while `scripts/dev.sh run` holds the port. |
 | `parley status` | One row per piece (player, parleyd, forwarder, MLX summary, MLX thread, Kokoro): running or not, port, health, plus models in use, mute state and queue length. Exits non-zero if anything that should be running is not. |
-| `parley mute` / `unmute` | Silences speech but keeps everything running and warm. Use `mute` for a quiet hour, `stop` to free memory. |
+| `parley mute` / `unmute` | Silences speech but keeps everything running and warm: jobs still arrive and are dropped as they reach the front (logged `dropped … muted`). The state is a file, `~/.parley/data/muted`, so it survives restarts. Use `mute` for a quiet hour, `stop` to free memory. |
 | `parley say <text>` | Speaks a line through the normal queue; useful for testing. |
-| `parley flush` | Deletes every queued job. |
+| `parley flush` | Deletes every waiting job and its prepared clip; the line playing finishes. |
 | `parley models`, `parley bench` | See "Choosing models". |
 | `parley tui` | The replay and thread UI. |
 
@@ -345,11 +358,11 @@ Hooks live in user-level settings so every repo gets them; everything else is co
 | `PARLEY_THREAD_MODEL` | picked by `parley models` | Thread model; `off` disables threads |
 | `PARLEY_SUMMARY_PORT` | `8891` | MLX summary server port |
 | `PARLEY_THREAD_PORT` | `8892` | MLX thread server port |
-| `PARLEY_SUMMARY_URL` | `http://host.docker.internal:${PARLEY_SUMMARY_PORT}` in the container, `http://127.0.0.1:${PARLEY_SUMMARY_PORT}` natively | Summary endpoint |
+| `PARLEY_SUMMARY_URL` | `http://forwarder:${PARLEY_SUMMARY_PORT}` in Compose, `http://127.0.0.1:${PARLEY_SUMMARY_PORT}` natively | Summary endpoint |
 | `PARLEY_THREAD_URL` | `http://host.docker.internal:${PARLEY_THREAD_PORT}` | Thread endpoint |
 | `PARLEY_SUMMARY_TIMEOUT` | `4` | Seconds before falling back to plain trim |
 | `PARLEY_KOKORO_PORT` | `8890` | Port parley's own Kokoro listens on; the launchd agent, forwarder and `PARLEY_TTS_URL` all follow it |
-| `PARLEY_TTS_URL` | `http://host.docker.internal:${PARLEY_KOKORO_PORT}` (`http://127.0.0.1:${PARLEY_KOKORO_PORT}` when parleyd runs outside a container, as with `scripts/dev.sh run`) | parley's own Kokoro-FastAPI |
+| `PARLEY_TTS_URL` | `http://forwarder:${PARLEY_KOKORO_PORT}` in Compose (`http://127.0.0.1:${PARLEY_KOKORO_PORT}` when parleyd runs outside a container, as with `scripts/dev.sh run`) | parley's own Kokoro-FastAPI |
 | `PARLEY_VOICE` | `af_heart` | Kokoro voice; fixed so every session sounds the same |
 | `PARLEY_VOICE_SPEED` | `1.0` | Kokoro speaking speed |
 | `PARLEY_KOKORO_DEVICE` | `mps` | Where Kokoro runs: `mps` (Apple Silicon GPU), `cpu`, `cuda` (NVIDIA) or `rocm` (AMD). Set it before `kokoro-install` too, which installs the matching PyTorch build |
@@ -379,16 +392,19 @@ parley/
     history.py               # SQLite history + timings
     threads.py               # seed builder, tool loop, thread store
     tui.py                   # Textual replay + thread UI
-    cli.py                   # parley models|bench (M4); start|stop|restart|status|mute|unmute|say|flush|tui (M6-M7)
+    cli.py                   # the parley command: models|bench, start|stop|restart|status|mute|unmute|say|flush (tui in M7)
+    control.py               # start/stop/status over launchd and Docker Compose
     roots.py                 # repo-root and tool-path validation
   host/
     parley-hook              # Claude Code hook
     parley-player            # mpv player loop
+    parley-service           # runs kokoro | mlx-summary | daemon for launchd and dev.sh
+    com.parley.daemon.plist  # launchd agent: once at login, start parleyd + forwarder
     com.parley.player.plist  # launchd agent: player
     com.parley.kokoro.plist  # launchd agent: parley's own Kokoro
     com.parley.mlx-summary.plist  # launchd agent: MLX summary server
     com.parley.mlx-thread.plist   # launchd agent: MLX thread server
-  scripts/install-host.sh    # host setup: MLX, Kokoro, models, hooks
+  scripts/install-host.sh    # installer: requirements, Kokoro, MLX + model, parley command, hooks, agents, start; --uninstall
   scripts/dev.sh             # until M6: hooks, MLX and Kokoro install, Kokoro benchmark, run everything in a terminal
   tests/                     # unit tests + golden transcripts (synthetic or scrubbed, never real work);
                              # test_golden.py needs the real model (pytest -m model), skipped in CI
@@ -424,7 +440,7 @@ Work through the milestones in order; each one ends in something you can hear or
 - [x] **M3: Queue rules.** Coalescing, `notify` priority, backlog roll-up. *Done when:* tests cover each rule with synthetic job files.
 - [x] **M4: MLX summarizer.** MLX summary server, `llm.py`, prompt, timeout, output guardrails, fallback to trim, `parley models` and `parley bench`. *Done when:* a golden-transcript test shows lines ≤ 20 words starting with the repo name, killing the summary server falls back cleanly, and `parley bench` reports latency for the candidate models on this Mac.
 - [x] **M5: Kokoro voice.** TTS client with word timings, `say` fallback. *Done when:* stopping Kokoro switches to `say` with no lost jobs.
-- [ ] **M6: Install + control.** `compose.yaml`, `install-host.sh`, launchd plist, `parley` CLI (start, stop, restart, status, mute, flush, say). *Done when:* a fresh login starts everything, `parley mute` silences it, `parley stop` brings every piece down and `parley status` shows it, and `parley start` brings it all back healthy.
+- [x] **M6: Install + control.** `compose.yaml`, `install-host.sh`, launchd plist, `parley` CLI (start, stop, restart, status, mute, flush, say). *Done when:* a fresh login starts everything, `parley mute` silences it, `parley stop` brings every piece down and `parley status` shows it, and `parley start` brings it all back healthy.
 - [ ] **M7: History and replay TUI.** History records, timings, endpoints, `mpv` control, `parley tui`. *Done when:* you can pick yesterday's line, scrub it, click a word to jump there, and open the full message.
 - [ ] **M8: Deep-dive threads.** Seed builder, read-only tool loop, thread store, egress lockdown, TUI thread pane. *Done when:* pressing `t` on a played line opens a thread that answers from the repo and transcript, and a packet capture shows no traffic leaving the Mac.
 

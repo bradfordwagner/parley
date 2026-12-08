@@ -170,6 +170,46 @@ class Daemon:
         self.inflight: Item | None = None
         self.lock = asyncio.Lock()
         self.stopping = False
+        self.muted_file = settings.data / "muted"  # survives restarts
+
+    @property
+    def muted(self) -> bool:
+        return self.muted_file.exists()
+
+    def set_muted(self, on: bool) -> None:
+        if on:
+            self.muted_file.touch()
+        else:
+            self.muted_file.unlink(missing_ok=True)
+            self.wake.set()
+
+    def flush(self) -> int:
+        """Delete every waiting job (not the line in flight) and its prepared clip."""
+        busy = {j.path for j in self.inflight.jobs} if self.inflight else set()
+        n = 0
+        for path in self.spool.pending():
+            if path in busy:
+                continue
+            path.unlink(missing_ok=True)
+            self._discard_audio(path.stem)
+            n += 1
+        self._prune_synth({self.inflight.id} if self.inflight else set())
+        return n
+
+    def _drop_while_muted(self) -> None:
+        """Muted: jobs still arrive (the hook doesn't know), and are dropped as they reach the front."""
+        while True:
+            pick, dropped = self.spool.select()
+            for job, reason in dropped:
+                self._discard_audio(job.id)
+                self.log(job, "dropped", reason)
+            if pick is None:
+                return
+            for job in pick.jobs:
+                self.spool.remove(job)
+                self._discard_audio(job.id)
+                self.log(job, "dropped", "muted")
+            self._discard_audio(pick.id)
 
     def stop(self) -> None:
         """Release any waiting long-poll so shutdown doesn't wait for it."""
@@ -317,7 +357,9 @@ class Daemon:
         deadline = time.monotonic() + timeout
         while not self.stopping:
             async with self.lock:
-                if self.inflight is None:
+                if self.inflight is None and self.muted:
+                    self._drop_while_muted()
+                if self.inflight is None and not self.muted:
                     item = self._take()
                     if item is not None:
                         cached = self.synth.get(item.id)
@@ -402,6 +444,7 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
             "queued": len(daemon.spool.pending()),
             "tts": "up" if tts_up else "down",
             "model": "up" if model_up else "down",
+            "muted": daemon.muted,
         }
 
     @app.post("/enqueue", status_code=202)
@@ -425,6 +468,21 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         if item is None or item.id != item_id or item.audio is None or not item.audio.exists():
             raise HTTPException(404, "no clip for that item")
         return FileResponse(item.audio, media_type="audio/mpeg")
+
+    @app.post("/mute")
+    async def mute() -> dict:
+        daemon.set_muted(True)
+        return {"muted": True}
+
+    @app.post("/unmute")
+    async def unmute() -> dict:
+        daemon.set_muted(False)
+        return {"muted": False}
+
+    @app.post("/flush")
+    async def flush() -> dict:
+        async with daemon.lock:
+            return {"flushed": daemon.flush()}
 
     @app.post("/played/{item_id}")
     async def played(item_id: str, body: PlayedBody) -> dict:
