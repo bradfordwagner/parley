@@ -343,7 +343,7 @@ Hooks live in user-level settings so every repo gets them; everything else is co
 | `PARLEY_SUMMARY_TIMEOUT` | `4` | Seconds before falling back to plain trim |
 | `PARLEY_KOKORO_PORT` | `8890` | Port parley's own Kokoro listens on; the launchd agent, forwarder and `PARLEY_TTS_URL` all follow it |
 | `PARLEY_TTS_URL` | `http://host.docker.internal:${PARLEY_KOKORO_PORT}` | parley's own Kokoro-FastAPI |
-| `PARLEY_VOICE` | a Kokoro voice | Fixed voice so every session sounds the same |
+| `PARLEY_VOICE` | `af_heart` | Kokoro voice; fixed so every session sounds the same |
 | `PARLEY_HISTORY_DAYS` | `7` | History retention |
 | `PARLEY_THREAD_DAYS` | `30` | Thread retention |
 | `PARLEY_THREAD_SEED_TOKENS` | `16000` | Seed cap for threads |
