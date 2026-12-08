@@ -18,7 +18,7 @@ LOG = os.environ.get("FAKE_MPV_LOG")
 SECONDS = float(os.environ.get("FAKE_MPV_SECONDS", "0.3"))
 
 clients: set[asyncio.StreamWriter] = set()
-props = {"time-pos": None, "pause": False, "speed": 1.0, "duration": None, "idle-active": True}
+props = {"path": None, "time-pos": None, "pause": False, "speed": 1.0, "duration": None, "idle-active": True}
 observers: dict[asyncio.StreamWriter, dict[str, int]] = {}
 current: asyncio.Task | None = None
 
@@ -89,6 +89,7 @@ async def handle(reader, writer):
             data, err = None, "success"
             name = cmd[0] if cmd else ""
             if name == "loadfile":
+                props["path"] = cmd[1]
                 if current and not current.done():
                     current.cancel()
                 current = asyncio.create_task(play(cmd[1]))

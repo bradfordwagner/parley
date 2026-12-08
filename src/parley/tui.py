@@ -108,7 +108,9 @@ class ParleyTUI(App):
         self.full = False
         self.text = ""
         self.timings: list[dict] = []
-        self.replaying = False
+        self.replaying = False       # a replay was asked for (the hold is ours)
+        self.replay_url = ""         # what the player will load for it
+        self.replay_started = False  # mpv is actually playing it (not a live line finishing first)
         self.highlight: int | None = None
         self._last_markup = ""
         self._hold_at = 0.0
@@ -144,11 +146,21 @@ class ParleyTUI(App):
 
     @work(group="events")
     async def watch_end(self) -> None:
-        """When a replay finishes, release the hold so live lines resume."""
+        """Follow mpv: mark the replay started when mpv loads *its* clip, and release the
+        hold when that clip ends. A live line that was already playing when Enter was
+        pressed finishes first; its end must not count as the replay's end."""
         while self.mpv.connected:
-            ev = await self.mpv.wait_event("end-file")
-            if self.replaying and ev.get("reason") in ("eof", "stop", "error"):
-                self.replaying = False
+            ev = await self.mpv.wait_event("start-file", "end-file")
+            if ev.get("event") == "start-file":
+                try:
+                    path = str(await self.mpv.get("path") or "")
+                except MPVError:
+                    path = ""
+                self.replay_started = bool(self.replaying and self.replay_url and path.endswith(self.replay_url))
+            elif self.replay_started and ev.get("reason") in ("eof", "stop", "error"):
+                self.replaying = self.replay_started = False
+                self.highlight = None
+                self.render_words()
                 await self._release()
 
     # --- data ----------------------------------------------------------------------
@@ -231,13 +243,18 @@ class ParleyTUI(App):
     def tick(self) -> None:
         p = self.mpv.properties
         pos, dur = p.get("time-pos"), p.get("duration")
-        if self.replaying:
+        if self.replaying and time.monotonic() - self._hold_at > HOLD_RENEW_S:
+            self.renew_hold()
+        if self.replay_started:
             self.highlight = current_word(self.timings, pos)
             self.render_words()
-            if time.monotonic() - self._hold_at > HOLD_RENEW_S:
-                self.renew_hold()
         icon = "⏸" if p.get("pause") else "▶"
-        state = f"{icon} {pos or 0:5.1f}s / {dur or 0:4.1f}s" if self.replaying else "live (Enter replays the selected line)"
+        if self.replay_started:
+            state = f"{icon} {pos or 0:5.1f}s / {dur or 0:4.1f}s"
+        elif self.replaying:
+            state = "waiting for the current line to finish…"
+        else:
+            state = "live (Enter replays the selected line)"
         self.query_one("#bar", Static).update(f"{state}    speed {float(p.get('speed') or 1):.2f}x    "
                                               f"{'full message' if self.full else 'spoken line'}")
 
@@ -274,12 +291,15 @@ class ParleyTUI(App):
             self.notify("Couldn't replay that line (is Kokoro running?)", severity="warning")
             await self._release()
             return
-        self.replaying = True
+        self.replaying, self.replay_started = True, False
+        entry_id = self.selected["id"]
+        self.replay_url = f"/history/{entry_id}/full/audio" if self.full else f"/history/{entry_id}/audio"
         if not self.timings:
             self.load_timings()
 
     async def _mpv(self, *cmd) -> None:
-        if not self.replaying or not self.mpv.connected:
+        # Only the replay's own clip is ours to control, never a live line still finishing.
+        if not self.replay_started or not self.mpv.connected:
             return
         try:
             await self.mpv.command(*cmd)
@@ -348,7 +368,7 @@ class ParleyTUI(App):
             return
         if self.replaying:
             await self._mpv("stop")
-            self.replaying = False
+            self.replaying = self.replay_started = False
             self.highlight = None
             self.render_words()
             await self._release()

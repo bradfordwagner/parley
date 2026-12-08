@@ -104,3 +104,30 @@ async def test_pick_replay_click_word_and_full_message(stack):
         await wait_for(lambda: app.full and "refactored" in app.text)
         assert app.text == "Done. Fixed the pager. Then refactored the helpers too."
         await pilot.press("q")
+
+
+async def test_replay_waits_for_live_line_and_is_not_cancelled_by_it(stack):
+    """Enter pressed while a live line plays: the live line finishes, then the replay plays.
+
+    Regression: the live line's end used to count as the replay's end, which released
+    the hold and dropped the queued replay, while words were highlighted from the live
+    line's position.
+    """
+    settings, sock, log = stack
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    async with app.run_test(size=(120, 30)) as pilot:
+        await wait_for(lambda: len(app.entries) == 2 and app.mpv.connected)
+        await pilot.press("j")
+        await wait_for(lambda: app.selected and app.selected["text"] == "api: Fixed the pager." and app.timings)
+        n = len(log.read_text().splitlines())
+        httpx.post(f"http://127.0.0.1:{settings.port}/enqueue",
+                   json={"session": "live", "repo": "web", "kind": "stop", "text": "A live line arrives."})
+        await wait_for(lambda: len(log.read_text().splitlines()) > n)  # the live line has started
+        await pilot.press("enter")
+        await wait_for(lambda: app.replaying)
+        assert not app.replay_started and app.highlight is None  # not ours yet
+        await wait_for(lambda: app.replay_started, timeout=5)
+        starts = [line for line in log.read_text().splitlines() if line.startswith("start")]
+        assert starts[-2].endswith("web: A live line arrives.") and starts[-1].endswith("api: Fixed the pager.")
+        await wait_for(lambda: not app.replaying, timeout=5)  # released after the replay itself
+        await pilot.press("q")
