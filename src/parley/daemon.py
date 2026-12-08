@@ -9,6 +9,8 @@ Endpoints (see "Player protocol" in docs/design.md):
     GET  /next           long-poll from parley-player; 200 with an item, 204 when idle
     GET  /audio/{id}     the clip for the item in flight
     POST /played/{id}    from parley-player; ok | say | failed
+    GET  /history[/{id}[/audio|/timings]], POST /history/{id}/full   played lines (replay TUI)
+    POST /hold, /release, /replay/{id}                                 replay control (TUI)
     GET  /health
 """
 
@@ -32,6 +34,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from .config import Settings
+from .history import History
 from .queue import Job, Pick, Spool, now_ms, rollup_line
 from .strip import fallback_line, strip
 from .llm import MLXChat
@@ -41,6 +44,8 @@ from .tts import DOWN_FOR_S, Kokoro, TTSError
 DOWN_NOTE = f"{DOWN_FOR_S:.0f} s"
 
 LONG_POLL_S = 25.0
+HOLD_S = 30.0  # a hold lapses unless the TUI renews it, so a crashed TUI can't silence parley
+FULL_CHARS = 4000  # the "full message" replay reads at most this much of the stripped message
 TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024  # read only the end of a transcript; they grow to tens of MB
 
 
@@ -91,6 +96,17 @@ class Item:
             "text": self.text,
             "audio_url": f"/audio/{self.id}" if self.audio else "",
         }
+
+
+@dataclass
+class ReplayItem:
+    """A history line queued by the TUI; played ahead of live lines, never recorded again."""
+
+    data: dict
+
+    def payload(self) -> dict:
+        return {"id": self.data["id"], "repo": "", "kind": "replay", "text": self.data["text"],
+                "audio_url": self.data["audio_url"], "history_id": self.data["history_id"]}
 
 
 @dataclass
@@ -171,6 +187,12 @@ class Daemon:
         self.lock = asyncio.Lock()
         self.stopping = False
         self.muted_file = settings.data / "muted"  # survives restarts
+        self.history = History(settings.data)
+        self.history.prune(settings.history_days)
+        self._pruned_at = time.monotonic()
+        self.held_until = 0.0              # live lines wait while held (replay in the TUI)
+        self.replays: list[dict] = []      # replay items waiting for the player
+        self._replay_n = 0
 
     @property
     def muted(self) -> bool:
@@ -357,9 +379,12 @@ class Daemon:
         deadline = time.monotonic() + timeout
         while not self.stopping:
             async with self.lock:
-                if self.inflight is None and self.muted:
+                if self.replays:
+                    return ReplayItem(self.replays.pop(0))
+                # Held (a replay in the TUI): live lines wait in the queue.
+                if not self.held and self.inflight is None and self.muted:
                     self._drop_while_muted()
-                if self.inflight is None and not self.muted:
+                if not self.held and self.inflight is None and not self.muted:
                     item = self._take()
                     if item is not None:
                         cached = self.synth.get(item.id)
@@ -387,7 +412,7 @@ class Daemon:
                         item.text, item.via, item.audio = prepared.text, prepared.via, prepared.audio
                         self.inflight = item
                         self._prefetch_next()
-                if self.inflight is not None:
+                if self.inflight is not None and not self.held:
                     # A player that restarts mid-line gets the same item again.
                     return self.inflight
                 self.wake.clear()
@@ -400,7 +425,51 @@ class Daemon:
                 return None
         return None
 
+    # --- hold and replay (the TUI) ------------------------------------------------
+
+    @property
+    def held(self) -> bool:
+        return time.monotonic() < self.held_until
+
+    def hold(self) -> None:
+        """Pause live lines; renewed by the TUI every few seconds, lapses after HOLD_S."""
+        self.held_until = time.monotonic() + HOLD_S
+
+    def release(self) -> None:
+        self.held_until = 0.0
+        self.replays.clear()
+        self.wake.set()
+
+    def replay(self, entry_id: str, audio_url: str, text: str) -> str:
+        self._replay_n += 1
+        rid = f"replay-{self._replay_n}"
+        self.replays.append({"id": rid, "history_id": entry_id, "audio_url": audio_url, "text": text})
+        self.wake.set()
+        return rid
+
+    def _original(self, item: "Item") -> str:
+        if item.pick.rollup:
+            return "\n".join(f"{j.repo}: {j.text}".strip() for j in item.jobs)
+        job = item.jobs[0]
+        return job.text or (last_assistant_text(job.transcript_path) if job.kind == "stop" else "")
+
+    def _record(self, item: "Item", voice: str) -> None:
+        job = item.jobs[0]
+        try:
+            self.history.record(
+                id=item.id, repo=item.repo or "parley", session=job.session, kind=item.kind, via=item.via,
+                voice=voice, text=item.text, original=self._original(item),
+                audio=item.audio if voice == "kokoro" and item.audio and item.audio.exists() else None,
+            )
+            if time.monotonic() - self._pruned_at > 3600:
+                self.history.prune(self.settings.history_days)
+                self._pruned_at = time.monotonic()
+        except Exception as exc:  # noqa: BLE001  history must never stop the queue
+            print(f"parleyd: could not record history ({type(exc).__name__}: {exc})", flush=True)
+
     async def played(self, item_id: str, status: str) -> bool:
+        if item_id.startswith("replay-"):
+            return True  # replays are already history
         async with self.lock:
             if self.inflight is None or self.inflight.id != item_id:
                 return False
@@ -414,6 +483,8 @@ class Daemon:
             if status != "ok":
                 self._discard_audio(item.id)  # kept only when played; history (M7) uses it
             voice = {"ok": "kokoro", "say": "say", "failed": "failed"}[status]
+            if status in ("ok", "say"):
+                self._record(item, voice)
             self.log_item(item, f"{item.via}+{voice}", "" if had_audio or status != "say" else "(kokoro down)")
         self.wake.set()
         return True
@@ -430,6 +501,7 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
             task.cancel()
         await daemon.tts.close()
         await daemon.llm.close()
+        daemon.history.close()
 
     app = FastAPI(title="parleyd", lifespan=lifespan)
     app.state.daemon = daemon
@@ -461,6 +533,93 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
             # 503 while shutting down so the player backs off instead of re-polling at once.
             return Response(status_code=503 if daemon.stopping else 204)
         return item.payload()
+
+    # --- history ---------------------------------------------------------------------
+
+    def _entry_or_404(entry_id: str):
+        entry = daemon.history.get(entry_id)
+        if entry is None:
+            raise HTTPException(404, "no such history entry")
+        return entry
+
+    @app.get("/history")
+    async def history(repo: str | None = None, q: str | None = None, limit: int = 100) -> list[dict]:
+        return [e.summary() for e in daemon.history.list(repo=repo, query=q, limit=limit)]
+
+    @app.get("/history/{entry_id}")
+    async def history_entry(entry_id: str) -> dict:
+        from dataclasses import asdict
+        return asdict(_entry_or_404(entry_id))
+
+    async def _clip_for(entry):
+        """The entry's clip; made now (and saved) if it was spoken with say or the file is gone."""
+        path = daemon.history.audio_path(entry)
+        if path is not None:
+            return path, entry.timings or []
+        made = await daemon._synthesize(entry.id, entry.text)
+        if made is None:
+            raise HTTPException(503, "Kokoro is unavailable, so this line has no clip yet")
+        timings = json.loads(made.with_suffix(".json").read_text())["timings"]
+        daemon.history.set_audio(entry.id, made, timings)
+        return made, timings
+
+    @app.get("/history/{entry_id}/audio")
+    async def history_audio(entry_id: str):
+        path, _ = await _clip_for(_entry_or_404(entry_id))
+        return FileResponse(path, media_type="audio/mpeg")
+
+    @app.get("/history/{entry_id}/timings")
+    async def history_timings(entry_id: str) -> dict:
+        entry = _entry_or_404(entry_id)
+        _, timings = await _clip_for(entry)
+        return {"text": entry.text, "timings": timings}
+
+    def _full_text(entry) -> str:
+        return strip(entry.original, limit=FULL_CHARS) or entry.text
+
+    @app.post("/history/{entry_id}/full")
+    async def history_full(entry_id: str) -> dict:
+        """The full stripped message (not just the one-liner), synthesized once and cached."""
+        entry = _entry_or_404(entry_id)
+        key = f"{entry.id}.full"
+        path = daemon._audio_path(key)
+        text = _full_text(entry)
+        if not path.exists():
+            if await daemon._synthesize(key, text) is None:
+                raise HTTPException(503, "Kokoro is unavailable")
+        meta = json.loads(path.with_suffix(".json").read_text())
+        return {"text": meta["text"], "timings": meta["timings"], "audio_url": f"/history/{entry.id}/full/audio"}
+
+    @app.get("/history/{entry_id}/full/audio")
+    async def history_full_audio(entry_id: str):
+        path = daemon._audio_path(f"{_entry_or_404(entry_id).id}.full")
+        if not path.exists():
+            raise HTTPException(404, "POST /history/{id}/full first")
+        return FileResponse(path, media_type="audio/mpeg")
+
+    # --- replay control (the TUI) ---------------------------------------------------
+
+    @app.post("/hold")
+    async def hold() -> dict:
+        daemon.hold()
+        return {"held_for": HOLD_S}
+
+    @app.post("/release")
+    async def release() -> dict:
+        daemon.release()
+        return {"held": False}
+
+    @app.post("/replay/{entry_id}")
+    async def replay(entry_id: str, full: bool = False) -> dict:
+        entry = _entry_or_404(entry_id)
+        if full:
+            info = await history_full(entry_id)
+            url, text = info["audio_url"], info["text"]
+        else:
+            await _clip_for(entry)
+            url, text = f"/history/{entry.id}/audio", entry.text
+        daemon.hold()
+        return {"id": daemon.replay(entry.id, url, text)}
 
     @app.get("/audio/{item_id}")
     async def audio(item_id: str):

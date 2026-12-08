@@ -62,7 +62,7 @@ Everything except the GPU workloads ships as one Docker Compose project. On the 
 **Why two host scripts remain**
 
 - **Hook (`parley-hook`)**: Claude Code runs hooks on the host, so the hook is a few lines of shell that `curl -m 0.5` POSTs the hook JSON to `localhost:<port>/enqueue` and exits. If the stack is down, the POST fails silently.
-- **Player (`parley-player`)**: containers on macOS (Docker Desktop or Colima) can't reach the Mac's speakers, so a small launchd-run loop long-polls `GET /next`, fetches the clip, plays it with `mpv` (one clip at a time), and reports back with `POST /played/{id}`. With no clip, or if `mpv` fails, it speaks the sentence with `say`. The single long-lived `mpv` with an IPC socket, needed for replay seeking, arrives with the TUI in M7. One player loop means one voice. See "Player protocol" below.
+- **Player (`parley-player`)**: containers on macOS (Docker Desktop or Colima) can't reach the Mac's speakers, so a small launchd-run loop (`parley player`, `src/parley/player.py`; `host/parley-player` starts it) long-polls `GET /next`, plays the clip through one long-lived `mpv` (`--idle`, IPC socket at `~/.parley/mpv.sock`, `PARLEY_MPV_SOCKET` overrides) by loading parleyd's audio URL, waits for mpv's `end-file` event, and reports back with `POST /played/{id}`. With no clip, or if `mpv` fails, it speaks the sentence with `say`; if mpv dies, the player starts a new one. It is Python rather than shell because the replay TUI needs mpv's JSON IPC (pause, seek, speed, position), which is fragile from bash. One player loop means one voice. See "Player protocol" below.
 
 **Why MLX and Kokoro sit outside Docker:** Docker on macOS has no GPU access, so both would fall back to the CPU in a container. Running them natively keeps the gap between a session finishing and hearing it short. The boundary stays clean: `parleyd` only knows `PARLEY_SUMMARY_URL`, `PARLEY_THREAD_URL` and `PARLEY_TTS_URL`, and talks to the model servers through the OpenAI-style `/v1/chat/completions` API, so another runtime can be added later without touching the rest of parleyd (see Roadmap).
 
@@ -165,8 +165,8 @@ Only two writes fall outside it, because other tools fix the location: the hook 
 | `POST /played/{id}` | player | Reports `{"status": "ok" \| "say" \| "failed"}`. parleyd writes history only for `ok` or `say`. Every status deletes the job; `failed` drops it without history, so a line that can't be played is never retried. |
 | `POST /mute`, `POST /unmute` | CLI | While muted, the hook still enqueues and parleyd drops jobs as they reach the front. State survives restarts (`~/.parley/data/muted`). |
 | `POST /flush` | CLI | Deletes every waiting job and its prepared clip; returns `{"flushed": n}`. |
-| `POST /hold`, `POST /release` | TUI | Pause and resume the live queue during replays and threads. |
-| `POST /replay/{id}` | TUI | Queues a history clip for the player to load next, ahead of live lines. |
+| `POST /hold`, `POST /release` | TUI | Pause and resume the live queue during replays and threads. A hold lapses after 30 s unless renewed. |
+| `POST /replay/{id}?full=` | TUI | Queues a history clip (or its full-message clip) for the player to load next, ahead of live lines; also holds. |
 
 **`parley` CLI**
 
@@ -206,27 +206,29 @@ The queue is a folder of files, not Redis: plenty for one machine and it survive
 
 **What parleyd keeps**
 
-- After the player reports a line played (`POST /played/{id}`), parleyd saves a history record in SQLite (`~/.parley/data/history.db`): id, time, repo, session, kind, the spoken sentence, the original message text, the audio file, and word timings.
+- After the player reports a line played (`POST /played/{id}` with `ok` or `say`; `failed` lines aren't kept), parleyd saves a history record in SQLite (`~/.parley/data/history.db`, `history.py`): id, time, repo, session, kind (`stop`, `notify`, `rollup`), how it was written (`model`/`trim`), the voice (`kokoro`/`say`), the spoken sentence, the original message text (capped at 20,000 characters; for a roll-up, its jobs' texts), the clip file, and word timings. A line spoken with `say` has no clip yet; one is made the first time it is replayed and saved with the record. Replays are never recorded again.
 - Word timings come from Kokoro. If they're missing, estimate each word's start from its share of the characters.
-- Retention: `PARLEY_HISTORY_DAYS` (default 7), then prune records and audio together.
+- Retention: `PARLEY_HISTORY_DAYS` (default 7): records, clips and full-message clips are pruned together at start-up and then at most hourly.
 
 **History endpoints**
 
 | Endpoint | Returns |
 | --- | --- |
-| `GET /history?repo=&limit=` | Played messages, newest first |
-| `GET /history/{id}/audio` | The clip that was played |
-| `GET /history/{id}/timings` | Word list with start and end times |
-| `POST /history/{id}/full` | Synthesizes the full stripped message (not just the one-liner) with timings, cached |
+| `GET /history?repo=&q=&limit=` | Played lines, newest first (`q` searches the spoken line and the original message) |
+| `GET /history/{id}` | One record, with the original message and timings |
+| `GET /history/{id}/audio` | The clip that was played (made on demand for a `say` line; 503 if Kokoro is down) |
+| `GET /history/{id}/timings` | The spoken sentence and its word list with start and end times |
+| `POST /history/{id}/full` | Synthesizes the full stripped message (up to 4,000 characters, not just the one-liner) with timings, cached as `<id>.full.mp3`; returns text, timings and `audio_url` |
+| `GET /history/{id}/full/audio` | That clip |
 
-**The TUI** (Python with Textual, run natively with `uvx`, since it talks to the player)
+**The TUI** (`parley tui`, `tui.py`, Textual; runs on the host because it talks to the player's mpv)
 
-- **Left pane:** played messages, newest first: time, repo, one-line summary. A live entry appears as each new line plays.
+- **Left pane:** played messages, newest first: time, repo, one-line summary. The list refreshes every 3 s, so new lines appear as they play.
 - **Right pane:** the transcript. The current word is highlighted as it plays; click a word to seek there. `f` toggles between the one-line summary and the full message.
 - **Bottom bar:** play/pause, position, speed.
-- **Keys:** `j`/`k` move, `Enter` play, `Space` pause, `←`/`→` seek 5 s, `[`/`]` speed, `f` full message, `r` filter by repo, `/` search, `t` thread, `q` quit.
+- **Keys:** `j`/`k` move, `Enter` play, `Space` pause, `←`/`→` seek 5 s, `[`/`]` speed (0.75× to 2×), `f` full message, `r` cycle the repo filter, `/` search, `t` thread (M8), `Esc` stop, `q` quit.
 
-**Playback:** the player loop owns the single `mpv` instance and is the only thing that calls `loadfile`. To replay, the TUI calls `POST /hold` (the live queue pauses), then `POST /replay/{id}` (the player loads that clip), and sends seek, pause and speed straight to the IPC socket. `Esc` calls `POST /release` and live lines resume. Live lines and replays never overlap.
+**Playback:** the player loop owns the single `mpv` instance and is the only thing that calls `loadfile`. To replay, the TUI calls `POST /hold` (the live queue pauses once the current line ends), then `POST /replay/{id}` (`?full=true` for the full message); `/next` hands the player a `kind: "replay"` item ahead of everything, and the player loads it. The TUI sends seek, pause and speed straight to the IPC socket and follows mpv's `time-pos` to highlight the current word. When the clip ends, or on `Esc`, the TUI calls `POST /release` and live lines resume. A hold lapses after 30 s unless the TUI renews it (every 10 s), so a crashed TUI can't silence parley. Live lines and replays never overlap.
 
 ## Deep-dive threads (fully local)
 
@@ -395,12 +397,14 @@ parley/
     history.py               # SQLite history + timings
     threads.py               # seed builder, tool loop, thread store
     tui.py                   # Textual replay + thread UI
+    player.py                # parley player: /next loop, one long-lived mpv, say fallback
+    mpv.py                   # asyncio client for mpv's JSON IPC (player and TUI)
     cli.py                   # the parley command: models|bench, start|stop|restart|status|mute|unmute|say|flush (tui in M7)
     control.py               # start/stop/status over launchd and Docker Compose
     roots.py                 # repo-root and tool-path validation
   host/
     parley-hook              # Claude Code hook
-    parley-player            # mpv player loop
+    parley-player            # starts `parley player` (the installed or PARLEY_BIN parley)
     parley-service           # runs kokoro | mlx-summary | daemon for launchd and dev.sh
     com.parley.daemon.plist  # launchd agent: once at login, start parleyd + forwarder
     com.parley.player.plist  # launchd agent: player
@@ -411,6 +415,7 @@ parley/
   scripts/dev.sh             # until M6: hooks, MLX and Kokoro install, Kokoro benchmark, run everything in a terminal
   tests/                     # unit tests + golden transcripts (synthetic or scrubbed, never real work);
                              # test_golden.py needs the real model (pytest -m model), skipped in CI
+                             # fake_mpv.py speaks mpv's IPC for the player and TUI tests
   docs/design.md             # this file
 ```
 

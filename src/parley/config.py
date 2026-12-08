@@ -34,6 +34,7 @@ class Settings:
     summary_url: str = ""
     model: str = "mlx-community/Qwen3.5-4B-MLX-4bit"
     summary_timeout: float = 4.0
+    history_days: float = 7.0
 
     @property
     def data(self) -> Path:
@@ -62,6 +63,7 @@ class Settings:
             summary_url=(os.environ.get("PARLEY_SUMMARY_URL") or f"http://{host}:{summary_port}").rstrip("/"),
             model=os.environ.get("PARLEY_MODEL") or "mlx-community/Qwen3.5-4B-MLX-4bit",
             summary_timeout=_float("PARLEY_SUMMARY_TIMEOUT", 4.0),
+            history_days=_float("PARLEY_HISTORY_DAYS", 7.0),
         )
 
     @property

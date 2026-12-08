@@ -248,6 +248,10 @@ def main(argv: list[str] | None = None) -> None:
         ("flush", control.cmd_flush, "delete every waiting line"),
     ):
         sub.add_parser(name, help=help_).set_defaults(fn=fn)
+    pt = sub.add_parser("tui", help="replay played lines with a click-to-seek transcript")
+    pt.set_defaults(fn=lambda args, s: __import__("parley.tui", fromlist=["main"]).main(s))
+    pp = sub.add_parser("player", help="run the player loop (the launchd agent runs this)")
+    pp.set_defaults(fn=lambda args, s: __import__("parley.player", fromlist=["main"]).main(s))
     ps = sub.add_parser("say", help="queue a line through the normal path (for testing)")
     ps.add_argument("text", nargs="+")
     ps.set_defaults(fn=control.cmd_say)

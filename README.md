@@ -44,6 +44,7 @@ Then finish a turn in any new Claude Code session: you hear one line, in a local
 | `parley mute` / `parley unmute` | Quiet; everything stays running and warm |
 | `parley stop` / `parley start` | Stop everything to free memory (until the next login), and back |
 | `parley restart [piece]` | One of `kokoro`, `mlx-summary`, `daemon`, `player`, or everything |
+| `parley tui` | Replay what was said: pick a line, play it, click a word to jump there, `f` for the full message |
 | `parley say` | Speak a test line |
 | `parley flush` | Drop every waiting line |
 | `parley models` / `parley bench` | See and time the models this Mac can run |
@@ -133,4 +134,4 @@ With the installed parley, add the line to `~/.parley/env` instead (for example 
 
 ## Status
 
-Building: M0–M6 done (installer, login agents, `parley` command, queue, summary model, Kokoro voice). Next: replay TUI (M7), then deep-dive threads (M8). See [docs/design.md](docs/design.md) for the architecture and build plan.
+Building: M0–M7 done (installer, login agents, `parley` command, queue, summary model, Kokoro voice, history and replay TUI). Next: deep-dive threads (M8). See [docs/design.md](docs/design.md) for the architecture and build plan.
