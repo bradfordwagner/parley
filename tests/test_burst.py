@@ -21,6 +21,8 @@ import uvicorn
 from parley.config import Settings
 from parley.daemon import create_app
 
+from conftest import FakeTTS
+
 ROOT = Path(__file__).resolve().parent.parent
 pytestmark = pytest.mark.skipif(
     not all(shutil.which(t) for t in ("bash", "jq", "curl", "git")), reason="needs bash, jq, curl, git"
@@ -33,10 +35,11 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def test_three_sessions_spoken_in_turn(tmp_path):
+@pytest.mark.parametrize("kokoro_up", [False, True], ids=["say", "kokoro"])
+def test_three_sessions_spoken_in_turn(tmp_path, kokoro_up):
     port = free_port()
     server = uvicorn.Server(
-        uvicorn.Config(create_app(Settings(home=tmp_path / "home", port=port, ttl=90, notify_ttl=600)),
+        uvicorn.Config(create_app(Settings(home=tmp_path / "home", port=port, ttl=90, notify_ttl=600), FakeTTS(up=kokoro_up)),
                        host="127.0.0.1", port=port, log_level="warning")
     )
     threading.Thread(target=server.run, daemon=True).start()
@@ -53,6 +56,15 @@ def test_three_sessions_spoken_in_turn(tmp_path):
         f'perl -MTime::HiRes=time -e \'printf "end %.3f\\n", time\' >> {log}\n'
     )
     (stub / "say").chmod(0o755)
+    # mpv stub: logs the clip's content (the fake TTS writes "ID3fake-mp3:<sentence>").
+    (stub / "mpv").write_text(
+        "#!/bin/sh\n"
+        "for a; do f=$a; done\n"
+        f'perl -MTime::HiRes=time -e \'printf "start %.3f %s\\n", time, $ARGV[0]\' "$(cut -c13- "$f")" >> {log}\n'
+        "sleep 0.3\n"
+        f'perl -MTime::HiRes=time -e \'printf "end %.3f\\n", time\' >> {log}\n'
+    )
+    (stub / "mpv").chmod(0o755)
     env = {**os.environ, "PATH": f"{stub}:{os.environ['PATH']}", "PARLEY_PORT": str(port)}
 
     player = subprocess.Popen([str(ROOT / "host/parley-player")], env=env)

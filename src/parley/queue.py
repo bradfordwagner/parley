@@ -107,6 +107,20 @@ class Spool:
         if job.path:
             job.path.unlink(missing_ok=True)
 
+    def peek(self, exclude: Path | None = None, now: int | None = None) -> Job | None:
+        """The next live job after `exclude`, without dropping or moving anything."""
+        now = now_ms() if now is None else now
+        for path in self.pending():
+            if path == exclude:
+                continue
+            try:
+                job = Job.from_file(path)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            if now - job.ts <= self.ttl_ms[job.kind]:
+                return job
+        return None
+
     def next_job(self, now: int | None = None) -> tuple[Job | None, list[Job]]:
         """Return (oldest live job, jobs dropped as stale on the way). Bad files move to bad/."""
         now = now_ms() if now is None else now

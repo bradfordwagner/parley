@@ -12,10 +12,13 @@ from parley.config import Settings
 from parley.daemon import create_app, last_assistant_text, spoken_line
 from parley.queue import Job
 
+from conftest import FakeTTS
+
 
 @pytest.fixture
 def app(tmp_path):
-    return create_app(Settings(home=tmp_path, port=0, ttl=90, notify_ttl=600))
+    # Kokoro down: M2 behaviour, every line spoken with say.
+    return create_app(Settings(home=tmp_path, port=0, ttl=90, notify_ttl=600), FakeTTS(up=False))
 
 
 def client(app) -> httpx.AsyncClient:
@@ -120,3 +123,85 @@ async def test_next_returns_503_while_stopping(app):
     app.state.daemon.stop()
     async with client(app) as c:
         assert (await c.get("/next?wait=1")).status_code == 503
+
+
+# --- M5: Kokoro -----------------------------------------------------------------
+
+
+def kokoro_app(tmp_path, tts):
+    return create_app(Settings(home=tmp_path, port=0, ttl=90, notify_ttl=600), tts)
+
+
+async def test_kokoro_clip_served_and_kept_when_played(tmp_path):
+    tts = FakeTTS()
+    app = kokoro_app(tmp_path, tts)
+    async with client(app) as c:
+        await c.post("/enqueue", json=body(text="Tests pass."))
+        item = (await c.get("/next?wait=1")).json()
+        assert item["audio_url"] == f"/audio/{item['id']}"
+        clip = await c.get(item["audio_url"])
+        assert clip.status_code == 200 and clip.headers["content-type"] == "audio/mpeg"
+        assert clip.content == b"ID3fake-mp3:api: Tests pass."
+        await c.post(f"/played/{item['id']}", json={"status": "ok"})
+        assert (await c.get(item["audio_url"])).status_code == 404  # only the item in flight is served
+    mp3 = tmp_path / "data/audio" / f"{item['id']}.mp3"
+    assert mp3.exists()  # kept for replay history (M7)
+    timings = json.loads(mp3.with_suffix(".json").read_text())
+    assert timings["text"] == "api: Tests pass." and timings["timings"][0]["word"] == "api:"
+
+
+async def test_kokoro_down_falls_back_to_say_without_losing_jobs(tmp_path):
+    tts = FakeTTS(up=False)
+    app = kokoro_app(tmp_path, tts)
+    async with client(app) as c:
+        for s in ("a", "b"):
+            await c.post("/enqueue", json=body(s, text=f"Line {s}."))
+        spoken = []
+        for _ in range(2):
+            item = (await c.get("/next?wait=1")).json()
+            assert item["audio_url"] == ""
+            spoken.append(item["text"])
+            await c.post(f"/played/{item['id']}", json={"status": "say"})
+        assert spoken == ["api: Line a.", "api: Line b."]
+        tts.up = True  # Kokoro comes back: the next line uses it again
+        await c.post("/enqueue", json=body("c", text="Line c."))
+        item = (await c.get("/next?wait=1")).json()
+        assert item["audio_url"]
+    assert list((tmp_path / "data/audio").glob("*.mp3")) == [tmp_path / "data/audio" / f"{item['id']}.mp3"]
+
+
+async def test_next_line_is_synthesized_while_current_plays(tmp_path):
+    tts = FakeTTS()
+    app = kokoro_app(tmp_path, tts)
+    async with client(app) as c:
+        await c.post("/enqueue", json=body("a", text="First."))
+        await c.post("/enqueue", json=body("b", text="Second."))
+        first = (await c.get("/next?wait=1")).json()
+        await asyncio.sleep(0.05)
+        assert tts.calls == ["api: First.", "api: Second."]  # second started before first was played
+        await c.post(f"/played/{first['id']}", json={"status": "ok"})
+        second = (await c.get("/next?wait=1")).json()
+        assert second["audio_url"] and tts.calls == ["api: First.", "api: Second."]  # not synthesized twice
+
+
+async def test_failed_play_discards_clip(tmp_path):
+    app = kokoro_app(tmp_path, FakeTTS())
+    async with client(app) as c:
+        await c.post("/enqueue", json=body(text="Gone."))
+        item = (await c.get("/next?wait=1")).json()
+        await c.post(f"/played/{item['id']}", json={"status": "failed"})
+    assert list((tmp_path / "data/audio").iterdir()) == []
+
+
+async def test_stale_job_discards_prefetched_clip(tmp_path):
+    app = kokoro_app(tmp_path, FakeTTS())
+    daemon = app.state.daemon
+    async with client(app) as c:
+        await c.post("/enqueue", json=body("a", text="First."))
+        await c.post("/enqueue", json=body("b", text="Second."))
+        first = (await c.get("/next?wait=1")).json()
+        await asyncio.sleep(0.05)
+        daemon.spool.ttl_ms["stop"] = -1  # everything waiting is now stale
+        await c.post(f"/played/{first['id']}", json={"status": "ok"})
+        assert (await c.get("/next?wait=0.1")).status_code == 204
+    assert [p.stem for p in (tmp_path / "data/audio").glob("*.mp3")] == [first["id"]]

@@ -3,13 +3,36 @@
 #
 #   scripts/dev.sh hooks     add parley's Claude Code hooks (points at this checkout)
 #   scripts/dev.sh unhooks   remove them again
-#   scripts/dev.sh run       run parleyd and the player in this terminal; Ctrl-C stops both
+#   scripts/dev.sh kokoro-install   install parley's own Kokoro into ~/.parley/kokoro (once; ~2 GB)
+#   scripts/dev.sh run       run Kokoro (if installed), parleyd and the player; Ctrl-C stops all
+#   scripts/dev.sh kokoro    run only Kokoro in this terminal (to test the say fallback, Ctrl-C it)
 #   scripts/dev.sh say TEXT  queue a line as if a session had finished (needs `run`)
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 settings="$HOME/.claude/settings.json"
 hook="$repo/host/parley-hook"
+
+parley_home="${PARLEY_HOME:-$HOME/.parley}"
+kokoro_dir="$parley_home/kokoro"
+kokoro_tag="v0.10.0"   # Kokoro-FastAPI release, pinned; bump deliberately
+kokoro_port="${PARLEY_KOKORO_PORT:-8890}"
+kokoro_health="http://127.0.0.1:$kokoro_port/health"
+# CPU is the default: for this small model it measured 2-3x faster than the Apple GPU
+# (M1 Max: 0.5-1.0 s vs 1.6-2.6 s per sentence). PARLEY_KOKORO_DEVICE=mps to compare.
+kokoro_device="${PARLEY_KOKORO_DEVICE:-cpu}"
+
+# Run parley's Kokoro in the foreground (upstream's start-gpu_mac.sh settings, bound
+# to 127.0.0.1 on parley's port, device from PARLEY_KOKORO_DEVICE).
+run_kokoro() {
+  [ -x "$kokoro_dir/.venv/bin/python" ] || { echo "Kokoro is not installed: scripts/dev.sh kokoro-install" >&2; return 1; }
+  cd "$kokoro_dir"
+  local gpu=true; [ "$kokoro_device" = cpu ] && gpu=false
+  USE_GPU=$gpu DEVICE_TYPE="$kokoro_device" PYTORCH_ENABLE_MPS_FALLBACK=1 \
+    PYTHONPATH="$kokoro_dir:$kokoro_dir/api" MODEL_DIR=src/models VOICES_DIR=src/voices/v1_0 \
+    WEB_PLAYER_PATH="$kokoro_dir/web" \
+    exec "$kokoro_dir/.venv/bin/python" -m uvicorn api.src.main:app --host 127.0.0.1 --port "$kokoro_port" --log-level warning
+}
 
 need() { command -v "$1" >/dev/null || { echo "missing: $1 (see README, Requirements)" >&2; exit 1; }; }
 
@@ -51,6 +74,30 @@ case "${1:-}" in
     install_settings
     echo "parley hooks removed from $settings (backup: $settings.bak-parley)"
     ;;
+  kokoro-install)
+    need git; need uv
+    command -v espeak-ng >/dev/null || { echo "missing: espeak-ng (brew install espeak-ng)" >&2; exit 1; }
+    if [ -d "$kokoro_dir/.git" ]; then
+      git -C "$kokoro_dir" fetch -q --depth 1 origin tag "$kokoro_tag"
+      git -C "$kokoro_dir" -c advice.detachedHead=false checkout -q "$kokoro_tag"
+    else
+      mkdir -p "$parley_home"
+      git -c advice.detachedHead=false clone -q --depth 1 --branch "$kokoro_tag" \
+        https://github.com/remsky/Kokoro-FastAPI.git "$kokoro_dir"
+    fi
+    cd "$kokoro_dir"
+    echo "Installing Kokoro-FastAPI $kokoro_tag into $kokoro_dir (PyTorch + model, ~2 GB)..."
+    uv sync -q --frozen --extra cpu    # macOS PyTorch wheels include the Apple GPU (MPS) backend
+    uv run --no-sync python docker/scripts/download_model.py --output api/src/models/v1_0
+    echo "Kokoro installed. Start it with: scripts/dev.sh run   (or scripts/dev.sh kokoro)"
+    ;;
+  kokoro)
+    if curl -s -f -m 1 "$kokoro_health" >/dev/null; then
+      echo "Kokoro is already running on port $kokoro_port" >&2; exit 1
+    fi
+    echo "Kokoro starting on 127.0.0.1:$kokoro_port ($kokoro_device; first start loads the model, ~10-30 s). Ctrl-C to stop."
+    run_kokoro
+    ;;
   run)
     need uv; need jq; need curl
     cd "$repo"
@@ -63,6 +110,15 @@ case "${1:-}" in
     if curl -s -f -m 1 "$health" >/dev/null; then
       echo "parleyd is already running on port ${PARLEY_PORT:-7777}; stop that one first" >&2
       exit 1
+    fi
+    if curl -s -f -m 1 "$kokoro_health" >/dev/null; then
+      echo "Kokoro already running on port $kokoro_port; using it"
+    elif [ -x "$kokoro_dir/.venv/bin/python" ]; then
+      mkdir -p "$parley_home/logs"
+      (run_kokoro) >>"$parley_home/logs/kokoro.log" 2>&1 &
+      echo "Kokoro starting on port $kokoro_port ($kokoro_device; log: $parley_home/logs/kokoro.log); lines use say until it is ready"
+    else
+      echo "Kokoro not installed (scripts/dev.sh kokoro-install); lines use say"
     fi
     "$repo/.venv/bin/parleyd" &
     parleyd_pid=$!
@@ -85,7 +141,7 @@ case "${1:-}" in
       echo "queued" || { echo "parleyd is not running (scripts/dev.sh run)" >&2; exit 1; }
     ;;
   *)
-    sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac

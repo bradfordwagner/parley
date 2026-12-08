@@ -43,22 +43,28 @@ Until M6 ships the real installer, parley runs from this checkout in a terminal.
 
    New Claude Code sessions pick the hooks up; restart any that are already open.
 
-3. Start parleyd and the player, and leave this terminal open (Ctrl-C stops both):
+3. Install parley's own Kokoro voice into `~/.parley/kokoro` (once; downloads PyTorch and the model, about 1.3 GB, a couple of minutes). Skip it and lines use the macOS voice:
+
+   ```sh
+   scripts/dev.sh kokoro-install
+   ```
+
+4. Start Kokoro, parleyd and the player, and leave this terminal open (Ctrl-C stops all three):
 
    ```sh
    scripts/dev.sh run
    ```
 
-4. Check it from a second terminal, then finish a turn in any Claude Code session:
+5. Check it from a second terminal, then finish a turn in any Claude Code session:
 
    ```sh
    scripts/dev.sh say "parley is working"
    ```
 
-Lines are spoken with the macOS system voice for now (System Settings → Accessibility → Spoken Content; the Premium voices are free downloads). Kokoro replaces it in M5.
+Lines are spoken by Kokoro (`af_heart`). Kokoro takes 10–30 s to load; until then, or whenever it is down, lines use the macOS system voice (System Settings → Accessibility → Spoken Content; the Premium voices are free downloads). Kokoro's log is in `~/.parley/logs/kokoro.log`. To hear the fallback, run Kokoro on its own with `scripts/dev.sh kokoro` before `run`, then Ctrl-C it.
 
 To remove the hooks: `scripts/dev.sh unhooks`.
 
 ## Status
 
-Building: M0–M2 done (hook, stripper, queue, daemon, player). See [docs/design.md](docs/design.md) for the architecture and build plan.
+Building: M0–M2 and M5 done (hook, stripper, queue, daemon, player, Kokoro voice). See [docs/design.md](docs/design.md) for the architecture and build plan.
