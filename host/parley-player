@@ -31,8 +31,9 @@ play_clip() { # audio_url -> 0 if played
 }
 
 while true; do
-  # Long-poll: parleyd holds the request up to 25 s, then answers 204 if idle.
-  resp="$(curl -s -m 35 -w '\n%{http_code}' "$url/next?wait=25")" || resp=$'\n000'
+  # Long-poll: parleyd holds the request up to 25 s, then answers 204 if idle. It may
+  # then spend up to ~16 s synthesizing the line (Kokoro timeout), hence -m 45.
+  resp="$(curl -s -m 45 -w '\n%{http_code}' "$url/next?wait=25")" || resp=$'\n000'
   code="${resp##*$'\n'}"
   body="${resp%$'\n'*}"
 

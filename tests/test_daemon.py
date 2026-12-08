@@ -205,3 +205,23 @@ async def test_stale_job_discards_prefetched_clip(tmp_path):
         await c.post(f"/played/{first['id']}", json={"status": "ok"})
         assert (await c.get("/next?wait=0.1")).status_code == 204
     assert [p.stem for p in (tmp_path / "data/audio").glob("*.mp3")] == [first["id"]]
+
+
+async def test_unexpected_tts_error_falls_back_to_say(tmp_path):
+    class BrokenTTS(FakeTTS):
+        async def speak(self, text):
+            raise RuntimeError("client closed")
+
+    app = kokoro_app(tmp_path, BrokenTTS())
+    async with client(app) as c:
+        await c.post("/enqueue", json=body(text="Still spoken."))
+        item = (await c.get("/next?wait=1")).json()
+        assert item["audio_url"] == "" and item["text"] == "api: Still spoken."
+
+
+def test_malformed_timestamps_are_estimated():
+    from parley.tts import parse_timings
+
+    assert parse_timings([{"word": "hi", "start_time": None, "end_time": 1}]) == []
+    assert parse_timings("junk") == []
+    assert parse_timings([{"word": "hi", "start_time": 0, "end_time": 0.5}]) == [{"word": "hi", "start": 0.0, "end": 0.5}]

@@ -70,12 +70,22 @@ class Kokoro:
             self._down_until = time.monotonic() + DOWN_FOR_S
             raise TTSError(f"{type(exc).__name__}: {exc}") from exc
         self._down_until = 0.0
-        timings = [
+        timings = parse_timings(data.get("timestamps") if isinstance(data, dict) else None)
+        return Speech(audio=audio, timings=timings or estimate_timings(text, len(audio)))
+
+
+def parse_timings(raw: object) -> list[dict]:
+    """Kokoro's word timestamps; [] if missing or malformed (the caller then estimates them)."""
+    if not isinstance(raw, list):
+        return []
+    try:
+        return [
             {"word": t["word"], "start": float(t["start_time"]), "end": float(t["end_time"])}
-            for t in data.get("timestamps") or []
+            for t in raw
             if isinstance(t, dict) and "word" in t
         ]
-        return Speech(audio=audio, timings=timings or estimate_timings(text, len(audio)))
+    except (KeyError, TypeError, ValueError):
+        return []
 
 
 def estimate_timings(text: str, audio_bytes: int, kbps: int = 64) -> list[dict]:

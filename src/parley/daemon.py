@@ -156,9 +156,18 @@ class Daemon:
             if not exc.skipped:  # log the failure once, not every line while Kokoro stays down
                 print(f"parleyd: kokoro unavailable, using say for {DOWN_NOTE} ({exc})", flush=True)
             return None
+        except Exception as exc:  # noqa: BLE001  a cached task that raises would wedge /next forever
+            print(f"parleyd: synthesis failed, using say ({type(exc).__name__}: {exc})", flush=True)
+            return None
         path = self._audio_path(job_id)
-        path.write_bytes(speech.audio)
-        path.with_suffix(".json").write_text(json.dumps({"text": text, "timings": speech.timings}))
+        try:
+            path.write_bytes(speech.audio)
+            path.with_suffix(".json").write_text(json.dumps({"text": text, "timings": speech.timings}))
+        except OSError as exc:
+            print(f"parleyd: cannot write clip, using say ({exc})", flush=True)
+            path.unlink(missing_ok=True)
+            path.with_suffix(".json").unlink(missing_ok=True)
+            return None
         return path
 
     def _start_synth(self, job: Job, text: str) -> asyncio.Task[Path | None]:
@@ -208,6 +217,10 @@ class Daemon:
                 if self.inflight is None:
                     item = self._take()
                     if item is not None:
+                        cached = self.synth.get(item.job.id)
+                        if cached is not None and cached.done() and not cached.cancelled() and cached.result() is None:
+                            # Prefetch fell back to say earlier; Kokoro may be back by now, so try again.
+                            self.synth.pop(item.job.id)
                         item.audio = await self._start_synth(item.job, item.text)
                         self.inflight = item
                         self._prefetch_next(item.job)
