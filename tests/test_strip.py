@@ -66,6 +66,18 @@ def test_first_sentence(path: Path):
         ("Turn it on. Then off.", "Turn it on."),
         ("See [the docs](https://example.com/x) now.", "See the docs now."),
         ("Done → shipped ✅. Next.", "Done, then shipped."),
+        ("Map a -> b now.", "Map a, then b now."),
+        ("Tests pass -- ready for review.", "Tests pass -- ready for review."),
+        ("Fixed lint, types, etc. Then pushed.", "Fixed lint, types, and so on."),
+        ("Moved it to src/a/b. Next.", "Moved it."),
+        ("Did you mean ./foo? Yes.", "Did you mean?"),
+        ("CI is at https://ci.example.com/1. Done.", "CI is."),
+        ("Hmm...then it worked. Next.", "Hmm...then it worked."),
+        ("Check dir/File.PY now.", "Check now."),
+        ("Visit example.com/docs now.", "Visit now."),
+        ("Cloned git@github.com:me/repo.git now.", "Cloned now."),
+        ("Edited src\\parley\\strip.py now.", "Edited now."),
+        ("Results:\n-5 tests fail", "Results: -5 tests fail"),
     ],
 )
 def test_inline_rules(text: str, expected: str):
@@ -86,6 +98,11 @@ def test_char_cap():
 def test_empty_and_code_only():
     assert strip("") == ""
     assert fallback_line("api", "```py\nprint(1)\n```") == ""
+
+
+def test_bullets_after_raw_diff_survive():
+    text = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n\n- Updated tests\n- Bumped deps"
+    assert strip(text) == "Updated tests. Bumped deps."
 
 
 def test_fallback_line():

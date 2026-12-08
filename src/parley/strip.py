@@ -17,7 +17,7 @@ MAX_WORDS = 25
 
 _FENCE = re.compile(r"^\s*(```|~~~)")
 _DIFF_LINE = re.compile(r"^(@@ |\+\+\+ |--- |diff --git |index [0-9a-f]+\.\.)")
-_DIFF_BODY = re.compile(r"^[+-](?![-+\s]*$)\S")
+_DIFF_BODY = re.compile(r"^[+-](?![-+\s]*$)(?!\d)\S")  # not "-5 tests fail"
 _TABLE_ROW = re.compile(r"^\s*\|.*\|\s*$")
 _HR = re.compile(r"^\s*([-*_])(\s*\1){2,}\s*$")
 _HEADING = re.compile(r"^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$")
@@ -27,7 +27,15 @@ _QUOTE = re.compile(r"^\s*>+\s?")
 _IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 _LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)")
 _AUTOLINK = re.compile(r"<(?:https?|ftp|mailto):[^>]*>")
-_URL = re.compile(r"\b(?:https?|ftp)://\S+|\bwww\.\S+")
+# A URL never takes trailing sentence punctuation with it, so sentence ends survive.
+_URL_END = r"[^\s.,;:!?'\"]"
+_URL = re.compile(
+    r"\b(?:https?|ftp)://\S*" + _URL_END
+    + r"|\bwww\.\S*" + _URL_END
+    + r"|\bgit@\S*" + _URL_END
+    + r"|\blocalhost(?::\d+)?/\S*" + _URL_END
+    + r"|\b(?:[A-Za-z0-9-]+\.)+(?:com|org|net|io|dev|app|ai|co|gov|edu)(?::\d+)?/\S*" + _URL_END
+)
 _INLINE_CODE = re.compile(r"`+([^`]*)`+")
 _HTML_TAG = re.compile(r"</?[A-Za-z][^>]*>")
 
@@ -38,15 +46,17 @@ _EXT = (
 )
 # Path-shaped tokens: absolute, home, relative, or anything with two or more slashes.
 _PATH = re.compile(
-    r"(?<![\w/])(?:~|\.{1,2})?/[^\s,;:)\]]*[^\s,;:)\].]"  # /abs, ~/x, ./x, ../x
-    r"|(?<![\w/])[\w.-]+(?:/[\w.-]+){2,}/?"          # a/b/c
-    r"|(?<![\w/])[\w.-]+/[\w.-]+\.(?:" + _EXT + r")\b"  # dir/file.py
+    r"(?<![\w/])(?:~|\.{1,2})?/[^\s,;:)\]]*[^\s,;:)\].?!]"  # /abs, ~/x, ./x, ../x
+    r"|(?<![\w/])[\w.-]+(?:/[\w.-]+){2,}/?(?<!\.)"    # a/b/c (never eats a full stop)
+    r"|(?<![\w/])[\w.-]+/[\w.-]+\.(?i:" + _EXT + r")\b"  # dir/file.py, dir/File.PY
+    r"|(?<![\w\\])[A-Za-z]:\\[^\s,;:)\]]*[^\s,;:)\].?!]"  # C:\x\y
+    r"|(?<![\w\\])[\w.-]+(?:\\[\w.-]+)+(?<!\.)"         # a\b\c
 )
 _FILENAME = re.compile(r"(?<![\w/])[\w-]+(?:\.[\w-]+)*\.(?:" + _EXT + r")\b", re.IGNORECASE)
-_DOTFILE = re.compile(r"(?<![\w/])\.[A-Za-z](?:[\w.-]*[\w-])?")
+_DOTFILE = re.compile(r"(?<![\w/.])\.[A-Za-z](?:[\w.-]*[\w-])?")  # not "...then"
 _SLASH_WORDS = re.compile(r"\b(\w+)/(\w+)\b")
 _EMPHASIS = re.compile(r"(?<![\w*])(\*{1,3}|_{1,3})(?=\S)(.+?)(?<=\S)\1(?![\w*])")
-_ARROW = re.compile(r"\s*(?:[→⇒]|-->?|=>)\s*")
+_ARROW = re.compile(r"\s*(?:[→⇒]|-{1,2}>|=>)\s*")  # "->", "-->"; a bare "--" is a dash
 _SYMBOLS = re.compile(r"[←↔✅❌✓✗•·▶️⚠️🎉🚀]")
 # Marks where code, a path or a URL was removed, so words left dangling
 # around it ("in", "and") can go too. Never survives strip().
@@ -55,6 +65,9 @@ _GAP_LEAD = re.compile(r"\b(?:in|into|to|from|at|of|on|under|with|see|and|or)\s*
 _SPEAKABLE_CODE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,30}$")
 
 _ABBREVIATIONS = {
+    # "etc." and "approx." often end a sentence: keep its full stop there.
+    r"\betc\.(?=\s+[A-Z0-9]|\s*$)": "and so on.",
+    r"\bapprox\.(?=\s+[A-Z0-9]|\s*$)": "about.",
     r"\be\.g\.": "for example",
     r"\bi\.e\.": "that is",
     r"\betc\.": "and so on",
@@ -102,7 +115,7 @@ def _clean_inline(line: str) -> str:
 def strip(text: str, limit: int = MAX_CHARS) -> str:
     """Return speakable prose: no code, diffs, tables, URLs, paths or markdown markers."""
     out: list[str] = []
-    in_fence = in_diff = False
+    in_fence = in_diff = diff_gap = False
     for raw in (text or "").splitlines():
         if _FENCE.match(raw):
             in_fence = not in_fence
@@ -112,9 +125,15 @@ def strip(text: str, limit: int = MAX_CHARS) -> str:
         if _DIFF_LINE.match(raw):
             in_diff = True
             continue
-        if in_diff and (raw[:1] in ("+", "-", " ", "\\") or raw == ""):
-            continue
-        in_diff = False
+        if in_diff:
+            if raw == "":
+                diff_gap = True
+                continue
+            # After a blank line, a markdown bullet ("- Updated tests") ends the diff.
+            if raw[:1] in ("+", "-", " ", "\\") and not (diff_gap and _BULLET.match(raw)):
+                diff_gap = False
+                continue
+        in_diff = diff_gap = False
         if _DIFF_BODY.match(raw):
             continue
         if _TABLE_ROW.match(raw) or _HR.match(raw):
