@@ -95,9 +95,28 @@ def test_transcript_fallback(tmp_path):
         {"type": "user", "message": {"content": "hi"}},
         {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash"}]}},
         {"type": "assistant", "message": {"content": [{"type": "text", "text": "New turn."}]}},
+        "[1, 2]",  # valid JSON but not an entry: skipped, not a crash
+        {"type": "assistant", "message": "not an object"},
     ]
     t.write_text("\n".join(x if isinstance(x, str) else json.dumps(x) for x in lines))
     assert last_assistant_text(str(t)) == "New turn."
     job = Job(ts=0, session="s", repo="api", kind="stop", transcript_path=str(t))
     assert spoken_line(job) == "api: New turn."
     assert last_assistant_text(str(tmp_path / "missing")) == ""
+
+
+def test_transcript_fallback_reads_only_the_tail(tmp_path, monkeypatch):
+    import parley.daemon as d
+
+    monkeypatch.setattr(d, "TRANSCRIPT_TAIL_BYTES", 200)
+    t = tmp_path / "t.jsonl"
+    old = json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "x" * 500}]}})
+    new = json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Tail turn."}]}})
+    t.write_text(old + "\n" + new + "\n")
+    assert last_assistant_text(str(t)) == "Tail turn."
+
+
+async def test_next_returns_503_while_stopping(app):
+    app.state.daemon.stop()
+    async with client(app) as c:
+        assert (await c.get("/next?wait=1")).status_code == 503

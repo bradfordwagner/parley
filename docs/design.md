@@ -114,7 +114,7 @@ Only two writes fall outside it, because other tools fix the location: the hook 
 {"ts": 1764287000123, "session": "abc123", "repo": "api", "kind": "stop", "cwd": "/path/to/api", "transcript_path": "/path/to/transcript.jsonl", "text": "<raw last message>"}
 ```
 
-`repo` comes from the hook (above). `kind` = `stop` or `notify`. File name = `<epoch_ms>-<session_id>.json`.
+`repo` comes from the hook (above). `kind` = `stop` or `notify`. File name = `<epoch_ms>-<session_id>.json`, with `session_id` cut to 64 characters and anything outside `[A-Za-z0-9_-]` replaced by `_`. A second job from the same session in the same millisecond gets a `~0001` suffix (then `~0002`, …), which sorts after the first.
 
 **parleyd** (Python, single process)
 
@@ -145,7 +145,7 @@ Only two writes fall outside it, because other tools fix the location: the hook 
 | --- | --- | --- |
 | `GET /next?wait=25` | player | Long-polls up to `wait` seconds (max 60); `204` when idle. Returns `{"id", "repo", "kind", "text", "audio_url"}`; `audio_url` is empty when TTS is down, and the player speaks `text` with `say`. Returns nothing while held or muted. |
 | `GET /audio/{id}` | player | The clip for a pending item. |
-| `POST /played/{id}` | player | Reports `{"status": "ok" \| "say" \| "failed"}`. parleyd writes history only for `ok` or `say`, and only then deletes the job. |
+| `POST /played/{id}` | player | Reports `{"status": "ok" \| "say" \| "failed"}`. parleyd writes history only for `ok` or `say`. Every status deletes the job; `failed` drops it without history, so a line that can't be played is never retried. |
 | `POST /mute`, `POST /unmute` | CLI | While muted, the hook still enqueues and parleyd drops jobs as they reach the front. State survives restarts (`~/.parley/data/muted`). |
 | `POST /hold`, `POST /release` | TUI | Pause and resume the live queue during replays and threads. |
 | `POST /replay/{id}` | TUI | Queues a history clip for the player to load next, ahead of live lines. |

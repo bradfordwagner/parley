@@ -93,7 +93,8 @@ class Spool:
         final = self.queue / name
         n = 1
         while final.exists():  # same ms, same session: keep both
-            final = self.queue / f"{job.ts:013d}-{session}-{n}.json"
+            # "~" is outside _SAFE and sorts after ".json", so the later job stays later.
+            final = self.queue / f"{job.ts:013d}-{session}~{n:04d}.json"
             n += 1
         os.replace(tmp, final)
         job.path = final

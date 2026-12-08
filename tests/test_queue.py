@@ -64,3 +64,11 @@ def test_bad_file_moves_to_bad(tmp_path):
     nxt, _ = spool.next_job(now=3000)
     assert nxt.session == "ok"
     assert sorted(p.name for p in spool.bad.iterdir()) == ["0000000000001-x.json", "0000000000002-y.json"]
+
+
+def test_same_ms_same_session_keeps_arrival_order(tmp_path):
+    spool = Spool(tmp_path)
+    spool.add(job(1000, text="first"))
+    spool.add(job(1000, text="second"))
+    nxt, _ = spool.next_job(now=1000)
+    assert nxt.text == "first"

@@ -12,7 +12,7 @@ parley: spoken summaries for Claude Code sessions, fully local. This repo is at 
 ## Hard constraints
 
 - **Nothing leaves the machine.** No cloud APIs, no telemetry, no remote model endpoints. Refuse cloud-hosted model tags.
-- **Docker for everything except GPU work.** `parleyd` and the forwarder run in Compose. The MLX model servers and Kokoro run natively on the Mac (Docker on macOS has no GPU). Host-side pieces are limited to `parley-hook`, `parley-player`, the `parley` CLI/TUI, and `mpv`.
+- **Docker for everything except GPU work.** `parleyd` and the forwarder run in Compose. The MLX model servers and Kokoro run natively on the Mac (Docker on macOS has no GPU). Host-side pieces are limited to `parley-hook`, `parley-player`, the `parley` CLI/TUI, and `mpv`. Exception while building: until M6 adds Compose, `parleyd` runs natively via `scripts/dev.sh run` (see "Where parleyd runs while it is built" in the design doc).
 - **Never block Claude Code.** The hook POSTs and exits in milliseconds; it never calls a model or plays audio.
 - **Read-only threads.** Thread tools may read repo files, run allowlisted git subcommands and search transcripts. No write, shell or network tools.
 - **Keep the repo personal.** No employer names, work machines or work tooling in code, docs, examples or commit messages.

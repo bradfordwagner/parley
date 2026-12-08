@@ -33,7 +33,12 @@ while true; do
 
   id="$(jq -r '.id // empty' <<<"$body")"
   text="$(jq -r '.text // empty' <<<"$body")"
-  [ -z "$id" ] && continue
+  if [ -z "$id" ]; then
+    # 200 without a usable item (not parleyd on this port?): back off, don't spin.
+    idle=$((idle < 10 ? idle + 1 : 10))
+    sleep "$idle"
+    continue
+  fi
 
   if [ -n "$text" ] && say -- "$text"; then status=say; else status=failed; fi
 

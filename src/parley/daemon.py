@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import json
+import math
 import os
 import sys
 import time
@@ -30,6 +31,7 @@ from .queue import Job, Spool, now_ms
 from .strip import fallback_line, strip
 
 LONG_POLL_S = 25.0
+TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024  # read only the end of a transcript; they grow to tens of MB
 
 
 class EnqueueBody(BaseModel):
@@ -64,17 +66,25 @@ class Item:
 def last_assistant_text(transcript_path: str) -> str:
     """Newest assistant text in a Claude Code transcript (JSONL); '' if none or unreadable."""
     try:
-        lines = Path(transcript_path).read_text(errors="replace").splitlines()[-400:]
+        with open(transcript_path, "rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            start = max(0, size - TRANSCRIPT_TAIL_BYTES)
+            fh.seek(start)
+            lines = fh.read().decode(errors="replace").splitlines()
     except OSError:
         return ""
+    if start > 0 and lines:
+        lines = lines[1:]  # first line is cut mid-entry
+    lines = lines[-400:]
     for line in reversed(lines):
         try:
             entry = json.loads(line)
         except ValueError:
             continue
-        if entry.get("type") != "assistant":
+        if not isinstance(entry, dict) or entry.get("type") != "assistant":
             continue
-        content = (entry.get("message") or {}).get("content") or []
+        message = entry.get("message")
+        content = (message.get("content") if isinstance(message, dict) else None) or []
         if isinstance(content, str):
             parts = [content]
         else:
@@ -182,9 +192,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/next")
     async def next_(wait: float = LONG_POLL_S):
+        if not math.isfinite(wait):
+            wait = LONG_POLL_S
         item = await daemon.next_item(min(max(wait, 0.0), 60.0))
         if item is None:
-            return Response(status_code=204)
+            # 503 while shutting down so the player backs off instead of re-polling at once.
+            return Response(status_code=503 if daemon.stopping else 204)
         return item.payload()
 
     @app.post("/played/{item_id}")
@@ -199,12 +212,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 def _single_instance(settings: Settings):
     """Exclusive lock on the data folder; a second parleyd exits."""
     settings.data.mkdir(parents=True, exist_ok=True)
-    fh = open(settings.data / "parleyd.lock", "w")
+    fh = open(settings.data / "parleyd.lock", "a+")  # not "w": don't wipe the holder's pid
     try:
         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         print(f"parleyd: already running (lock held on {settings.data})", file=sys.stderr)
         sys.exit(1)
+    fh.seek(0)
+    fh.truncate()
     fh.write(str(os.getpid()))
     fh.flush()
     return fh
