@@ -71,6 +71,10 @@ class MLXChat:
             if not isinstance(text, str):
                 raise ValueError("no text in reply")
         except httpx.TimeoutException as exc:
+            if isinstance(exc, httpx.ConnectTimeout):
+                # Never reached the server: treat as down, like a refused connection.
+                self._down_until = time.monotonic() + DOWN_FOR_S
+                raise LLMError(f"cannot connect within {CONNECT_TIMEOUT_S:.1f} s") from exc
             # Slow, not down: don't skip the next line's attempt.
             raise LLMError(f"timed out after {timeout:.1f} s") from exc
         except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:

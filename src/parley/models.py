@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import platform
+import shlex
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -100,7 +101,11 @@ def read_env(home: Path) -> dict[str, str]:
             line = line.strip().removeprefix("export ").strip()
             if "=" in line and not line.startswith("#"):
                 k, v = line.split("=", 1)
-                out[k.strip()] = v.strip().strip('"').strip("'")
+                try:
+                    parts = shlex.split(v)  # values are shell-quoted by write_env
+                except ValueError:
+                    parts = [v.strip()]
+                out[k.strip()] = parts[0] if parts else ""
     return out
 
 
@@ -110,7 +115,8 @@ def write_env(home: Path, updates: dict[str, str]) -> Path:
     p = env_path(home)
     p.parent.mkdir(parents=True, exist_ok=True)
     lines = ["# parley settings, written by `parley models use`; edit freely"]
-    lines += [f'export {k}="{v}"' for k, v in sorted(env.items())]
+    # Shell-quoted: scripts/dev.sh sources this file.
+    lines += [f"export {k}={shlex.quote(v)}" for k, v in sorted(env.items())]
     p.write_text("\n".join(lines) + "\n")
     return p
 

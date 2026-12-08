@@ -48,7 +48,13 @@ run_kokoro() {
 }
 
 # Summary model: parley's own mlx_lm.server, one model per process (see design doc, "Why MLX").
-[ -f "$parley_home/env" ] && . "$parley_home/env"   # written by `parley models use`
+# ~/.parley/env is written by `parley models use`. A PARLEY_MODEL already exported in
+# this shell wins over it, as it does for `parley models` and `parley bench`.
+env_model="${PARLEY_MODEL:-}"
+env_thread_model="${PARLEY_THREAD_MODEL:-}"
+if [ -f "$parley_home/env" ]; then . "$parley_home/env"; fi
+[ -z "$env_model" ] || export PARLEY_MODEL="$env_model"
+[ -z "$env_thread_model" ] || export PARLEY_THREAD_MODEL="$env_thread_model"
 mlx_dir="$parley_home/mlx"
 mlx_version="0.32.2"   # mlx-lm release, pinned; bump deliberately
 summary_model="${PARLEY_MODEL:-mlx-community/Qwen3.5-4B-MLX-4bit}"
@@ -273,7 +279,7 @@ case "${1:-}" in
       echo "queued" || { echo "parleyd is not running (scripts/dev.sh run)" >&2; exit 1; }
     ;;
   *)
-    sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac

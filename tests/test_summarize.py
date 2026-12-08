@@ -22,6 +22,8 @@ TRIM = "api: Fixed the flaky login test in; all 42 tests pass now."
         ("api: Fixed `login()` in tests/test_login.py.", "api: Fixed."),  # re-stripped
         ("api: Fixed it. Then I also refactored the helpers.", "api: Fixed it."),  # one sentence
         ("", None),
+        ("api:", None),  # prefix only: nothing to say
+        ("**api:** Renamed the page.", "api: Renamed the page."),  # markdown around the prefix
         ("api: " + " ".join(["word"] * 40), "api: " + " ".join(["word"] * 25) + "."),  # ramble capped
     ],
 )
@@ -81,4 +83,39 @@ async def test_llm_strips_thinking_and_marks_down():
     with pytest.raises(LLMError) as exc:
         await llm.chat("s", "u")
     assert exc.value.skipped  # not even tried while down
+    await llm.close()
+
+
+# --- review regressions --------------------------------------------------------------
+
+
+async def test_connect_timeout_marks_server_down():
+    import httpx
+
+    from parley.llm import MLXChat
+
+    def handler(request):
+        raise httpx.ConnectTimeout("no route", request=request)
+
+    llm = MLXChat("http://model", "m")
+    llm._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    with pytest.raises(LLMError):
+        await llm.chat("s", "u")
+    assert llm.down
+    await llm.close()
+
+
+async def test_read_timeout_does_not_mark_down():
+    import httpx
+
+    from parley.llm import MLXChat
+
+    def handler(request):
+        raise httpx.ReadTimeout("slow", request=request)
+
+    llm = MLXChat("http://model", "m")
+    llm._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    with pytest.raises(LLMError) as exc:
+        await llm.chat("s", "u")
+    assert not llm.down and not exc.value.skipped
     await llm.close()

@@ -234,7 +234,9 @@ class Daemon:
             source = job.text or last_assistant_text(job.transcript_path)
             line, via, err = await summarize(self.llm, job.repo, source, self.settings.summary_timeout)
             if err is not None:
-                model_down = True
+                # Only a server marked down is worth retrying at take; a slow one (timeout)
+                # would cost the listener another full timeout before this line plays.
+                model_down = self.llm.down
                 if not err.skipped:  # log once, not every line while the model stays down
                     print(f"parleyd: summary model unavailable, using plain trim ({err})", flush=True)
             text = line or fallback
@@ -325,7 +327,9 @@ class Daemon:
                             if retry is not False:
                                 # The prefetch fell back (model or Kokoro unavailable) or was cancelled,
                                 # and that server may be back: try again, keeping a good summary.
-                                known = retry if isinstance(retry, Prepared) else None
+                                # A summary made for an older version of the line is not kept.
+                                if isinstance(retry, Prepared) and cached[0] == item.text:
+                                    known = retry
                                 self._discard_audio(item.id)
                         # Shielded: a cancelled request must not cancel the shared task and leave it cached.
                         task = self._start_synth(item.id, item.text, item.pick, known)

@@ -27,6 +27,7 @@ from .summarize import summarize
 
 SAMPLES = Path(__file__).resolve().parents[2] / "tests" / "samples"  # synthetic messages (dev checkout)
 _REPO_ID = re.compile(r"^[\w.-]+/[\w.-]+$")
+START_TIMEOUT_S = 600.0  # loading a large model from a slow disk can take minutes
 
 
 def _gb(n: int) -> str:
@@ -79,6 +80,10 @@ def cmd_models_use(args: argparse.Namespace, s: Settings) -> None:
         name = getattr(args, flag)
         if name:
             _check_model_name(name)
+            if Path(name).expanduser().is_dir():
+                # Saved absolute: the env file is sourced from other directories, and a
+                # quoted "~" is never expanded by the shell.
+                name = str(Path(name).expanduser().resolve())
             if name != "off":
                 _download(s.home, name)
             updates[key] = name
@@ -105,18 +110,20 @@ def _samples() -> list[tuple[str, str]]:
     return out
 
 
-async def _run_samples(url: str, samples: list[tuple[str, str]], timeout: float) -> list[dict]:
+async def _run_samples(url: str, samples: list[tuple[str, str]], timeout: float) -> tuple[float, list[dict]]:
+    """(perf_counter when the warm-up line finished, one row per sample)."""
     llm = MLXChat(url, "default_model")
     rows = []
     try:
         await summarize(llm, "api", "Warm up the model with one short message.", timeout=60)
+        warm = time.perf_counter()
         for name, text in samples:
             t0 = time.perf_counter()
             line, via, err = await summarize(llm, "api", text, timeout=timeout)
             rows.append({"name": name, "s": time.perf_counter() - t0, "line": line, "via": via, "err": err})
     finally:
         await llm.close()
-    return rows
+    return warm, rows
 
 
 def _bench_one(home: Path, repo: str, budget: float, verbose: bool) -> dict | None:
@@ -130,9 +137,13 @@ def _bench_one(home: Path, repo: str, budget: float, verbose: bool) -> dict | No
     )
     try:
         url = f"http://127.0.0.1:{port}"
+        deadline = t0 + START_TIMEOUT_S
         while True:
             if proc.poll() is not None:
                 print(f"{repo:45s} did not start (is it an MLX model, downloaded?)")
+                return None
+            if time.perf_counter() > deadline:
+                print(f"{repo:45s} did not answer within {START_TIMEOUT_S:.0f} s")
                 return None
             try:
                 if httpx.get(f"{url}/v1/models", timeout=0.5).status_code == 200:
@@ -141,8 +152,8 @@ def _bench_one(home: Path, repo: str, budget: float, verbose: bool) -> dict | No
                 pass
             time.sleep(0.2)
         # Generous per-line limit while measuring, so slow models show their real time.
-        rows = asyncio.run(_run_samples(url, _samples(), timeout=max(budget * 3, 10)))
-        load = time.perf_counter() - t0
+        warm, rows = asyncio.run(_run_samples(url, _samples(), timeout=max(budget * 3, 10)))
+        load = warm - t0
     finally:
         proc.terminate()
         try:
@@ -178,6 +189,8 @@ def cmd_bench(args: argparse.Namespace, s: Settings) -> None:
         sys.exit("parley bench: no downloaded models to compare")
     budget = s.summary_timeout
     n = len(_samples())
+    if not n:
+        sys.exit(f"parley bench: no sample messages in {SAMPLES} (run it from a parley checkout)")
     print(f"Summarizing {n} sample messages per model; budget {budget:.0f} s per line (PARLEY_SUMMARY_TIMEOUT).")
     print("Load includes reading the model from disk and one warm-up line.\n")
     print(f"{'model':45s} {'load':>6s} {'median':>7s} {'worst':>6s} {'model lines':>11s} {'max words':>9s}")

@@ -43,13 +43,18 @@ def clean(repo: str, raw: str) -> str | None:
     if not line:
         return None
     # Drop the repo prefix the model wrote (any case, with or without the colon); add ours back.
-    body = re.sub(rf"^\s*{re.escape(repo)}\s*[:,-]\s*", "", line, flags=re.IGNORECASE)
+    prefix = re.compile(rf"^\s*{re.escape(repo)}\s*[:,-]\s*", re.IGNORECASE)
+    body = prefix.sub("", line)
     if _BAD.search(body) or _words(body) > MAX_WORDS or "\n" in body:
         body = first_sentence(body)  # re-strip: one sentence, no code or paths, capped
         if not body or _BAD.search(body) or _words(body) > MAX_WORDS:
             return None
     else:
         body = first_sentence(body) or body
+    # Markdown around the prefix ("**api:** ...") only comes off with the strip above.
+    body = prefix.sub("", body).strip()
+    if not body:
+        return None
     return f"{repo}: {body}"
 
 

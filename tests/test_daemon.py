@@ -463,3 +463,47 @@ async def test_tts_retry_keeps_the_model_summary(tmp_path):
         second = (await c.get("/next?wait=1")).json()
         assert second["audio_url"] and second["text"] == "api: Summarized."
     assert len(llm.calls) == 2  # one per line: the retry redid only the clip
+
+
+async def test_summary_timeout_is_not_retried_at_take(tmp_path):
+    """A slow model (timeout, not down) costs one attempt per line, not two."""
+    from parley.llm import LLMError
+
+    class SlowLLM(FakeLLM):
+        async def chat(self, system, user, **kw):
+            self.calls.append(user)
+            raise LLMError("timed out after 4.0 s")  # not marked down
+
+    llm = SlowLLM(up=True)
+    app = kokoro_app(tmp_path, FakeTTS(), llm)
+    async with client(app) as c:
+        await c.post("/enqueue", json=body("a", text="First."))
+        first = (await c.get("/next?wait=1")).json()
+        await c.post("/enqueue", json=body("b", text="Second."))
+        await asyncio.sleep(0.05)
+        await c.post(f"/played/{first['id']}", json={"status": "ok"})
+        second = (await c.get("/next?wait=1")).json()
+        assert second["text"] == "api: Second."
+    assert llm.calls.count("Second.") == 1
+
+
+async def test_stale_summary_not_reused_when_line_changed(tmp_path):
+    t = tmp_path / "t.jsonl"
+
+    def transcript(text):
+        t.write_text(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}))
+
+    llm = FakeLLM(up=True, reply=lambda system, user: f"api: Summary of {user.rstrip('.')}.")
+    tts = FakeTTS(up=False)
+    app = kokoro_app(tmp_path, tts, llm)
+    async with client(app) as c:
+        await c.post("/enqueue", json=body("a", text="First."))
+        first = (await c.get("/next?wait=1")).json()
+        transcript("Old message.")
+        await c.post("/enqueue", json={**body("b", text=""), "transcript_path": str(t)})
+        await asyncio.sleep(0.05)  # prefetched: model ok, Kokoro down
+        transcript("New message.")
+        tts.up = True
+        await c.post(f"/played/{first['id']}", json={"status": "say"})
+        second = (await c.get("/next?wait=1")).json()
+        assert second["text"] == "api: Summary of New message."
