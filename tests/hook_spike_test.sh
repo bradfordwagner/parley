@@ -68,7 +68,9 @@ start=$(perl -MTime::HiRes=time -e 'printf "%d", time*1000')
 PATH="$tmp/bin:$PATH"; mkdir -p "$tmp/bin"; printf '#!/bin/sh\ntouch "%s/said"\nsleep 2\n' "$tmp" >"$tmp/bin/say"; chmod +x "$tmp/bin/say"
 jq -n --arg c "$repo_dir" '{cwd:$c,last_assistant_message:"Slow speech."}' | "$hook" stop
 ms=$(( $(perl -MTime::HiRes=time -e 'printf "%d", time*1000') - start ))
-[ "$ms" -lt 300 ] && check "hook returns fast (${ms} ms)" ok ok || check "hook returns fast" "<300 ms" "${ms} ms"
+# Includes bash/jq/perl start-up, so shared CI runners get a looser limit.
+limit="${HOOK_FAST_MS:-300}"
+[ "$ms" -lt "$limit" ] && check "hook returns fast (${ms} ms)" ok ok || check "hook returns fast" "<${limit} ms" "${ms} ms"
 # Wait for the background job to reach the stub before the trap deletes it,
 # or it falls through to the real `say` and speaks during the test run.
 for _ in $(seq 50); do [ -e "$tmp/said" ] && break; sleep 0.1; done

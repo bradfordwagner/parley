@@ -8,9 +8,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     name: test (${{ matrix.os }})
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -19,9 +24,11 @@ jobs:
         os: [macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.12"
 
@@ -32,4 +39,12 @@ jobs:
         run: uv run pytest -v
 
       - name: Hook tests
-        run: tests/hook_spike_test.sh
+        env:
+          HOOK_FAST_MS: "1000"  # shared runners start processes slowly
+        # The macOS runner puts Homebrew bash 5 (and other GNU tools) ahead of
+        # the system ones. Put /bin and /usr/bin first so the hook runs under
+        # the stock /bin/bash 3.2, BSD sed and BSD awk, as it does on a Mac.
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then export PATH="/bin:/usr/bin:$PATH"; fi
+          bash --version | head -1
+          tests/hook_spike_test.sh
