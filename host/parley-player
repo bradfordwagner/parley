@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# parley-player: the one voice on the host. Long-polls parleyd for the next line,
+# speaks it, reports back, repeats. One loop means lines never overlap.
+#
+# M2: every line is spoken with macOS `say` (system voice). From M5 the item
+# carries an audio_url and this plays it through a single mpv instance instead,
+# falling back to `say` when the URL is empty.
+#
+# Env:
+#   PARLEY_PORT   parleyd port (default 7777)
+
+set -u
+
+url="http://127.0.0.1:${PARLEY_PORT:-7777}"
+idle=0
+
+while true; do
+  # Long-poll: parleyd holds the request up to 25 s, then answers 204 if idle.
+  resp="$(curl -s -m 35 -w '\n%{http_code}' "$url/next?wait=25")" || resp=$'\n000'
+  code="${resp##*$'\n'}"
+  body="${resp%$'\n'*}"
+
+  case "$code" in
+    200) idle=0 ;;
+    204) continue ;;
+    *)
+      # parleyd down or erroring: back off, up to 10 s.
+      idle=$((idle < 10 ? idle + 1 : 10))
+      sleep "$idle"
+      continue
+      ;;
+  esac
+
+  id="$(jq -r '.id // empty' <<<"$body")"
+  text="$(jq -r '.text // empty' <<<"$body")"
+  if [ -z "$id" ]; then
+    # 200 without a usable item (not parleyd on this port?): back off, don't spin.
+    idle=$((idle < 10 ? idle + 1 : 10))
+    sleep "$idle"
+    continue
+  fi
+
+  if [ -n "$text" ] && say -- "$text"; then status=say; else status=failed; fi
+
+  curl -s -m 5 -o /dev/null -X POST "$url/played/$id" \
+    -H 'Content-Type: application/json' -d "{\"status\":\"$status\"}"
+done
