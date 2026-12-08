@@ -1,0 +1,227 @@
+"""The `parley` command. M4 ships `models` and `bench`; start/stop/status/mute/say/flush/tui come in M6-M7.
+
+    parley models                                  this Mac, the recommended tier, models in use and on disk
+    parley models use --summary REPO [--thread REPO|off]   download if needed, save to ~/.parley/env
+    parley bench [REPO ...]                        time summary models on the sample messages, recommend one
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import re
+import socket
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import httpx
+
+from . import models
+from .config import Settings
+from .llm import MLXChat
+from .summarize import summarize
+
+SAMPLES = Path(__file__).resolve().parents[2] / "tests" / "samples"  # synthetic messages (dev checkout)
+_REPO_ID = re.compile(r"^[\w.-]+/[\w.-]+$")
+
+
+def _gb(n: int) -> str:
+    return f"{n / 2**30:.1f} GB"
+
+
+def _mlx(home: Path) -> Path:
+    return home / "mlx"
+
+
+def _check_model_name(name: str) -> None:
+    """Hugging Face repo ids and local paths only: parley never talks to a hosted model API."""
+    if name == "off" or _REPO_ID.match(name) or Path(name).expanduser().is_dir():
+        return
+    sys.exit(f"parley: {name!r} is not a Hugging Face repo id (org/name) or a local model folder")
+
+
+def _download(home: Path, repo: str) -> None:
+    py = _mlx(home) / "bin" / "python"
+    if not py.exists():
+        sys.exit("parley: MLX is not installed (scripts/dev.sh mlx-install)")
+    if Path(repo).expanduser().is_dir() or repo in models.downloaded(home):
+        return
+    print(f"downloading {repo} into {models.models_dir(home)} ...")
+    env = {**os.environ, "HF_HOME": str(models.models_dir(home))}
+    code = "import sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1])"
+    subprocess.run([str(py), "-c", code, repo], env=env, check=True)
+
+
+# --- parley models -------------------------------------------------------------------
+
+
+def cmd_models(args: argparse.Namespace, s: Settings) -> None:
+    m = models.detect()
+    tier = models.recommend(m.memory_gb)
+    on_disk = models.downloaded(s.home)
+    print(f"This Mac:    {m.chip}, {m.memory_gb} GB unified memory")
+    print(f"Recommended: summary {tier.summary}")
+    print(f"             thread  {tier.thread}" + (f"  ({tier.note})" if tier.note else ""))
+    print(f"In use:      summary {models.in_use(s.home)}")
+    print(f"Downloaded ({models.models_dir(s.home)}):")
+    for repo, size in on_disk.items() or [("(none)", 0)]:
+        print(f"  {repo:45s} {_gb(size) if size else ''}")
+    print("\nCompare candidates on this Mac with: parley bench")
+
+
+def cmd_models_use(args: argparse.Namespace, s: Settings) -> None:
+    updates = {}
+    for flag, key in (("summary", "PARLEY_MODEL"), ("thread", "PARLEY_THREAD_MODEL")):
+        name = getattr(args, flag)
+        if name:
+            _check_model_name(name)
+            if name != "off":
+                _download(s.home, name)
+            updates[key] = name
+    if not updates:
+        sys.exit("parley models use: give --summary and/or --thread")
+    path = models.write_env(s.home, updates)
+    print(f"saved to {path}. Restart parley (scripts/dev.sh run) to use it.")
+
+
+# --- parley bench --------------------------------------------------------------------
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _samples() -> list[tuple[str, str]]:
+    out = []
+    for p in sorted(SAMPLES.glob("*.md")):
+        body = p.read_text().split("-->", 1)[-1]
+        out.append((p.stem, body))
+    return out
+
+
+async def _run_samples(url: str, samples: list[tuple[str, str]], timeout: float) -> list[dict]:
+    llm = MLXChat(url, "default_model")
+    rows = []
+    try:
+        await summarize(llm, "api", "Warm up the model with one short message.", timeout=60)
+        for name, text in samples:
+            t0 = time.perf_counter()
+            line, via, err = await summarize(llm, "api", text, timeout=timeout)
+            rows.append({"name": name, "s": time.perf_counter() - t0, "line": line, "via": via, "err": err})
+    finally:
+        await llm.close()
+    return rows
+
+
+def _bench_one(home: Path, repo: str, budget: float, verbose: bool) -> dict | None:
+    server = _mlx(home) / "bin" / "mlx_lm.server"
+    port = _free_port()
+    env = {**os.environ, "HF_HOME": str(models.models_dir(home)), "HF_HUB_OFFLINE": "1"}
+    t0 = time.perf_counter()
+    proc = subprocess.Popen(
+        [str(server), "--model", repo, "--host", "127.0.0.1", "--port", str(port)],
+        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        url = f"http://127.0.0.1:{port}"
+        while True:
+            if proc.poll() is not None:
+                print(f"{repo:45s} did not start (is it an MLX model, downloaded?)")
+                return None
+            try:
+                if httpx.get(f"{url}/v1/models", timeout=0.5).status_code == 200:
+                    break
+            except httpx.HTTPError:
+                pass
+            time.sleep(0.2)
+        # Generous per-line limit while measuring, so slow models show their real time.
+        rows = asyncio.run(_run_samples(url, _samples(), timeout=max(budget * 3, 10)))
+        load = time.perf_counter() - t0
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    times = [r["s"] for r in rows]
+    ok = [r for r in rows if r["via"] == "model"]
+    words = max((len(r["line"].split()) - 1 for r in ok), default=0)
+    if verbose:
+        for r in rows:
+            print(f"    {r['s']:5.2f}s {r['via']:5s} {r['line']}")
+    return {
+        "repo": repo, "load": load, "median": statistics.median(times), "worst": max(times),
+        "ok": len(ok), "n": len(rows), "words": words,
+        "fits": statistics.median(times) <= budget and max(times) <= budget * 1.5 and len(ok) == len(rows),
+    }
+
+
+def cmd_bench(args: argparse.Namespace, s: Settings) -> None:
+    if not (_mlx(s.home) / "bin" / "mlx_lm.server").exists():
+        sys.exit("parley: MLX is not installed (scripts/dev.sh mlx-install)")
+    on_disk = models.downloaded(s.home)
+    candidates = args.models or [m for m in models.SUMMARY_CANDIDATES if m in on_disk] or [models.in_use(s.home)]
+    for repo in candidates:
+        _check_model_name(repo)
+        if args.download:
+            _download(s.home, repo)
+        elif repo not in on_disk and not Path(repo).expanduser().is_dir():
+            print(f"skip {repo}: not downloaded (add --download, or: parley models use --summary {repo})")
+    candidates = [r for r in candidates if r in models.downloaded(s.home) or Path(r).expanduser().is_dir()]
+    if not candidates:
+        sys.exit("parley bench: no downloaded models to compare")
+    budget = s.summary_timeout
+    n = len(_samples())
+    print(f"Summarizing {n} sample messages per model; budget {budget:.0f} s per line (PARLEY_SUMMARY_TIMEOUT).")
+    print("Load includes reading the model from disk and one warm-up line.\n")
+    print(f"{'model':45s} {'load':>6s} {'median':>7s} {'worst':>6s} {'model lines':>11s} {'max words':>9s}")
+    results = []
+    for repo in candidates:
+        r = _bench_one(s.home, repo, budget, args.verbose)
+        if r:
+            results.append(r)
+            print(f"{r['repo']:45s} {r['load']:5.1f}s {r['median']:6.2f}s {r['worst']:5.2f}s "
+                  f"{r['ok']:>5d}/{r['n']:<5d} {r['words']:>9d}")
+    fits = [r for r in results if r["fits"]]
+    print()
+    if fits:
+        # Candidates are listed small to large, so the first that fits is the smallest.
+        best = fits[0]
+        print(f"Smallest model that fits the budget with every line usable: {best['repo']}")
+        print(f"Use it with: parley models use --summary {best['repo']}")
+    else:
+        print("No model met the budget with every line usable. Try a smaller model, or raise PARLEY_SUMMARY_TIMEOUT.")
+    print("'model lines' counts lines the model wrote that passed the guardrails; the rest fell back to plain trim.")
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(prog="parley", description="Spoken summaries for Claude Code sessions.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pm = sub.add_parser("models", help="show this Mac, the recommended models, and what's in use")
+    msub = pm.add_subparsers(dest="action")
+    pu = msub.add_parser("use", help="pick models; downloads if needed and saves to ~/.parley/env")
+    pu.add_argument("--summary", help="summary model: Hugging Face repo id or local folder")
+    pu.add_argument("--thread", help="thread model (used from M8), or 'off'")
+
+    pb = sub.add_parser("bench", help="time summary models on sample messages and recommend one")
+    pb.add_argument("models", nargs="*", help="repo ids to compare (default: downloaded candidates)")
+    pb.add_argument("--download", action="store_true", help="download candidates that aren't on disk")
+    pb.add_argument("-v", "--verbose", action="store_true", help="print every line each model wrote")
+
+    args = p.parse_args(argv)
+    s = Settings.from_env()
+    if args.cmd == "models":
+        (cmd_models_use if args.action == "use" else cmd_models)(args, s)
+    elif args.cmd == "bench":
+        cmd_bench(args, s)
+
+
+if __name__ == "__main__":
+    main()

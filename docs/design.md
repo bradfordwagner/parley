@@ -129,10 +129,13 @@ Only two writes fall outside it, because other tools fix the location: the hook 
 
 **Summarizer** (MLX, via `llm.py`)
 
-- `POST /v1/chat/completions` to the summary server with `stream: false`, `max_tokens: 60`, `temperature: 0`, and `chat_template_kwargs: {"enable_thinking": false}` so it answers straight away. The server keeps its model loaded for its whole life, so it stays warm between turns.
-- Prompt: "In one sentence under 20 words, say what the coding assistant did or is asking for. Start with: `<repo>:`. No code, no paths."
-- `notify` jobs skip the model: speak `<repo> needs you: <first clause of message>`.
-- Hard timeout (default 4 s); on timeout use the stripper output.
+- `POST /v1/chat/completions` to the summary server with `model: "default_model"` (whatever the server loaded, so the client never makes it load another), `stream: false`, `max_tokens: 60`, `temperature: 0`, and `chat_template_kwargs: {"enable_thinking": false}` so it answers straight away. The server keeps its model loaded for its whole life, so it stays warm between turns.
+- The model sees only the stripped message (no code, paths or URLs, at most ~600 characters). The system prompt (`summarize.SYSTEM`) asks for one sentence under 20 words starting with `<repo>:`; past tense with no subject for finished work ("Renamed the billing page…"); "Asks whether…" or "Needs approval to…" for questions; never "I" or "you"; only what the message says; no code, file names, paths, URLs, markdown or quotes.
+- Guardrails (`summarize.clean`): the repo prefix is normalized; an answer with a path, backtick or URL, a newline, or more than 25 words is stripped again; if it still fails, the plain-trim line is used. Thinking tags, if any, are removed by the client.
+- `notify` jobs and roll-ups skip the model: speak `<repo> needs you: <first clause of message>` and the roll-up line.
+- Hard timeout (default 4 s, `PARLEY_SUMMARY_TIMEOUT`); on timeout use the stripper output. A server that refuses or errors is skipped for 15 s (one log line), a slow one is tried again on the next line.
+- The summary runs in the same prepared step as synthesis (summary, then clip), so the line after the one playing is summarized and voiced before it is needed. If the model or Kokoro was unavailable when a line was prepared and is reachable when the line is taken, only the failed step is redone. The log shows how each line was made: `model+kokoro`, `trim+say`, and so on.
+- Measured on an M1 Max with `Qwen3.5-4B-MLX-4bit` and mlx-lm 0.32.2: 0.32 s median, 0.57 s worst per line over the 14 sample messages, every line usable, at most 14 words.
 
 **Kokoro TTS**
 
@@ -297,8 +300,8 @@ Memory decides which models fit; memory bandwidth decides how fast they run. Tok
 **Commands**
 
 - `parley models`: shows the chip, memory, the recommended tier, the models in use and the ones downloaded.
-- `parley models use --summary <repo|path> --thread <repo|path|off>`: downloads if needed, writes `~/.parley/env`, restarts the MLX servers.
-- `parley bench`: runs the golden transcripts through each candidate summary model and reports time to first token, total latency, words per line and guardrail failures. Recommends the smallest model that meets the 4 s budget and the guardrails. With `--thread`, also times a fixed thread prompt.
+- `parley models use --summary <repo|path> --thread <repo|path|off>`: downloads if needed and writes `~/.parley/env` (sourced by `scripts/dev.sh` now, the launchd agents from M6); restart parley to apply. Only Hugging Face repo ids and local folders are accepted.
+- `parley bench [REPO ...]`: for each downloaded candidate (or the repos named; `--download` fetches missing ones), starts a temporary MLX server on a spare port, runs the sample messages through the real summarizer and reports load time, median and worst latency per line, how many lines the model wrote that passed the guardrails, and the longest line. Recommends the smallest model whose median fits `PARLEY_SUMMARY_TIMEOUT`, whose worst is within 1.5× of it, and whose every line is usable. `-v` prints each line. Thread models are benchmarked with M8.
 
 **Install flow:** `install-host.sh` reads the chip and memory (`sysctl`), proposes the tier and asks you to confirm or pick another, downloads the models, and offers to run `parley bench`. Your own choice always wins: `PARLEY_MODEL` and `PARLEY_THREAD_MODEL` take any MLX model as a Hugging Face repo id or local path.
 
@@ -338,11 +341,11 @@ Hooks live in user-level settings so every repo gets them; everything else is co
 | `PARLEY_TTL` | `90` | Seconds before a `stop` job is dropped |
 | `PARLEY_NOTIFY_TTL` | `600` | Seconds before a `notify` job is dropped |
 | `PARLEY_MAX_BACKLOG` | `4` | Above this, speak one roll-up line |
-| `PARLEY_MODEL` | picked by `parley models` | Summary model (Hugging Face repo id or local path) |
+| `PARLEY_MODEL` | `mlx-community/Qwen3.5-4B-MLX-4bit` (or set by `parley models use`) | Summary model (Hugging Face repo id or local path) |
 | `PARLEY_THREAD_MODEL` | picked by `parley models` | Thread model; `off` disables threads |
 | `PARLEY_SUMMARY_PORT` | `8891` | MLX summary server port |
 | `PARLEY_THREAD_PORT` | `8892` | MLX thread server port |
-| `PARLEY_SUMMARY_URL` | `http://host.docker.internal:${PARLEY_SUMMARY_PORT}` | Summary endpoint |
+| `PARLEY_SUMMARY_URL` | `http://host.docker.internal:${PARLEY_SUMMARY_PORT}` in the container, `http://127.0.0.1:${PARLEY_SUMMARY_PORT}` natively | Summary endpoint |
 | `PARLEY_THREAD_URL` | `http://host.docker.internal:${PARLEY_THREAD_PORT}` | Thread endpoint |
 | `PARLEY_SUMMARY_TIMEOUT` | `4` | Seconds before falling back to plain trim |
 | `PARLEY_KOKORO_PORT` | `8890` | Port parley's own Kokoro listens on; the launchd agent, forwarder and `PARLEY_TTS_URL` all follow it |
@@ -376,7 +379,7 @@ parley/
     history.py               # SQLite history + timings
     threads.py               # seed builder, tool loop, thread store
     tui.py                   # Textual replay + thread UI
-    cli.py                   # parley start|stop|restart|status|mute|unmute|say|flush|models|bench|tui
+    cli.py                   # parley models|bench (M4); start|stop|restart|status|mute|unmute|say|flush|tui (M6-M7)
     roots.py                 # repo-root and tool-path validation
   host/
     parley-hook              # Claude Code hook
@@ -386,8 +389,9 @@ parley/
     com.parley.mlx-summary.plist  # launchd agent: MLX summary server
     com.parley.mlx-thread.plist   # launchd agent: MLX thread server
   scripts/install-host.sh    # host setup: MLX, Kokoro, models, hooks
-  scripts/dev.sh             # until M6: hooks, Kokoro install/benchmark, run parleyd + player in a terminal
-  tests/                     # unit tests + golden transcripts (synthetic or scrubbed, never real work)
+  scripts/dev.sh             # until M6: hooks, MLX and Kokoro install, Kokoro benchmark, run everything in a terminal
+  tests/                     # unit tests + golden transcripts (synthetic or scrubbed, never real work);
+                             # test_golden.py needs the real model (pytest -m model), skipped in CI
   docs/design.md             # this file
 ```
 
@@ -418,7 +422,7 @@ Work through the milestones in order; each one ends in something you can hear or
 - [x] **M1: Stripper.** `strip.py` with unit tests over 10+ realistic synthetic `last_assistant_message` samples (code-heavy, list-heavy, diff, approval request). *Done when:* no output contains backticks, paths or URLs.
 - [x] **M2: Spool + daemon + player.** Hook only POSTs; parleyd drains the queue with ordering and TTL; the player plays one clip at a time. *Done when:* three sessions finishing within a second are spoken one after another, never overlapping.
 - [x] **M3: Queue rules.** Coalescing, `notify` priority, backlog roll-up. *Done when:* tests cover each rule with synthetic job files.
-- [ ] **M4: MLX summarizer.** MLX summary server, `llm.py`, prompt, timeout, output guardrails, fallback to trim, `parley models` and `parley bench`. *Done when:* a golden-transcript test shows lines ≤ 20 words starting with the repo name, killing the summary server falls back cleanly, and `parley bench` reports latency for the candidate models on this Mac.
+- [x] **M4: MLX summarizer.** MLX summary server, `llm.py`, prompt, timeout, output guardrails, fallback to trim, `parley models` and `parley bench`. *Done when:* a golden-transcript test shows lines ≤ 20 words starting with the repo name, killing the summary server falls back cleanly, and `parley bench` reports latency for the candidate models on this Mac.
 - [x] **M5: Kokoro voice.** TTS client with word timings, `say` fallback. *Done when:* stopping Kokoro switches to `say` with no lost jobs.
 - [ ] **M6: Install + control.** `compose.yaml`, `install-host.sh`, launchd plist, `parley` CLI (start, stop, restart, status, mute, flush, say). *Done when:* a fresh login starts everything, `parley mute` silences it, `parley stop` brings every piece down and `parley status` shows it, and `parley start` brings it all back healthy.
 - [ ] **M7: History and replay TUI.** History records, timings, endpoints, `mpv` control, `parley tui`. *Done when:* you can pick yesterday's line, scrub it, click a word to jump there, and open the full message.
@@ -426,7 +430,7 @@ Work through the milestones in order; each one ends in something you can hear or
 
 ## Open questions
 
-- ~~Is 4B fast enough?~~ **Folded into `parley bench`** (see "Choosing models"): each Mac measures its own candidates.
+- ~~Is 4B fast enough?~~ **Yes, and folded into `parley bench`**: 0.32 s median on an M1 Max, far inside the 4 s budget. Each Mac measures its own candidates.
 - ~~Inference runtime~~ **Resolved:** MLX only for the first release; Ollama moves to the Roadmap.
 - ~~Kokoro install~~ **Resolved:** parley runs its own Kokoro-FastAPI in `~/.parley/kokoro` on port 8890, never another tool's instance. parleyd uses `/dev/captioned_speech`, which returns the mp3 and word timings together.
 - ~~Should `notify` interrupt a line being spoken?~~ **Resolved:** no. It waits for the current line, then jumps ahead of queued `stop` lines.

@@ -31,6 +31,9 @@ class Settings:
     tts_url: str = ""
     voice: str = "af_heart"
     voice_speed: float = 1.0
+    summary_url: str = ""
+    model: str = "mlx-community/Qwen3.5-4B-MLX-4bit"
+    summary_timeout: float = 4.0
 
     @property
     def data(self) -> Path:
@@ -46,6 +49,7 @@ class Settings:
         # Inside the container the host is host.docker.internal; run natively it is 127.0.0.1.
         host = "host.docker.internal" if _in_container() else "127.0.0.1"
         kokoro_port = _int("PARLEY_KOKORO_PORT", 8890)
+        summary_port = _int("PARLEY_SUMMARY_PORT", 8891)
         return cls(
             home=home,
             port=_int("PARLEY_PORT", 7777),
@@ -55,6 +59,9 @@ class Settings:
             tts_url=(os.environ.get("PARLEY_TTS_URL") or f"http://{host}:{kokoro_port}").rstrip("/"),
             voice=os.environ.get("PARLEY_VOICE") or "af_heart",
             voice_speed=_float("PARLEY_VOICE_SPEED", 1.0),
+            summary_url=(os.environ.get("PARLEY_SUMMARY_URL") or f"http://{host}:{summary_port}").rstrip("/"),
+            model=os.environ.get("PARLEY_MODEL") or "mlx-community/Qwen3.5-4B-MLX-4bit",
+            summary_timeout=_float("PARLEY_SUMMARY_TIMEOUT", 4.0),
         )
 
     @property

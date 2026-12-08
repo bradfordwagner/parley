@@ -12,13 +12,13 @@ from parley.config import Settings
 from parley.daemon import create_app, last_assistant_text, spoken_line
 from parley.queue import Job
 
-from conftest import FakeTTS
+from conftest import FakeLLM, FakeTTS
 
 
 @pytest.fixture
 def app(tmp_path):
     # Kokoro down: M2 behaviour, every line spoken with say.
-    return create_app(Settings(home=tmp_path, port=0, ttl=90, notify_ttl=600), FakeTTS(up=False))
+    return create_app(Settings(home=tmp_path, port=0, ttl=90, notify_ttl=600), FakeTTS(up=False), FakeLLM())
 
 
 def client(app) -> httpx.AsyncClient:
@@ -128,8 +128,8 @@ async def test_next_returns_503_while_stopping(app):
 # --- M5: Kokoro -----------------------------------------------------------------
 
 
-def kokoro_app(tmp_path, tts):
-    return create_app(Settings(home=tmp_path, port=0, ttl=90, notify_ttl=600), tts)
+def kokoro_app(tmp_path, tts, llm=None):
+    return create_app(Settings(home=tmp_path, port=0, ttl=90, notify_ttl=600), tts, llm or FakeLLM())
 
 
 async def test_kokoro_clip_served_and_kept_when_played(tmp_path):
@@ -390,3 +390,76 @@ async def test_prefetched_rollup_redone_when_it_grows(tmp_path):
         assert item["text"].startswith("6 sessions finished") and item["audio_url"]
         # The grown roll-up was synthesized once, ahead of time, not again at take.
         assert sum(t.startswith("6 sessions finished") for t in tts.calls) == 1
+
+
+# --- M4: summary model in the pipeline ----------------------------------------------
+
+
+async def test_model_line_spoken_and_logged_as_model(tmp_path, capsys):
+    llm = FakeLLM(up=True, reply=lambda system, user: "api: Login tests are fixed and ready for review.")
+    app = kokoro_app(tmp_path, FakeTTS(), llm)
+    async with client(app) as c:
+        await c.post("/enqueue", json=body(text="## Done\nFixed the flaky login test in `x.py`. More."))
+        item = (await c.get("/next?wait=1")).json()
+        assert item["text"] == "api: Login tests are fixed and ready for review."
+        assert (await c.get(item["audio_url"])).content == b"ID3fake-mp3:api: Login tests are fixed and ready for review."
+        await c.post(f"/played/{item['id']}", json={"status": "ok"})
+    assert "parleyd: api stop model+kokoro" in capsys.readouterr().out
+
+
+async def test_model_down_uses_trim_and_says_so_once(tmp_path, capsys):
+    app = kokoro_app(tmp_path, FakeTTS(), FakeLLM(up=False))
+    async with client(app) as c:
+        for s in ("a", "b"):
+            await c.post("/enqueue", json=body(s, text=f"Line {s}."))
+            item = (await c.get("/next?wait=1")).json()
+            assert item["text"] == f"api: Line {s}." and item["audio_url"]
+            await c.post(f"/played/{item['id']}", json={"status": "ok"})
+    out = capsys.readouterr().out
+    assert out.count("trim+kokoro") == 2
+
+
+async def test_notify_and_rollup_skip_the_model(tmp_path):
+    llm = FakeLLM(up=True, reply="api: should not be used.")
+    app = kokoro_app(tmp_path, FakeTTS(), llm)
+    async with client(app) as c:
+        await c.post("/enqueue", json=body("n", kind="notify", text="Claude needs your permission"))
+        item = (await c.get("/next?wait=1")).json()
+        assert item["text"] == "api needs you: Claude needs your permission"
+        await c.post(f"/played/{item['id']}", json={"status": "ok"})
+        for r in ("a", "b", "c", "d", "e"):
+            await c.post("/enqueue", json=body(r, repo=r, text="Done."))
+        item = (await c.get("/next?wait=1")).json()
+        assert item["kind"] == "rollup"
+    assert llm.calls == []
+
+
+async def test_prefetch_with_model_down_is_redone_when_model_returns(tmp_path):
+    llm = FakeLLM(up=False, reply="api: Summarized second line.")
+    tts = FakeTTS()
+    app = kokoro_app(tmp_path, tts, llm)
+    async with client(app) as c:
+        await c.post("/enqueue", json=body("a", text="First."))
+        first = (await c.get("/next?wait=1")).json()
+        await c.post("/enqueue", json=body("b", text="Second line, long version."))
+        await asyncio.sleep(0.05)  # prefetched with the model down: plain trim
+        llm.up = True
+        await c.post(f"/played/{first['id']}", json={"status": "ok"})
+        second = (await c.get("/next?wait=1")).json()
+        assert second["text"] == "api: Summarized second line."
+
+
+async def test_tts_retry_keeps_the_model_summary(tmp_path):
+    llm = FakeLLM(up=True, reply="api: Summarized.")
+    tts = FakeTTS(up=False)
+    app = kokoro_app(tmp_path, tts, llm)
+    async with client(app) as c:
+        await c.post("/enqueue", json=body("a", text="First."))
+        first = (await c.get("/next?wait=1")).json()
+        await c.post("/enqueue", json=body("b", text="Second."))
+        await asyncio.sleep(0.05)
+        tts.up = True
+        await c.post(f"/played/{first['id']}", json={"status": "say"})
+        second = (await c.get("/next?wait=1")).json()
+        assert second["audio_url"] and second["text"] == "api: Summarized."
+    assert len(llm.calls) == 2  # one per line: the retry redid only the clip
