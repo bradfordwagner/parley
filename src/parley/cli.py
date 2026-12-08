@@ -95,7 +95,7 @@ def cmd_models_use(args: argparse.Namespace, s: Settings) -> None:
     if not updates:
         sys.exit("parley models use: give --summary and/or --thread")
     path = models.write_env(s.home, updates)
-    print(f"saved to {path}. Restart parley (scripts/dev.sh run) to use it.")
+    print(f"saved to {path}. Apply it with: parley restart mlx-summary  (or restart scripts/dev.sh run)")
 
 
 # --- parley bench --------------------------------------------------------------------

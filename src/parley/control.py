@@ -89,9 +89,14 @@ def agent_start(name: str) -> None:
     _launchctl("kickstart", f"{_domain()}/{_label(name)}")
 
 
-def agent_stop(name: str) -> None:
-    if agent_loaded(name):
-        _launchctl("bootout", f"{_domain()}/{_label(name)}")
+def agent_stop(name: str, timeout: float = 20) -> None:
+    """Unload the agent and wait until its process is gone (Kokoro takes a few seconds to exit)."""
+    if not agent_loaded(name):
+        return
+    _launchctl("bootout", f"{_domain()}/{_label(name)}")
+    deadline = time.time() + timeout
+    while agent_loaded(name) and time.time() < deadline:
+        time.sleep(0.25)
 
 
 # --- docker compose -------------------------------------------------------------------
