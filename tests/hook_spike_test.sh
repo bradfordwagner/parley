@@ -36,6 +36,12 @@ check "falls back to transcript" "api: Fixed the flaky login test." "$out"
 out="$(jq -n --arg c "$repo_dir" '{cwd:$c,message:"Claude needs your permission to use Bash, then more"}' | run notify)"
 check "notify line" "api needs you: Claude needs your permission to use Bash" "$out"
 
+for url in git@github.com:me/parley.git https://github.com/me/parley https://github.com/me/parley.git/; do
+  d="$tmp/me.src.parley"; rm -rf "$d"; mkdir -p "$d"; git -C "$d" init -q; git -C "$d" remote add origin "$url"
+  out="$(jq -n --arg c "$d" '{cwd:$c,last_assistant_message:"All good."}' | run stop)"
+  check "repo from origin remote ($url)" "parley: All good." "$out"
+done
+
 out="$(jq -n '{cwd:"/nonexistent/web",last_assistant_message:"All good."}' | run stop)"
 check "non-git cwd uses basename" "web: All good." "$out"
 

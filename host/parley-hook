@@ -68,7 +68,11 @@ work() {
   local cwd root repo text line
   cwd="$(jq -r '.cwd // empty' <<<"$input" 2>/dev/null)"
   root="$(git -C "${cwd:-.}" rev-parse --show-toplevel 2>/dev/null)" || root="$cwd"
-  repo="$(basename "${root:-parley}")"
+  # Repo name from the origin remote (git@host:me/api.git or https://host/me/api
+  # both give "api"); fall back to the folder name.
+  repo="$(git -C "${root:-.}" remote get-url origin 2>/dev/null)"
+  repo="${repo%/}"; repo="${repo%.git}"; repo="${repo##*[/:]}"
+  [ -z "$repo" ] && repo="$(basename "${root:-parley}")"
 
   if [ "$kind" = notify ]; then
     text="$(jq -r '.message // empty' <<<"$input" | strip_text)"

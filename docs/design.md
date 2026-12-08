@@ -103,7 +103,7 @@ Only two writes fall outside it, because other tools fix the location: the hook 
 - Registered for `Stop` (turn finished) and `Notification` (needs approval or input). Not for `SubagentStop`, so subagents stay silent.
 - `Notification` is registered only for permission and input prompts, not the idle "waiting for your input" reminder (the Stop line already covered that turn). This uses a hook matcher on the notification type; confirm the matcher values at M0.
 - Reads `session_id`, `cwd`, `transcript_path`, `stop_hook_active`, `last_assistant_message` (Stop) or `message` (Notification).
-- Computes `repo` itself (`git -C "$cwd" rev-parse --show-toplevel`, basename; fall back to basename of `cwd`), since parleyd can't run git on host paths it hasn't mounted.
+- Computes `repo` itself, since parleyd can't run git on host paths it hasn't mounted: the name of the `origin` remote with `.git` dropped (`git@github.com:me/api.git` and `https://github.com/me/api` both give `api`). With no `origin`, the basename of the git root (`git -C "$cwd" rev-parse --show-toplevel`); outside git, the basename of `cwd`. Folder names often carry local prefixes, so the remote name wins.
 - If the Stop JSON has no `last_assistant_message`, sends an empty `text`; parleyd then reads the last assistant turn from `transcript_path`. M0 confirms which case applies.
 - Exits 0 immediately if `stop_hook_active` is true. Mute is handled by parleyd, not the hook.
 - Never calls a model or Kokoro itself.
