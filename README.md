@@ -59,8 +59,11 @@ Until M6 ships the real installer, parley runs from this checkout in a terminal.
 
    ```sh
    scripts/dev.sh say "parley is working"
-   scripts/dev.sh burst      # three sessions finishing at once: spoken one after another
+   scripts/dev.sh burst
+   scripts/dev.sh burst 6
    ```
+
+   `burst` makes three sessions finish at once; you hear them one after another. `burst 6` goes over the backlog cap (4), so you hear a single roll-up line instead: "6 sessions finished: …".
 
 Lines are spoken by Kokoro (`af_heart`). Kokoro takes 10–30 s to load; until then, or whenever it is down, lines use the macOS system voice (System Settings → Accessibility → Spoken Content; the Premium voices are free downloads). Kokoro's log is in `~/.parley/logs/kokoro.log`. To hear the fallback, run Kokoro on its own with `scripts/dev.sh kokoro` before `run`, then Ctrl-C it.
 
@@ -77,11 +80,11 @@ Kokoro runs on the Apple Silicon GPU by default. `PARLEY_KOKORO_DEVICE` picks an
 | `cuda` | NVIDIA GPU | Linux with an NVIDIA card |
 | `rocm` | AMD GPU | Linux with an AMD card (parley passes it to PyTorch as `cuda`, which is how PyTorch names ROCm GPUs) |
 
-**Not sure which to pick?** Measure it on your machine. This starts a temporary Kokoro on each device (never the one parley is using), times the same sentences on each, and recommends the fastest. It takes about 30 seconds per device:
+**Not sure which to pick?** Measure it on your machine. With no arguments it compares `mps` and `cpu`; name any devices you installed PyTorch for to compare those instead. This starts a temporary Kokoro on each device (never the one parley is using), times the same sentences on each, and recommends the fastest. It takes about 30 seconds per device:
 
 ```sh
-scripts/dev.sh kokoro-bench            # mps and cpu
-scripts/dev.sh kokoro-bench cuda cpu   # any devices you installed PyTorch for
+scripts/dev.sh kokoro-bench
+scripts/dev.sh kokoro-bench cuda cpu
 ```
 
 ```
@@ -100,10 +103,10 @@ On a Mac, `mps` and `cpu` use the same install, so switching is just:
 PARLEY_KOKORO_DEVICE=cpu scripts/dev.sh run
 ```
 
-`cuda` and `rocm` need a different PyTorch build, so set the variable for the install as well, then for every run:
+`cuda` and `rocm` need a different PyTorch build, so set the variable (`cuda` or `rocm`) for the install as well, then for every run:
 
 ```sh
-export PARLEY_KOKORO_DEVICE=cuda      # or rocm
+export PARLEY_KOKORO_DEVICE=cuda
 scripts/dev.sh kokoro-install
 scripts/dev.sh run
 ```
@@ -112,4 +115,4 @@ Put the `export` in your shell profile to make the choice stick. `scripts/dev.sh
 
 ## Status
 
-Building: M0–M2 and M5 done (hook, stripper, queue, daemon, player, Kokoro voice). See [docs/design.md](docs/design.md) for the architecture and build plan.
+Building: M0–M3 and M5 done (hook, stripper, queue rules, daemon, player, Kokoro voice). See [docs/design.md](docs/design.md) for the architecture and build plan.

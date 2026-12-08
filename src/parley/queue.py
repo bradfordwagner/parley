@@ -5,8 +5,9 @@ Layout under the spool folder:
     queue/  waiting jobs, named <epoch_ms>-<session>.json, so sorted order is arrival order
     bad/    files that failed to parse
 
-M2 rules: oldest first, and drop a job whose age exceeds its TTL when it reaches
-the front. Coalescing, notify priority and the backlog roll-up come in M3.
+What gets said next is decided by plan(): staleness, per-session coalescing,
+notify priority and the backlog roll-up (rules in docs/design.md, "Multi-session
+queueing").
 """
 
 from __future__ import annotations
@@ -73,8 +74,9 @@ class Job:
 
 
 class Spool:
-    def __init__(self, root: Path, ttl_s: int = 90, notify_ttl_s: int = 600):
+    def __init__(self, root: Path, ttl_s: int = 90, notify_ttl_s: int = 600, max_backlog: int = 4):
         self.root = root
+        self.max_backlog = max_backlog
         self.tmp = root / "tmp"
         self.queue = root / "queue"
         self.bad = root / "bad"
@@ -107,35 +109,102 @@ class Spool:
         if job.path:
             job.path.unlink(missing_ok=True)
 
-    def peek(self, exclude: Path | None = None, now: int | None = None) -> Job | None:
-        """The next live job after `exclude`, without dropping or moving anything."""
-        now = now_ms() if now is None else now
-        for path in self.pending():
-            if path == exclude:
-                continue
-            try:
-                job = Job.from_file(path)
-            except (OSError, ValueError, KeyError, TypeError):
-                continue
-            if now - job.ts <= self.ttl_ms[job.kind]:
-                return job
-        return None
-
-    def next_job(self, now: int | None = None) -> tuple[Job | None, list[Job]]:
-        """Return (oldest live job, jobs dropped as stale on the way). Bad files move to bad/."""
-        now = now_ms() if now is None else now
-        dropped: list[Job] = []
+    def _load(self, apply: bool) -> list[Job]:
+        """Parse every waiting job in arrival order. With apply, unparseable files move to bad/."""
+        jobs = []
         for path in self.pending():
             try:
-                job = Job.from_file(path)
+                jobs.append(Job.from_file(path))
             except (OSError, ValueError, KeyError, TypeError) as exc:
-                if path.exists():
+                if apply and path.exists():
                     os.replace(path, self.bad / path.name)
                     print(f"parleyd: bad job file {path.name}: {exc}", flush=True)
-                continue
-            if now - job.ts > self.ttl_ms[job.kind]:
+        return jobs
+
+    def select(
+        self, now: int | None = None, exclude: set[Path] | None = None, apply: bool = True
+    ) -> tuple["Pick | None", list[tuple[Job, str]]]:
+        """Decide what to say next (see plan()). With apply, dropped jobs are deleted.
+
+        exclude: job files already in flight, left out of the decision (used to peek ahead).
+        """
+        now = now_ms() if now is None else now
+        jobs = [j for j in self._load(apply) if not exclude or j.path not in exclude]
+        pick, drops = plan(jobs, now, self.ttl_ms, self.max_backlog)
+        if apply:
+            for job, _ in drops:
                 self.remove(job)
-                dropped.append(job)
-                continue
-            return job, dropped
-        return None, dropped
+        return pick, drops
+
+
+@dataclass
+class Pick:
+    """What to speak next: one job, or a roll-up line covering several stop jobs."""
+
+    jobs: list[Job]
+    rollup: bool = False
+
+    @property
+    def id(self) -> str:
+        return f"rollup-{self.jobs[0].id}" if self.rollup else self.jobs[0].id
+
+
+def plan(
+    jobs: list[Job], now: int, ttl_ms: dict[str, int], max_backlog: int
+) -> tuple[Pick | None, list[tuple[Job, str]]]:
+    """The queue rules, as a pure function of the waiting jobs (oldest first).
+
+    1. Staleness: a job older than its kind's TTL is dropped.
+    2. Coalescing, per session: only the newest stop survives; a notify older than
+       that stop is answered and dropped; of the notifies left, only the newest survives.
+    3. Priority: notify jumps ahead of stop (oldest notify first).
+    4. Backlog: if more than max_backlog stops remain, one roll-up line covers them all.
+    Otherwise the oldest stop is next.
+
+    Returns (pick or None, [(dropped job, reason)]).
+    """
+    drops: list[tuple[Job, str]] = []
+    live = []
+    for job in jobs:
+        if now - job.ts > ttl_ms[job.kind]:
+            drops.append((job, "stale"))
+        else:
+            live.append(job)
+
+    newest_stop: dict[str, Job] = {}
+    newest_notify: dict[str, Job] = {}
+    for job in live:  # arrival order, so later wins
+        (newest_stop if job.kind == "stop" else newest_notify)[job.session] = job
+
+    kept = []
+    for job in live:
+        stop = newest_stop.get(job.session)
+        if job.kind == "stop" and job is not stop:
+            drops.append((job, "superseded"))
+        elif job.kind == "notify" and stop is not None and job.ts <= stop.ts:
+            drops.append((job, "answered"))
+        elif job.kind == "notify" and job is not newest_notify[job.session]:
+            drops.append((job, "superseded"))
+        else:
+            kept.append(job)
+
+    notifies = [j for j in kept if j.kind == "notify"]
+    stops = [j for j in kept if j.kind == "stop"]
+    if notifies:
+        return Pick([notifies[0]]), drops
+    if len(stops) > max_backlog:
+        return Pick(stops, rollup=True), drops
+    if stops:
+        return Pick([stops[0]]), drops
+    return None, drops
+
+
+def rollup_line(jobs: list[Job], max_names: int = 5) -> str:
+    """'5 sessions finished: api, web, dotfiles, infra and notes.' (repos de-duplicated, in order)."""
+    repos = list(dict.fromkeys(j.repo for j in jobs))
+    if len(repos) > max_names:
+        shown = repos[: max_names - 1] + [f"{len(repos) - max_names + 1} more"]
+    else:
+        shown = repos
+    names = shown[0] if len(shown) == 1 else ", ".join(shown[:-1]) + " and " + shown[-1]
+    return f"{len(jobs)} sessions finished: {names}."

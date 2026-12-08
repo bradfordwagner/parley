@@ -27,6 +27,7 @@ class Settings:
     port: int
     ttl: int
     notify_ttl: int
+    max_backlog: int = 4
     tts_url: str = ""
     voice: str = "af_heart"
     voice_speed: float = 1.0
@@ -50,6 +51,7 @@ class Settings:
             port=_int("PARLEY_PORT", 7777),
             ttl=_int("PARLEY_TTL", 90),
             notify_ttl=_int("PARLEY_NOTIFY_TTL", 600),
+            max_backlog=_int("PARLEY_MAX_BACKLOG", 4),
             tts_url=(os.environ.get("PARLEY_TTS_URL") or f"http://{host}:{kokoro_port}").rstrip("/"),
             voice=os.environ.get("PARLEY_VOICE") or "af_heart",
             voice_speed=_float("PARLEY_VOICE_SPEED", 1.0),
