@@ -18,7 +18,7 @@ There is nothing to launch day to day. After install, launchd starts the player,
 
 - **Claude Code is the trigger.** Its `Stop` and `Notification` hooks fire on their own in every session and hand a job to `parleyd`. You just hear the line.
 - **`parley tui` is optional**, opened when you want to replay a line, scrub its transcript or start a thread. It reads history from `parleyd` and shows new lines live while open; closing it changes nothing.
-- **`parley` CLI** for control: `status`, `mute`, `unmute`, `say`, `flush`, `models`, `bench`.
+- **`parley` CLI** for control: `start`, `stop`, `restart`, `status`, `mute`, `unmute`, `say`, `flush`, `models`, `bench`. Day to day you never need `start`; it is there after a `stop`, or when something failed to come up at login.
 
 ## Architecture
 
@@ -96,7 +96,7 @@ Only two writes fall outside it, because other tools fix the location: the hook 
 | Summarizer | MLX summary server | Stripped text + repo name | One spoken sentence |
 | Kokoro TTS | Native Kokoro-FastAPI | Sentence | Audio + word timings |
 | `parley-player` | launchd agent on the host | `GET /next` | Plays audio via `mpv` |
-| `parley` CLI / TUI | Run on demand on the host | parleyd API | Status, mute, replay, threads |
+| `parley` CLI / TUI | Run on demand on the host | parleyd API, `launchctl`, `docker compose` | Start/stop, status, mute, replay, threads |
 
 **parley-hook** (Bash + `jq` + `curl`)
 
@@ -149,6 +149,22 @@ Only two writes fall outside it, because other tools fix the location: the hook 
 | `POST /mute`, `POST /unmute` | CLI | While muted, the hook still enqueues and parleyd drops jobs as they reach the front. State survives restarts (`~/.parley/data/muted`). |
 | `POST /hold`, `POST /release` | TUI | Pause and resume the live queue during replays and threads. |
 | `POST /replay/{id}` | TUI | Queues a history clip for the player to load next, ahead of live lines. |
+
+**`parley` CLI**
+
+| Command | What it does |
+| --- | --- |
+| `parley start` | Starts every piece in order: Kokoro, the MLX servers, `docker compose up -d` (parleyd and the forwarder), then the player. Waits for each health check (Kokoro `/health`, MLX `/v1/models`, parleyd `/health`) up to a timeout, then prints the same table as `status`. Already-running pieces are left alone, so it is safe to run twice. Exits non-zero if any piece fails to come up, naming it. If Docker Desktop is not running, says so and stops there. |
+| `parley stop` | Stops everything in reverse order: player, `docker compose stop`, MLX servers, Kokoro. Frees the model memory (several GB). Jobs already in the spool stay there and are handled after the next start, subject to their TTL. Login autostart is unchanged, so everything comes back at the next login unless you stop it again. |
+| `parley restart [component]` | `stop` then `start`, for everything or one piece: `player`, `daemon`, `mlx-summary`, `mlx-thread`, `kokoro`. |
+| `parley status` | One row per piece (player, parleyd, forwarder, MLX summary, MLX thread, Kokoro): running or not, port, health, plus models in use, mute state and queue length. Exits non-zero if anything that should be running is not. |
+| `parley mute` / `unmute` | Silences speech but keeps everything running and warm. Use `mute` for a quiet hour, `stop` to free memory. |
+| `parley say <text>` | Speaks a line through the normal queue; useful for testing. |
+| `parley flush` | Deletes every queued job. |
+| `parley models`, `parley bench` | See "Choosing models". |
+| `parley tui` | The replay and thread UI. |
+
+Launchd pieces are started and stopped with `launchctl kickstart` and `launchctl kill` on their labels (`com.parley.*`), so `stop` never unloads the agents and login autostart keeps working. On a 16 GB Mac there is no thread server, so it is skipped.
 
 ## Multi-session queueing
 
@@ -352,7 +368,7 @@ parley/
     history.py               # SQLite history + timings
     threads.py               # seed builder, tool loop, thread store
     tui.py                   # Textual replay + thread UI
-    cli.py                   # parley status|mute|unmute|say|flush|tui
+    cli.py                   # parley start|stop|restart|status|mute|unmute|say|flush|models|bench|tui
     roots.py                 # repo-root and tool-path validation
   host/
     parley-hook              # Claude Code hook
@@ -393,7 +409,7 @@ Work through the milestones in order; each one ends in something you can hear or
 - [ ] **M3: Queue rules.** Coalescing, `notify` priority, backlog roll-up. *Done when:* tests cover each rule with synthetic job files.
 - [ ] **M4: MLX summarizer.** MLX summary server, `llm.py`, prompt, timeout, output guardrails, fallback to trim, `parley models` and `parley bench`. *Done when:* a golden-transcript test shows lines ≤ 20 words starting with the repo name, killing the summary server falls back cleanly, and `parley bench` reports latency for the candidate models on this Mac.
 - [ ] **M5: Kokoro voice.** TTS client with word timings, `say` fallback. *Done when:* stopping Kokoro switches to `say` with no lost jobs.
-- [ ] **M6: Install + control.** `compose.yaml`, `install-host.sh`, launchd plist, `parley` CLI (status, mute, flush, say). *Done when:* a fresh login starts everything and `parley mute` silences it.
+- [ ] **M6: Install + control.** `compose.yaml`, `install-host.sh`, launchd plist, `parley` CLI (start, stop, restart, status, mute, flush, say). *Done when:* a fresh login starts everything, `parley mute` silences it, `parley stop` brings every piece down and `parley status` shows it, and `parley start` brings it all back healthy.
 - [ ] **M7: History and replay TUI.** History records, timings, endpoints, `mpv` control, `parley tui`. *Done when:* you can pick yesterday's line, scrub it, click a word to jump there, and open the full message.
 - [ ] **M8: Deep-dive threads.** Seed builder, read-only tool loop, thread store, egress lockdown, TUI thread pane. *Done when:* pressing `t` on a played line opens a thread that answers from the repo and transcript, and a packet capture shows no traffic leaving the Mac.
 
