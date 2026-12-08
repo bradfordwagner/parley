@@ -84,6 +84,41 @@ def test_inline_rules(text: str, expected: str):
     assert first_sentence(text) == expected
 
 
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("Served at localhost:8080/health now.", "Served now."),
+        ("Look in C:\\Users\\me\\file.txt now.", "Look now."),
+        # Dates with slashes read as paths today; pinned so a change is noticed.
+        ("Released on 12/08/2026. Next.", "Released."),
+    ],
+)
+def test_review_followups(text: str, expected: str):
+    assert first_sentence(text) == expected
+
+
+# Known gaps from the M1 review, left unfixed on purpose. strict=True makes the
+# test fail once one is fixed, so the marker gets removed with the fix.
+@pytest.mark.xfail(strict=True, reason="product names ending in .js read as filenames")
+def test_known_gap_product_names():
+    assert first_sentence("Upgraded Node.js to 22.") == "Upgraded Node.js to 22."
+
+
+@pytest.mark.xfail(strict=True, reason="abbreviations like Mr. end the sentence early")
+def test_known_gap_honorifics():
+    assert first_sentence("Ask Mr. Smith first. Then merge.") == "Ask Mr. Smith first."
+
+
+@pytest.mark.xfail(strict=True, reason="comparison operators read as an HTML tag")
+def test_known_gap_angle_brackets():
+    assert first_sentence("Check a<b and c>d holds.") == "Check a<b and c>d holds."
+
+
+@pytest.mark.xfail(strict=True, reason="four-space indented code blocks are not removed")
+def test_known_gap_indented_code():
+    assert "print" not in strip("Ran it:\n\n    print(1)\n\nDone.")
+
+
 def test_word_cap():
     text = " ".join(f"w{i}" for i in range(40)) + "."
     out = first_sentence(text)
