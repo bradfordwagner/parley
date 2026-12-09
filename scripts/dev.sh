@@ -22,10 +22,14 @@ parley_home="${PARLEY_HOME:-$HOME/.parley}"
 # anything reads PARLEY_*, as host/parley-service does; a value already exported in
 # this shell wins over the file.
 if [ -f "$parley_home/env" ]; then
-  saved="$(export -p | grep -E '^(declare -x|export) PARLEY_' || true)"
+  saved="$(for v in ${!PARLEY_@}; do declare -p "$v"; done)"  # declare -p keeps multi-line values (PARLEY_CA_PEM) whole
   . "$parley_home/env"
   eval "$saved"
 fi
+# A TLS-inspecting proxy's CA (PARLEY_CA_CERT): the install commands write the bundle,
+# everything that downloads trusts it.
+. "$repo/host/parley-ca"
+parley_ca_env "$parley_home"
 kokoro_dir="$parley_home/kokoro"
 kokoro_tag="v0.10.0"   # Kokoro-FastAPI release, pinned; bump deliberately
 kokoro_port="${PARLEY_KOKORO_PORT:-8890}"
@@ -109,6 +113,7 @@ case "${1:-}" in
   mlx-install)
     need uv
     [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || { echo "MLX needs a Mac with Apple Silicon" >&2; exit 1; }
+    parley_ca_build "$parley_home"; parley_ca_env "$parley_home"
     echo "Installing mlx-lm $mlx_version into $mlx_dir..."
     [ -x "$mlx_dir/bin/python" ] || uv venv -q --python 3.12 "$mlx_dir"
     VIRTUAL_ENV="$mlx_dir" uv pip install -q "mlx-lm==$mlx_version"
@@ -120,6 +125,7 @@ case "${1:-}" in
   kokoro-install)
     need_device; need git; need uv
     command -v espeak-ng >/dev/null || { echo "missing: espeak-ng (brew install espeak-ng)" >&2; exit 1; }
+    parley_ca_build "$parley_home"; parley_ca_env "$parley_home"
     if [ -d "$kokoro_dir/.git" ]; then
       git -C "$kokoro_dir" fetch -q --depth 1 origin tag "$kokoro_tag"
       git -C "$kokoro_dir" -c advice.detachedHead=false checkout -q "$kokoro_tag"

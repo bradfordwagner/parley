@@ -1,0 +1,58 @@
+# parley-ca: sourced (not run) by scripts/install-host.sh, scripts/dev.sh and parley-service.
+#
+# Behind a TLS-inspecting ("man in the middle") proxy, every download parley makes
+# (uv, git, Hugging Face, Kokoro's model, the parleyd image build) fails certificate
+# checks unless it trusts the proxy's CA. Set PARLEY_CA_CERT in ~/.parley/env to a
+# PEM file holding that CA (or to `keychain` to take the certificates from the macOS
+# System and login keychains, where device management usually installs them).
+#
+#   parley_ca_build HOME   write HOME/certs/ca-bundle.pem (system roots + the CA) and
+#                          HOME/certs/parley-ca.crt (the CA alone, for the image build);
+#                          remove both when PARLEY_CA_CERT is unset
+#   parley_ca_env HOME     export the variables each tool reads, when the bundle exists
+#
+# parley's Python reads the same two files (models.ca_env), so `parley start` and
+# `parley models use` trust the CA too.
+
+parley_ca_build() {
+  local certs="$1/certs" src="${PARLEY_CA_CERT:-}" roots
+  if [ -z "$src" ]; then
+    rm -f "$certs/ca-bundle.pem" "$certs/parley-ca.crt"
+    return 0
+  fi
+  mkdir -p "$certs"
+  if [ "$src" = keychain ]; then
+    command -v security >/dev/null || { echo "PARLEY_CA_CERT=keychain needs macOS" >&2; return 1; }
+    security find-certificate -a -p /Library/Keychains/System.keychain \
+      "$HOME/Library/Keychains/login.keychain-db" >"$certs/parley-ca.crt.tmp" 2>/dev/null || true
+  else
+    src="${src/#\~/$HOME}"
+    [ -f "$src" ] || { echo "PARLEY_CA_CERT: no such file: $src" >&2; return 1; }
+    cp "$src" "$certs/parley-ca.crt.tmp"
+  fi
+  if ! grep -q -- '-----BEGIN CERTIFICATE-----' "$certs/parley-ca.crt.tmp"; then
+    rm -f "$certs/parley-ca.crt.tmp"
+    echo "PARLEY_CA_CERT: no PEM certificate found in $src" >&2
+    return 1
+  fi
+  mv "$certs/parley-ca.crt.tmp" "$certs/parley-ca.crt"
+  for roots in /etc/ssl/cert.pem /etc/ssl/certs/ca-certificates.crt ""; do
+    [ -z "$roots" ] || [ -f "$roots" ] && break
+  done
+  [ -n "$roots" ] || { echo "parley-ca: no system CA bundle found" >&2; return 1; }
+  # A newline between the two: a file without a trailing one would merge the END and BEGIN lines.
+  { cat "$roots"; echo; cat "$certs/parley-ca.crt"; } >"$certs/ca-bundle.pem"
+}
+
+parley_ca_env() {
+  local bundle="$1/certs/ca-bundle.pem"
+  [ -f "$bundle" ] && [ -f "$1/certs/parley-ca.crt" ] || return 0
+  # SSL_CERT_FILE: uv, Python's ssl (urllib, httpx, huggingface_hub); REQUESTS_CA_BUNDLE:
+  # requests; CURL_CA_BUNDLE: curl; GIT_SSL_CAINFO: git; PIP_CERT: pip. Hugging Face's Xet
+  # transfer (hf_xet) trusts only the macOS keychain, so model files come over plain HTTPS.
+  export SSL_CERT_FILE="$bundle" REQUESTS_CA_BUNDLE="$bundle" CURL_CA_BUNDLE="$bundle" \
+    GIT_SSL_CAINFO="$bundle" PIP_CERT="$bundle" HF_HUB_DISABLE_XET=1
+  # The CA alone, passed to the parleyd image build (compose.yaml build arg).
+  PARLEY_CA_PEM="$(cat "$1/certs/parley-ca.crt")"
+  export PARLEY_CA_PEM
+}

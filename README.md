@@ -36,6 +36,22 @@ The installer checks the requirements above and that Docker is running (Colima o
 
 With Colima, run `brew services start colima` once so Docker is up at login.
 
+### Behind a TLS-inspecting proxy
+
+If your network re-signs HTTPS with its own CA (a "man in the middle" proxy), the downloads during install fail with certificate errors. Point parley at that CA before installing, either a PEM file or `keychain` to use the certificates installed in your macOS keychains:
+
+```sh
+PARLEY_CA_CERT=~/certs/proxy-ca.pem scripts/install-host.sh
+```
+
+The installer keeps the setting in `~/.parley/env` and makes uv, git, pip, Hugging Face, Kokoro's model download and the parleyd image build trust it. The Docker engine pulls base images on its own, so it needs the CA too. With Docker Desktop, trust the CA in Keychain Access and restart Docker Desktop. With Colima, run:
+
+```sh
+colima ssh -- sudo sh -c 'cp "$1" /usr/local/share/ca-certificates/parley-ca.crt && update-ca-certificates && systemctl restart docker' sh ~/.parley/certs/parley-ca.crt
+```
+
+To stop using it, remove the `PARLEY_CA_CERT` line from `~/.parley/env` and run the installer again.
+
 Then finish a turn in any new Claude Code session: you hear one line, in a local voice, written by a local model.
 
 | Command | What it does |
