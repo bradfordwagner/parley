@@ -264,7 +264,7 @@ flowchart TD
 
 **Starting and resuming a thread**
 
-- `t` on a history entry opens a new thread about that message. If the line already has threads (marked `◆n` in the list), `t` offers a new one or any existing one.
+- `t` on a history entry opens a new thread about that message. If the line already has threads (marked `◆n` in the list), `t` offers a new one or any existing one (`j`/`k` or `↓`/`↑` to move, `Enter` to pick; the repo picker for a new blank thread works the same).
 - `T` lists every thread, newest first, with a repo filter and search; `Enter` resumes one, `n` starts a blank thread for a repo (seeded with git only: no message, no transcript).
 - Every turn, thinking, tool call and tool result is saved to SQLite as it happens, so a thread can be resumed with its whole scrollback. Threads are kept `PARLEY_THREAD_DAYS` (default 30), longer than history; a thread stores its own copy of the seed, so it outlives its history line.
 - A resumed thread keeps the context snapshot it started with, so its answers stay consistent. The header says when git or the transcript has moved on since; `R` re-seeds, adding a fresh snapshot as a new turn.
@@ -332,6 +332,7 @@ Thread tools may only read folders listed in `~/.parley/roots`, one per line. Th
 - **Starting block:** a thread opened from a line starts with that message: its `said` line, then the full message in sections, so you read it and reply on one screen. The sections are read (`Enter`, `a`), summarized (`s`) and dived into (`d`) like a reply's; they come from the history entry (turn 0).
 - **Turns:** your question; a thinking line that streams live (a scrolling four-line window with a timer and token count, collapsing to "thought for 9.8 s" when the answer starts); one line per tool step as it starts and finishes (result size, time); then the reply.
 - **Each reply:** a `said` line (the spoken summary) above the full text, split into sections `§1`, `§2`, … at markdown headings, then at paragraphs, at most about 6 per reply.
+- **Rendering:** replies (and the reply while it streams) are rendered markdown: coloured headings, bullets, numbered lists, quotes, rules, bold, italic, inline code and links (label underlined, URL dim beside it). Fenced code blocks are syntax-coloured with Pygments (`github-dark` style) in a framed box labelled with the language; a fence still open mid-stream is code to the end. Everything the model writes is escaped, so stray `[`, `[/]` or a trailing `\` can't break the screen's markup.
 - **Gutter:** one column left of the text. Orange `▌` marks what the next key will read or summarize, green `┃` what is being spoken, dim `│` what has been spoken.
 - **Following:** the word being spoken is highlighted (Kokoro word timings against mpv's position, as in replay) and the view scrolls with it. Moving the cursor pauses following; `f` resumes.
 - **Bottom bar:** what is playing, position, speed; while the model works, elapsed time, step count against the cap, and tokens per second.

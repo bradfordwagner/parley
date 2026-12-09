@@ -13,16 +13,32 @@ and the view scrolls with it unless you move away (`f` follows again).
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 import httpx
 from textual.binding import Binding
 from textual.containers import Horizontal, VerticalScroll
-from textual.markup import escape
 from textual.widgets import Label, ProgressBar, Static
 
 from .mpv import MPVError
+
+
+def escape(text: str) -> str:
+    """Escape text for Textual markup, safe to put next to any tag.
+
+    Textual's own `escape` only escapes whole tag-like runs, so a lone ``[``
+    (one token of highlighted code) still pairs with the tag after it. Escape
+    every ``[`` instead. Textual also reads any backslash before ``[`` as an
+    escape and cannot escape the backslash itself, so text ending in ``\\``
+    would swallow the next tag (``[/]`` then has nothing to close): a
+    zero-width space breaks that pair.
+    """
+    out = text.replace("[", "\\[")
+    return out + "\u200b" if out.endswith("\\") else out
+
 
 HOLD_RENEW_S = 10.0
 SYNTH_TIMEOUT_S = 120.0
@@ -30,6 +46,128 @@ GAP_GIVE_UP_S = 90.0  # longer than Kokoro takes for one 4,000-character section
 ZZ_SECONDS = 1.0  # the second z of `zz` within this long
 
 GUTTER = {"": " ", "t": "[#ff8a4c]▌[/]", "p": "[#8fce8f]┃[/]", "d": "[dim]│[/dim]"}
+
+
+# --- markdown: model answers rendered as Textual markup -----------------------------------------
+# Line-based on purpose: a streaming answer is half-written markdown, and an unclosed fence just
+# means "the rest is code". Each piece of text goes through `escape`, so nothing a model writes
+# can open or close a tag.
+
+CODE_STYLE = "github-dark"
+_INLINE = re.compile(
+    r"(?P<code>(?P<ticks>`+)[^`\n]+(?P=ticks))"
+    r"|(?P<bold>\*\*[^*\n]+\*\*|(?<!\w)__[^_\n]+__(?!\w))"
+    r"|(?P<ital>(?<![\w*])\*[^*\s][^*\n]*\*(?![\w*])|(?<![\w_])_[^_\s][^_\n]*_(?![\w_]))"
+    r"|(?P<link>\[[^\]\n]+\]\((?:[^()\s]|\([^()\s]*\))+\))"
+)
+_HEADING_CLOSE = re.compile(r"(^|\s+)#+\s*$")
+_FENCE = re.compile(r"^\s*(```|~~~)\s*([\w+#.-]*)")
+_HEADING = re.compile(r"^(#{1,6})\s+(.*)$")
+_BULLET = re.compile(r"^(\s*)[-*+]\s+(.*)$")
+_NUMBERED = re.compile(r"^(\s*)(\d+[.)])\s+(.*)$")
+_RULE = re.compile(r"^\s*([-*_])(\s*\1){2,}\s*$")
+
+
+def inline_markup(text: str) -> str:
+    """`code`, **bold**, *italic* and [links](url) in one line of markdown, the rest escaped."""
+    out, pos = [], 0
+    for m in _INLINE.finditer(text):
+        out.append(escape(text[pos:m.start()]))
+        tok = m.group(0)
+        if m.lastgroup == "code":
+            n = len(m.group("ticks"))
+            out.append(f"[#e6c86e on #2b2b2b]{escape(tok[n:-n])}[/]")
+        elif m.lastgroup == "bold":
+            out.append(f"[b]{inline_markup(tok[2:-2])}[/b]")
+        elif m.lastgroup == "ital":
+            out.append(f"[i]{inline_markup(tok[1:-1])}[/i]")
+        else:
+            label, _, url = tok[1:-1].partition("](")
+            out.append(f"[u #79b8ff]{escape(label)}[/] [dim]{escape(url)}[/dim]")
+        pos = m.end()
+    out.append(escape(text[pos:]))
+    return "".join(out)
+
+
+@lru_cache(maxsize=64)
+def _lexer(lang: str):
+    from pygments.lexers import TextLexer, get_lexer_by_name
+    from pygments.util import ClassNotFound
+    try:
+        return get_lexer_by_name(lang or "text", stripnl=False, ensurenl=False)
+    except ClassNotFound:
+        return TextLexer(stripnl=False, ensurenl=False)
+
+
+@lru_cache(maxsize=1)
+def _style() -> dict:
+    from pygments.styles import get_style_by_name
+    return dict(get_style_by_name(CODE_STYLE))
+
+
+@lru_cache(maxsize=128)
+def code_markup(code: str, lang: str) -> tuple[str, ...]:
+    """Lines of syntax-coloured code, one markup string per line. Cached: a streaming answer is
+    re-rendered on every delta, and its closed fences don't change."""
+    style = _style()
+    lines, cur = [], []
+    for tok, value in _lexer(lang).get_tokens(code):
+        while tok not in style and tok.parent:
+            tok = tok.parent
+        st = style.get(tok, {})
+        attrs = " ".join(a for a in (("b" if st.get("bold") else ""), ("i" if st.get("italic") else ""),
+                                     (f"#{st['color']}" if st.get("color") else "")) if a)
+        for i, part in enumerate(value.split("\n")):
+            if i:
+                lines.append("".join(cur))
+                cur = []
+            if part:
+                cur.append(f"[{attrs}]{escape(part)}[/]" if attrs else escape(part))
+    lines.append("".join(cur))
+    return tuple(lines)
+
+
+def md_markup(text: str) -> str:
+    """Markdown as Textual markup: headings, lists, quotes, rules, inline styles and coloured code."""
+    out: list[str] = []
+    lines = text.split("\n")
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        fence = _FENCE.match(line)
+        if fence and fence.group(1) == "```" and "`" in line[fence.end(1):]:
+            fence = None  # ```inline code``` on one line, not a fence (an info string has no backticks)
+        if fence:
+            mark, lang = fence.groups()
+            j = i + 1
+            while j < len(lines) and not lines[j].lstrip().startswith(mark):
+                j += 1
+            label = f" [dim]{escape(lang)}[/dim]" if lang else ""
+            out.append(f"[#555555]╭─[/]{label}")
+            out += [f"[#555555]│[/] {c}" for c in code_markup("\n".join(lines[i + 1:j]), lang)]
+            if j < len(lines):
+                out.append("[#555555]╰─[/]")
+            i = j + 1
+            continue
+        if h := _HEADING.match(line):
+            level, title = len(h.group(1)), _HEADING_CLOSE.sub("", h.group(2).rstrip())
+            color = "#ff8a4c" if level == 1 else "#79b8ff" if level == 2 else "#8fce8f"
+            out.append(f"[b {color}]{inline_markup(title)}[/]")
+        elif _RULE.match(line):
+            out.append("[dim]" + "─" * 40 + "[/dim]")
+        elif b := _BULLET.match(line):
+            depth = len(b.group(1).expandtabs(4)) // 2
+            dot = "•◦▪"[depth % 3]
+            out.append(f"{'  ' * depth}[#ff8a4c]{dot}[/] {inline_markup(b.group(2))}")
+        elif n := _NUMBERED.match(line):
+            depth = len(n.group(1).expandtabs(4)) // 2
+            out.append(f"{'  ' * depth}[#ff8a4c]{escape(n.group(2))}[/] {inline_markup(n.group(3))}")
+        elif line.lstrip().startswith(">"):
+            out.append(f"[#555555]┃[/] [i]{inline_markup(line.lstrip()[1:].lstrip())}[/i]")
+        else:
+            out.append(inline_markup(line))
+        i += 1
+    return "\n".join(out)
 
 
 def transcript_markup(timings: list[dict], text: str, current: int | None, key: str = "") -> str:
@@ -94,7 +232,7 @@ def render(b: Block, show_thinking: str = "live") -> str:
     if b.kind == "note":
         return f" [#e6c86e]{escape(b.text)}[/]"
     if b.kind == "stream":
-        return " [b #8fce8f]parley[/]\n" + _lines("", escape(b.text) + "[reverse] [/reverse]", "  ")
+        return " [b #8fce8f]parley[/]\n" + _lines("", md_markup(b.text) + "[reverse] [/reverse]", "  ")
     if b.kind == "thinking":
         secs, toks = b.data.get("seconds", 0.0), b.data.get("tokens", 0)
         if show_thinking == "hidden" and not b.open:
@@ -132,7 +270,7 @@ def render(b: Block, show_thinking: str = "live") -> str:
     if b.speaking and b.timings:
         body = head + transcript_markup(b.timings, b.spoken, b.highlight, b.key)
     else:
-        body = head + escape(b.text)
+        body = head + md_markup(b.text)
     out = _lines(b.gutter, body)
     if b.show_said and b.said:
         out += "\n" + _lines(b.gutter, f"   [dim]said §{b.n}[/dim]  {escape(b.said)}")

@@ -20,13 +20,12 @@ from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
-from textual.markup import escape
 from textual.widgets import Footer, Header, Input, Label, ListItem, ListView, Static
 
 from . import tui_settings as ts
 from .config import Settings
 from .mpv import MPV, MPVError, socket_path
-from .tui_doc import Block, Doc, Reader, SummaryBar, current_word, pending_sections, prepare_sections, transcript_markup  # noqa: F401  (re-exported for tests)
+from .tui_doc import Block, escape, Doc, Reader, SummaryBar, current_word, pending_sections, prepare_sections, transcript_markup  # noqa: F401  (re-exported for tests)
 from .tui_thread import PickerModal, SettingsModal, WordInput, error_detail, model_options, ThreadScreen, ThreadsScreen, when
 
 REFRESH_S = 3.0
