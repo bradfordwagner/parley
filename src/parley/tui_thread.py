@@ -3,7 +3,8 @@
     ThreadScreen     one thread: header, context line, turns, input box
     ThreadsScreen    every thread (`T`): resume, start a blank one for a repo, delete
     PickerModal      `t` on a line that already has threads: new, or one of them;
-                     `ctrl+g` in a thread: the model it runs on (local, or the AI gateway's)
+                     `ctrl+g` in a thread: the model it runs on (local, or the AI gateway's),
+                     with an fzf-style filter box
     PermissionModal  "parley is requesting permission to read …": y / p / o / n
     ConclusionModal  `ctrl+y` (or `y`): the hand-off note, editable, ctrl+s copies it
     ContextModal     `c`: every context layer, its source and size, and its text
@@ -15,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -22,6 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 import httpx
+from rich.text import Text
 from textual import on, work
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -307,26 +310,106 @@ def model_options(choices: list[dict], current: str, what: str) -> list[tuple[st
     return out
 
 
-class PickerModal(ModalScreen[str | None]):
-    """`t` on a line that already has threads: start a new one, or resume one."""
+def _fuzzy_term(term: str, text: str) -> int | None:
+    """fzf-style score of one search term against `text`: its letters in order, not necessarily
+    together. None when they aren't all there. Runs of adjacent letters and letters at the start of
+    a word score higher. Smart case: an all-lowercase term ignores case."""
+    hay = text if term != term.lower() else text.lower()
+    best = None
+    for start in (i for i, ch in enumerate(hay) if ch == term[0]):
+        score, pos, prev = 0, start, -2
+        for ch in term:
+            pos = hay.find(ch, pos)
+            if pos < 0:
+                break
+            score += 1 + (3 if pos == prev + 1 else 0) + (2 if pos == 0 or not hay[pos - 1].isalnum() else 0)
+            prev, pos = pos, pos + 1
+        else:
+            best = score if best is None else max(best, score)
+            continue
+        break  # a later start can't find what an earlier one missed
+    return best
 
-    BINDINGS = [Binding("escape", "close", "back")]
+
+def fuzzy_score(query: str, text: str) -> int | None:
+    """Score `text` against a space-separated query (every term must match, as in fzf);
+    None when one doesn't. An empty query matches everything with score 0."""
+    total = 0
+    for term in query.split():
+        s = _fuzzy_term(term, text)
+        if s is None:
+            return None
+        total += s
+    return total
+
+
+class PickerModal(ModalScreen[str | None]):
+    """`t` on a line that already has threads: start a new one, or resume one.
+    With `search`, a filter box on top narrows the rows fzf-style as you type."""
+
+    BINDINGS = [
+        Binding("escape", "close", "back"),
+        Binding("down,ctrl+n", "move(1)", show=False),
+        Binding("up,ctrl+p", "move(-1)", show=False),
+    ]
     DEFAULT_CSS = """
     PickerModal { align: center middle; }
     PickerModal > Vertical { width: 90; height: auto; max-height: 80%; border: round $accent; background: $surface; }
     PickerModal ListView { height: auto; max-height: 20; }
+    PickerModal #filter { border: none; height: 1; padding: 0 1; margin-bottom: 1; }
     """
 
-    def __init__(self, title: str, options: list[tuple[str, str]]):
+    def __init__(self, title: str, options: list[tuple[str, str]], search: bool = False):
         super().__init__()
         self.title_text = title
         self.options = options
+        self.search = search
+        # What the filter matches: the row's text without markup or its [dim] notes (price, host,
+        # "free · stays on this Mac", which would match almost any query), plus its value (a model's spec).
+        self.haystacks = [
+            f"{Text.from_markup(re.sub(r'\[dim\].*?\[/dim\]', '', label)).plain.lstrip('✓ ')} {value}"
+            for value, label in options] if search else []
 
     def compose(self) -> ComposeResult:
         with Vertical():
             yield Static(f"[b]{escape(self.title_text)}[/b]")
-            yield ListView(*[ListItem(Label(label), name=value) for value, label in self.options])
-            yield Static("[b]enter[/b] open   [b]esc[/b] back")
+            if self.search:
+                yield WordInput(placeholder="type to filter", id="filter")
+            yield ListView(*self._items(self.options))
+            keys = "[b]↑↓[/b] move   [b]enter[/b] pick" if self.search else "[b]enter[/b] open"
+            yield Static(f"{keys}   [b]esc[/b] back")
+
+    def on_mount(self) -> None:
+        if self.search:
+            self.query_one("#filter", Input).focus()
+
+    @staticmethod
+    def _items(options: list[tuple[str, str]]) -> list[ListItem]:
+        return [ListItem(Label(label), name=value) for value, label in options]
+
+    def matches(self, query: str) -> list[tuple[str, str]]:
+        """Options matching `query`, best first; ties keep the given order."""
+        scored = [(s, i) for i, h in enumerate(self.haystacks) if (s := fuzzy_score(query, h)) is not None]
+        scored.sort(key=lambda si: -si[0])
+        return [self.options[i] for _, i in scored]
+
+    @on(Input.Changed, "#filter")
+    async def _filter(self, event: Input.Changed) -> None:
+        lv = self.query_one(ListView)
+        await lv.clear()
+        await lv.extend(self._items(self.matches(event.value)))
+        lv.index = 0 if len(lv) else None
+
+    @on(Input.Submitted, "#filter")
+    def _submit(self, _event: Input.Submitted) -> None:
+        lv = self.query_one(ListView)
+        if lv.highlighted_child is not None:
+            self.dismiss(lv.highlighted_child.name)
+
+    def action_move(self, delta: int) -> None:
+        lv = self.query_one(ListView)
+        if len(lv):
+            lv.index = max(0, min(len(lv) - 1, (lv.index or 0) + delta)) if lv.index is not None else 0
 
     @on(ListView.Selected)
     def _pick(self, event: ListView.Selected) -> None:
@@ -397,7 +480,7 @@ class ThreadsScreen(Screen):
         if not granted:
             self.app.notify("No folders granted yet: parley roots add FOLDER, or open a thread from a played line.")
             return
-        folder = await self.app.push_screen_wait(PickerModal("new blank thread · pick a repo", [(str(g), str(g)) for g in granted]))
+        folder = await self.app.push_screen_wait(PickerModal("new blank thread · pick a repo", [(str(g), escape(str(g))) for g in granted]))
         if folder:
             self.app.push_screen(ThreadScreen(repo_folder=folder))
 
@@ -1049,7 +1132,7 @@ class ThreadScreen(Screen):
         if len(options) < 2:
             self.app.notify("Only one thread model is configured (set PARLEY_GATEWAY_URL to add a gateway)")
             return
-        spec = await self.app.push_screen_wait(PickerModal("model for this thread", options))
+        spec = await self.app.push_screen_wait(PickerModal("model for this thread", options, search=True))
         if spec is None or spec == current:
             return
         try:
