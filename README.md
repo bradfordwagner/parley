@@ -68,7 +68,7 @@ Then finish a turn in any new Claude Code session: you hear one line, in a local
 
 | Command | What it does |
 | --- | --- |
-| `parley status` | One row per piece: Kokoro, the summary and thread models, parleyd, the forwarder, the player |
+| `parley status` | One row per piece: Kokoro, the summary and thread models, parleyd, the forwarder, the player; then disk used by clips, history and logs |
 | `parley mute` / `parley unmute` | Quiet; everything stays running and warm |
 | `parley stop` / `parley start` | Stop everything to free memory (until the next login), and back |
 | `parley restart [piece]` | One of `kokoro`, `mlx-summary`, `mlx-thread`, `daemon`, `player`, or everything |

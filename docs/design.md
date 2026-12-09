@@ -185,7 +185,7 @@ Only two writes fall outside it, because other tools fix the location: the hook 
 | `parley start` | Starts every piece in order: Kokoro, the MLX servers, `docker compose up -d` (parleyd and the forwarder), then the player. Waits for each health check (Kokoro `/health`, MLX `/v1/models`, parleyd `/health`) up to a timeout, then prints the same table as `status`. Already-running pieces are left alone, so it is safe to run twice. Exits non-zero if any piece fails to come up, naming it. If Docker Desktop is not running, says so and stops there. |
 | `parley stop` | Stops everything in reverse order: player, `docker compose stop`, MLX servers, Kokoro. Frees the model memory (several GB). Jobs already in the spool stay there and are handled after the next start, subject to their TTL. Login autostart is unchanged, so everything comes back at the next login unless you stop it again. |
 | `parley start [piece]`, `parley stop [piece]`, `parley restart [piece]` | Everything, or one piece: `kokoro`, `mlx-summary`, `mlx-thread`, `daemon` (parleyd and the forwarder), `player`. `mlx-thread` is skipped when threads are off or share the summary server. With one piece, only that piece decides the exit code. `start` skips a service already answering outside launchd (a development run) and refuses to start the daemon while `scripts/dev.sh run` holds the port. |
-| `parley status` | One row per piece (player, parleyd, forwarder, MLX summary, MLX thread, Kokoro): running or not, port, health, plus models in use, mute state and queue length. Exits non-zero if anything that should be running is not. |
+| `parley status` | One row per piece (player, parleyd, forwarder, MLX summary, MLX thread, Kokoro): running or not, port, health, plus models in use, mute state and queue length. Then disk use, read straight from `~/.parley` on the host (works with parleyd down): what parley writes as it runs and could delete without breaking the install (`audio`: clips and their timings, with the oldest date and the retention; `history db`; `logs`), then one `required` line for models, Kokoro and the MLX runtime. Exits non-zero if anything that should be running is not. |
 | `parley mute` / `unmute` | Silences speech but keeps everything running and warm: jobs still arrive and are dropped as they reach the front (logged `dropped … muted`). The state is a file, `~/.parley/data/muted`, so it survives restarts. Use `mute` for a quiet hour, `stop` to free memory. |
 | `parley say <text>` | Speaks a line through the normal queue; useful for testing. |
 | `parley flush` | Deletes every waiting job and its prepared clip; the line playing finishes. |
@@ -516,7 +516,7 @@ parley/
     player.py                # parley player: /next loop, one long-lived mpv, say fallback
     mpv.py                   # asyncio client for mpv's JSON IPC (player and TUI)
     cli.py                   # the parley command: models|bench, start|stop|restart|status|mute|unmute|say|flush, tui, roots
-    control.py               # start/stop/status over launchd and Docker Compose
+    control.py               # start/stop/status over launchd and Docker Compose; disk use for status
     roots.py                 # ~/.parley/roots: validation, tool-path checks, compose.override.yaml (mounts, gateway relay)
     gateway_relay.py         # gateway-relay: parleyd's only route to an opt-in AI gateway (CONNECT or TCP, one target)
   host/

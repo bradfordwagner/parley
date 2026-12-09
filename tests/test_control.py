@@ -237,3 +237,32 @@ def test_roots_add_says_so_when_parleyd_could_not_be_recreated(s, monkeypatch, t
         control.apply_roots(s, quiet=True)
     with pytest.raises(SystemExit, match="port in use"):
         control.cmd_roots(type("A", (), {"action": "add", "folder": str(home / "src" / "api")})(), s)
+
+
+# --- storage --------------------------------------------------------------------------
+
+
+def test_storage_lists_what_could_be_deleted(s):
+    s.audio.mkdir(parents=True)
+    (s.data / "history.db").write_bytes(b"x" * 100)
+    (s.audio / "a.mp3").write_bytes(b"x" * 50)
+    (s.audio / "a.json").write_bytes(b"x" * 10)
+    (s.home / "logs").mkdir()
+    (s.home / "logs" / "kokoro.log").write_bytes(b"x" * 2048)
+    blob = s.home / "models" / "hub" / "blobs" / "b"
+    blob.parent.mkdir(parents=True)
+    blob.write_bytes(b"x" * 1000)
+    snap = s.home / "models" / "hub" / "snapshots"
+    snap.mkdir()
+    (snap / "w").symlink_to(blob)  # counted once, through the blob; the link is a few bytes
+    rows = {name: (n, note) for name, n, note in control.storage(s)}
+    assert rows["audio"][0] == 60 and rows["audio"][1].startswith("1 MP3 with timings, oldest ")
+    assert rows["history db"][0] == 100
+    assert rows["logs"] == (2048, "largest kokoro.log 2.0 KB; never trimmed")
+    assert 1000 <= rows["required"][0] < 2000
+
+
+def test_storage_on_an_empty_home(s):
+    rows = {name: (n, note) for name, n, note in control.storage(s)}
+    assert rows["audio"] == (0, "0 MP3s with timings; kept 7 days (threads 30)")
+    assert rows["logs"] == (0, "")
