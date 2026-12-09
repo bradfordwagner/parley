@@ -448,3 +448,23 @@ def test_shared_tier_talks_to_the_summary_server_and_reads_first_sentence(tmp_pa
     d = create_app(s, FakeTTS(), FakeLLM()).state.daemon
     assert d.threads_shared and d.thread_model.url == "http://127.0.0.1:8891"
     assert asyncio.run(d.spoken_summary("## Result\n\nIt caps at five seconds. More detail.")) == "It caps at five seconds."
+
+
+def test_thread_reply_sections_summaries_and_speak(tmp_path, world):
+    reply = "## Backoff\n\n" + "It starts at 0.2 s and doubles each attempt. " * 8 + "\n\n## Risk\n\nThe client timeout can cut the last retry."
+    app = thread_app(tmp_path, world, FakeModel([{"content": reply}]))
+
+    async def go():
+        async with http(app) as c:
+            t = (await c.post("/threads", json={"history_id": "h1"})).json()
+            events = [json.loads(x) for x in (await c.post(f"/threads/{t['id']}/messages", json={"text": "q"})).text.splitlines()]
+            turn = events[-1]["turn"]
+            secs = (await c.get(f"/threads/{t['id']}/turns/{turn}/sections")).json()
+            assert secs["said"] and [x["title"] for x in secs["sections"]] == ["Backoff", "Risk"]
+            said2 = (await c.post(f"/threads/{t['id']}/turns/{turn}/sections/2/summary")).json()["text"]
+            assert (await c.get(f"/threads/{t['id']}/turns/{turn}/sections")).json()["sections"][1]["said"] == said2
+            r = (await c.post("/speak", json={"thread_id": t["id"], "turn": turn, "parts": [{"kind": "said"}, {"kind": "section_summary", "n": 2}]})).json()
+            assert r["clips"][0]["key"] == f"t-{t['id']}-{turn}-said" and r["clips"][1]["key"].endswith("-ss2")
+            assert (await c.get(f"/threads/{t['id']}/turns/1/sections")).status_code == 404  # a user turn
+
+    asyncio.run(go())

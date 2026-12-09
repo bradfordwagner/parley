@@ -21,6 +21,7 @@ import fcntl
 import json
 import math
 import os
+import re
 import sys
 import time
 from dataclasses import dataclass
@@ -40,6 +41,7 @@ from .queue import Job, Pick, Spool, now_ms, rollup_line
 from .strip import fallback_line, strip
 from .llm import MLXChat
 from .summarize import summarize, summarize_reply
+from . import sections as sections_mod
 from . import threads as threads_mod
 from .tts import DOWN_FOR_S, Kokoro, TTSError
 
@@ -81,6 +83,18 @@ class PermissionBody(BaseModel):
 
 class ReseedBody(BaseModel):
     user_rules: str | None = None
+
+
+class SpeakPart(BaseModel):
+    kind: Literal["said", "section", "section_summary"]
+    n: int = 0
+
+
+class SpeakBody(BaseModel):
+    history_id: str = ""
+    thread_id: str = ""
+    turn: int = 0
+    parts: list[SpeakPart]
 
 
 class PlayedBody(BaseModel):
@@ -218,12 +232,30 @@ class Daemon:
         self.threads_shared = bool(settings.thread_model) and settings.thread_model == settings.model
         self.thread_store = threads_mod.Store(settings.data)
         self.thread_store.prune(settings.thread_days)
+        self.prune_clips()
         self.thread_model = threads_mod.ThreadModel(settings.summary_url if self.threads_shared else settings.thread_url)
         self.engine = threads_mod.Engine(self.thread_store, self.thread_model, self.granted, self.spoken_summary)
         self._pruned_at = time.monotonic()
         self.held_until = 0.0              # live lines wait while held (replay in the TUI)
         self.replays: list[dict] = []      # replay items waiting for the player
+        self.background: set[asyncio.Task] = set()  # readings being made after /speak returned
+        self.speak_gen = 0                 # bumped by release(): stops a reading being queued
+        self.section_said: dict[tuple[str, int], str] = {}  # history section summaries, by (id, n)
         self._replay_n = 0
+
+    def prune_clips(self, now: float | None = None) -> int:
+        """Section and thread clips (h-*, t-*) age out with history and threads."""
+        now = now or time.time()
+        n = 0
+        for prefix, days in (("h-", self.settings.history_days), ("t-", self.settings.thread_days)):
+            for p in self.audio_dir.glob(f"{prefix}*"):
+                try:
+                    if p.stat().st_mtime < now - days * 86400:
+                        p.unlink()
+                        n += 1
+                except OSError:
+                    pass
+        return n
 
     def granted(self) -> list[Path]:
         try:
@@ -480,6 +512,7 @@ class Daemon:
     def release(self) -> None:
         self.held_until = 0.0
         self.replays.clear()
+        self.speak_gen += 1  # clips still being made for a reading are not queued after this
         self.wake.set()
 
     def replay(self, entry_id: str, audio_url: str, text: str) -> str:
@@ -509,6 +542,7 @@ class Daemon:
             if time.monotonic() - self._pruned_at > 3600:
                 self.history.prune(self.settings.history_days)
                 self.thread_store.prune(self.settings.thread_days)
+                self.prune_clips()
                 self._pruned_at = time.monotonic()
         except Exception as exc:  # noqa: BLE001  history must never stop the queue
             print(f"parleyd: could not record history ({type(exc).__name__}: {exc})", flush=True)
@@ -544,6 +578,8 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
     async def lifespan(app: FastAPI):
         yield
         for _, task in daemon.synth.values():  # don't let pending synthesis hit a closed client
+            task.cancel()
+        for task in list(daemon.background):
             task.cancel()
         await daemon.tts.close()
         await daemon.llm.close()
@@ -773,6 +809,147 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
             raise HTTPException(503, f"the thread model isn't answering ({type(exc).__name__})") from None
         return {"text": text}
 
+    # --- sections and spoken clips (history pane and threads) ---------------------------
+
+    def _reply_or_404(thread_id: str, turn: int) -> threads_mod.Turn:
+        _thread_or_404(thread_id)
+        for t in daemon.thread_store.turns(thread_id):
+            if t.n == turn and t.role == "assistant" and t.content:
+                return t
+        raise HTTPException(404, "no such reply")
+
+    def _sections(text: str) -> list[sections_mod.Section]:
+        return sections_mod.split(text)
+
+    def _section_or_404(secs: list[sections_mod.Section], n: int) -> sections_mod.Section:
+        if not 1 <= n <= len(secs):
+            raise HTTPException(404, "no such section")
+        return secs[n - 1]
+
+    @app.get("/history/{entry_id}/sections")
+    async def history_sections(entry_id: str) -> dict:
+        entry = _entry_or_404(entry_id)
+        secs = _sections(entry.original)
+        return {"said": entry.text, "sections": [
+            {**x.to_dict(), "said": daemon.section_said.get((entry.id, x.n), "")} for x in secs]}
+
+    @app.get("/threads/{thread_id}/turns/{turn}/sections")
+    async def thread_sections(thread_id: str, turn: int) -> dict:
+        t = _reply_or_404(thread_id, turn)
+        said = t.meta.get("sections_said", {})
+        return {"said": t.meta.get("said", ""), "sections": [
+            {**x.to_dict(), "said": said.get(str(x.n), "")} for x in _sections(t.content)]}
+
+    @app.post("/history/{entry_id}/sections/{n}/summary")
+    async def history_section_summary(entry_id: str, n: int) -> dict:
+        entry = _entry_or_404(entry_id)
+        sec = _section_or_404(_sections(entry.original), n)
+        key = (entry.id, n)
+        if key not in daemon.section_said:
+            daemon.section_said[key] = await daemon.spoken_summary(sec.text)
+        return {"text": daemon.section_said[key]}
+
+    @app.post("/threads/{thread_id}/turns/{turn}/sections/{n}/summary")
+    async def thread_section_summary(thread_id: str, turn: int, n: int) -> dict:
+        t = _reply_or_404(thread_id, turn)
+        sec = _section_or_404(_sections(t.content), n)
+        said = dict(t.meta.get("sections_said", {}))
+        if str(n) not in said:
+            said[str(n)] = await daemon.spoken_summary(sec.text)
+            daemon.thread_store.update_meta(thread_id, turn, sections_said=said)
+        return {"text": said[str(n)]}
+
+    _CLIP_KEY = re.compile(r"^[A-Za-z0-9_.-]{1,160}$")
+
+    async def _clip(key: str, text: str) -> Path | None:
+        """A cached clip with timings (audio/<key>.mp3 + .json), made once."""
+        path = daemon._audio_path(key)
+        async with _synth_lock(key):
+            if path.with_suffix(".json").exists():
+                return path
+            return await daemon._synthesize(key, text)
+
+    @app.get("/clips/{key}")
+    async def clip_audio(key: str):
+        path = daemon._audio_path(key)
+        if not _CLIP_KEY.match(key) or not path.with_suffix(".json").exists():
+            raise HTTPException(404, "no such clip")
+        return FileResponse(path, media_type="audio/mpeg")
+
+    @app.get("/clips/{key}/timings")
+    async def clip_timings(key: str) -> dict:
+        path = daemon._audio_path(key).with_suffix(".json")
+        if not _CLIP_KEY.match(key) or not path.exists():
+            raise HTTPException(404, "no such clip")
+        return json.loads(path.read_text())
+
+    @app.post("/speak")
+    async def speak(body: SpeakBody) -> dict:
+        """Queue clips to read aloud, in order: a spoken line, whole sections or section summaries.
+
+        The first clip is made before this returns; the rest are made and queued behind it,
+        unless the TUI releases the hold (Esc) first. Live lines wait meanwhile.
+        """
+        if body.history_id:
+            entry = _entry_or_404(body.history_id)
+            prefix, said, text = f"h-{_safe(entry.id)}", entry.text, entry.original
+            section_summary = history_section_summary
+            ids = (entry.id,)
+        elif body.thread_id:
+            t = _reply_or_404(body.thread_id, body.turn)
+            prefix, said, text = f"t-{body.thread_id}-{body.turn}", t.meta.get("said", ""), t.content
+            section_summary = thread_section_summary
+            ids = (body.thread_id, body.turn)
+        else:
+            raise HTTPException(422, "give a history_id, or a thread_id and turn")
+        if not body.parts:
+            raise HTTPException(422, "nothing to speak")
+        secs = _sections(text)
+        plan = []
+        for part in body.parts:
+            if part.kind == "said":
+                plan.append((f"{prefix}-said", part, None))
+            else:
+                _section_or_404(secs, part.n)
+                tag = "s" if part.kind == "section" else "ss"
+                plan.append((f"{prefix}-{tag}{part.n}", part, secs[part.n - 1]))
+
+        async def words(part: SpeakPart, sec) -> str:
+            if part.kind == "said":
+                return said or (secs[0].spoken if secs else "")
+            if part.kind == "section":
+                return sec.spoken
+            return (await section_summary(*ids, part.n))["text"]
+
+        gen = daemon.speak_gen
+        daemon.hold()
+
+        async def make(key, part, sec) -> dict | None:
+            spoken = await words(part, sec)
+            if not spoken or await _clip(key, spoken) is None:
+                return None
+            return {"key": key, "kind": part.kind, "n": part.n, "audio_url": f"/clips/{key}", "text": spoken}
+
+        first = await make(*plan[0])
+        if first is None:
+            raise HTTPException(503, "Kokoro is unavailable, or there is nothing to say")
+        daemon.replay(body.history_id or f"thread-{body.thread_id}", first["audio_url"], first["text"])
+
+        async def rest() -> None:
+            for step in plan[1:]:
+                clip = await make(*step)
+                if daemon.speak_gen != gen:
+                    return  # released (Esc): stop reading
+                if clip is not None:
+                    daemon.hold()
+                    daemon.replay(body.history_id or f"thread-{body.thread_id}", clip["audio_url"], clip["text"])
+
+        if len(plan) > 1:
+            task = asyncio.create_task(rest())
+            daemon.background.add(task)
+            task.add_done_callback(daemon.background.discard)
+        return {"clips": [first] + [{"key": k, "kind": p.kind, "n": p.n, "audio_url": f"/clips/{k}"} for k, p, _ in plan[1:]]}
+
     # --- replay control (the TUI) ---------------------------------------------------
 
     @app.post("/hold")
@@ -842,6 +1019,11 @@ def _single_instance(settings: Settings):
     fh.write(str(os.getpid()))
     fh.flush()
     return fh
+
+
+def _safe(s: str) -> str:
+    """A string usable inside a clip key."""
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", s)[:80]
 
 
 def check_roots(settings: Settings) -> list[Path]:
