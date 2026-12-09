@@ -34,3 +34,51 @@ async def test_mpv_keeps_audio_device_awake(tmp_path, monkeypatch, env, wait):
     await p.ensure_mpv()
     assert f"--audio-wait-open={float(wait)}" in seen["args"] and "--audio-stream-silence=yes" in seen["args"]
     await p.http.aclose()
+
+
+async def test_paused_replay_is_not_a_failure(tmp_path, monkeypatch):
+    """Paused past PLAY_TIMEOUT_S: keep waiting instead of falling back to say."""
+    import asyncio
+
+    monkeypatch.setattr(pl, "PLAY_TIMEOUT_S", 0.1)
+    p = pl.Player(Settings(home=tmp_path, port=1, ttl=90, notify_ttl=600))
+
+    class FakeMPV:
+        connected = True
+        properties = {"pause": True}
+
+        def __init__(self):
+            self.calls = 0
+
+        def drain_events(self):
+            pass
+
+        async def set(self, *a):
+            pass
+
+        async def command(self, *a):
+            pass
+
+        async def get(self, prop):
+            return self.properties.get(prop)
+
+        async def wait_event(self, *names, timeout=None):
+            if "start-file" in names:
+                return {"event": "start-file"}
+            self.calls += 1
+            if self.calls < 3:
+                await asyncio.sleep(timeout)
+                raise asyncio.TimeoutError
+            return {"event": "end-file", "reason": "eof"}
+
+        async def close(self):
+            pass
+
+    p.mpv = FakeMPV()
+
+    async def ok():
+        return True
+
+    p.ensure_mpv = ok
+    assert await p.play("http://127.0.0.1:1/history/x/audio") is True
+    await p.http.aclose()

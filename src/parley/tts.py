@@ -26,6 +26,11 @@ class Speech:
     timings: list[dict]               # [{"word", "start", "end"}], seconds
 
 
+def synth_timeout(text: str) -> float:
+    """15 s covers one sentence; a full message (up to 4,000 characters) needs longer."""
+    return max(TIMEOUT_S, len(text) / 50)
+
+
 class TTSError(Exception):
     def __init__(self, message: str, skipped: bool = False):
         super().__init__(message)
@@ -77,6 +82,7 @@ class Kokoro:
                     "response_format": "mp3",
                     "stream": False,
                 },
+                timeout=httpx.Timeout(synth_timeout(text), connect=CONNECT_TIMEOUT_S),
             )
             r.raise_for_status()
             data = r.json()

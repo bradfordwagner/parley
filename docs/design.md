@@ -451,7 +451,7 @@ Work through the milestones in order; each one ends in something you can hear or
 - [x] **M4: MLX summarizer.** MLX summary server, `llm.py`, prompt, timeout, output guardrails, fallback to trim, `parley models` and `parley bench`. *Done when:* a golden-transcript test shows lines ≤ 20 words starting with the repo name, killing the summary server falls back cleanly, and `parley bench` reports latency for the candidate models on this Mac.
 - [x] **M5: Kokoro voice.** TTS client with word timings, `say` fallback. *Done when:* stopping Kokoro switches to `say` with no lost jobs.
 - [x] **M6: Install + control.** `compose.yaml`, `install-host.sh`, launchd plist, `parley` CLI (start, stop, restart, status, mute, flush, say). *Done when:* a fresh login starts everything, `parley mute` silences it, `parley stop` brings every piece down and `parley status` shows it, and `parley start` brings it all back healthy.
-- [ ] **M7: History and replay TUI.** History records, timings, endpoints, `mpv` control, `parley tui`. *Done when:* you can pick yesterday's line, scrub it, click a word to jump there, and open the full message.
+- [x] **M7: History and replay TUI.** History records, timings, endpoints, `mpv` control, `parley tui`. *Done when:* you can pick yesterday's line, scrub it, click a word to jump there, and open the full message.
 - [ ] **M8: Deep-dive threads.** Seed builder, read-only tool loop, thread store, egress lockdown, TUI thread pane. *Done when:* pressing `t` on a played line opens a thread that answers from the repo and transcript, and a packet capture shows no traffic leaving the Mac.
 
 ## Open questions

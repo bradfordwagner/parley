@@ -131,3 +131,45 @@ async def test_replay_waits_for_live_line_and_is_not_cancelled_by_it(stack):
         assert starts[-2].endswith("web: A live line arrives.") and starts[-1].endswith("api: Fixed the pager.")
         await wait_for(lambda: not app.replaying, timeout=5)  # released after the replay itself
         await pilot.press("q")
+
+
+# --- review regressions ----------------------------------------------------------------
+
+
+async def test_click_word_without_replay_starts_it(stack):
+    settings, sock, log = stack
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    async with app.run_test(size=(120, 30)) as pilot:
+        await wait_for(lambda: len(app.entries) == 2 and app.mpv.connected)
+        await wait_for(lambda: app.selected and app.timings)
+        await app.action_seek_to(0.4)  # used to raise TypeError (awaiting a worker)
+        await wait_for(lambda: app.replay_started, timeout=5)
+        await pilot.press("q")
+
+
+async def test_speed_keys_leave_live_lines_alone(stack):
+    settings, sock, log = stack
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    async with app.run_test(size=(120, 30)) as pilot:
+        await wait_for(lambda: app.mpv.connected)
+        await app.action_speed(1)
+        await app.action_speed(1)
+        await asyncio.sleep(0.2)
+        assert float(await app.mpv.get("speed")) == 1.0
+        await pilot.press("q")
+
+
+async def test_enter_on_another_line_stops_the_current_replay(stack):
+    settings, sock, log = stack
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    async with app.run_test(size=(120, 30)) as pilot:
+        await wait_for(lambda: len(app.entries) == 2 and app.mpv.connected)
+        await pilot.press("enter")  # newest line
+        await wait_for(lambda: app.replay_started)
+        await pilot.press("j")
+        await pilot.press("enter")  # the other line, while the first still plays
+        await wait_for(lambda: app.replay_started and app.replay_url.endswith(f"/history/{app.entries[1]['id']}/audio"))
+        lines = log.read_text().splitlines()
+        assert lines[-1].endswith("api: Fixed the pager.")
+        assert lines[-2].startswith("end")  # the first replay was stopped, not left playing
+        await pilot.press("q")

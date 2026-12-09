@@ -77,7 +77,13 @@ class Player:
                 await self.mpv.set("speed", 1.0)  # live lines at normal speed; replays keep the TUI's
             await self.mpv.command("loadfile", url, "replace")
             await self.mpv.wait_event("start-file", timeout=15)
-            ev = await self.mpv.wait_event("end-file", timeout=PLAY_TIMEOUT_S)
+            while True:
+                try:
+                    ev = await self.mpv.wait_event("end-file", timeout=PLAY_TIMEOUT_S)
+                    break
+                except asyncio.TimeoutError:
+                    if not self.mpv.properties.get("pause"):
+                        raise  # stuck; a replay paused in the TUI may wait as long as it likes
             return ev.get("reason") in ("eof", "stop", "quit")
         except (MPVError, asyncio.TimeoutError, OSError) as exc:
             print(f"parley-player: playback failed ({type(exc).__name__}: {exc})", file=sys.stderr, flush=True)

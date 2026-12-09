@@ -27,6 +27,7 @@ from .config import Settings
 from .mpv import MPV, MPVError, socket_path
 
 REFRESH_S = 3.0
+SYNTH_TIMEOUT_S = 120.0  # longer than Kokoro's own limit for a 4,000-character message (80 s); /replay and /full may synthesize a clip first (a full message takes a while)
 HOLD_RENEW_S = 10.0
 SPEEDS = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
 
@@ -111,6 +112,7 @@ class ParleyTUI(App):
         self.replaying = False       # a replay was asked for (the hold is ours)
         self.replay_url = ""         # what the player will load for it
         self.replay_started = False  # mpv is actually playing it (not a live line finishing first)
+        self.replay_key: tuple[str, bool] | None = None  # (entry id, full) of the replay
         self.highlight: int | None = None
         self._last_markup = ""
         self._hold_at = 0.0
@@ -144,7 +146,7 @@ class ParleyTUI(App):
         except MPVError:
             self.notify("The player isn't running (parley start), so replay is unavailable.", severity="warning")
 
-    @work(group="events")
+    @work(exclusive=True, group="events")  # one listener: a reconnect replaces the old one
     async def watch_end(self) -> None:
         """Follow mpv: mark the replay started when mpv loads *its* clip, and release the
         hold when that clip ends. A live line that was already playing when Enter was
@@ -218,7 +220,7 @@ class ParleyTUI(App):
         entry_id = self.selected["id"]
         try:
             if self.full:
-                r = await self.http.post(f"/history/{entry_id}/full")
+                r = await self.http.post(f"/history/{entry_id}/full", timeout=SYNTH_TIMEOUT_S)
             else:
                 r = await self.http.get(f"/history/{entry_id}/timings")
             r.raise_for_status()
@@ -246,7 +248,8 @@ class ParleyTUI(App):
         if self.replaying and time.monotonic() - self._hold_at > HOLD_RENEW_S:
             self.renew_hold()
         if self.replay_started:
-            self.highlight = current_word(self.timings, pos)
+            # Only the replay's own words follow it; another line may be shown meanwhile.
+            self.highlight = current_word(self.timings, pos) if self._showing_replay() else None
             self.render_words()
         icon = "⏸" if p.get("pause") else "▶"
         if self.replay_started:
@@ -282,18 +285,30 @@ class ParleyTUI(App):
             self.connect_mpv()
             self.notify("Connecting to the player…")
             return
+        # Fixed now: the selection may move while the requests below are in flight.
+        entry_id, full = self.selected["id"], self.full
+        if self.replay_started:
+            # Another replay is playing: end it now. Its end must not release the hold.
+            self.replay_started = False
+            try:
+                await self.mpv.command("stop")
+            except MPVError:
+                pass
+        # Set before asking: the player may load the clip before the reply arrives.
+        self.replaying, self.replay_started = True, False
+        self.replay_key = (entry_id, full)
+        self.replay_url = f"/history/{entry_id}/full/audio" if full else f"/history/{entry_id}/audio"
         try:
             await self.http.post("/hold")
             self._hold_at = time.monotonic()
-            r = await self.http.post(f"/replay/{self.selected['id']}", params={"full": str(self.full).lower()})
+            r = await self.http.post(f"/replay/{entry_id}", params={"full": str(full).lower()},
+                                     timeout=SYNTH_TIMEOUT_S)
             r.raise_for_status()
         except httpx.HTTPError:
+            self.replaying = self.replay_started = False
             self.notify("Couldn't replay that line (is Kokoro running?)", severity="warning")
             await self._release()
             return
-        self.replaying, self.replay_started = True, False
-        entry_id = self.selected["id"]
-        self.replay_url = f"/history/{entry_id}/full/audio" if self.full else f"/history/{entry_id}/audio"
         if not self.timings:
             self.load_timings()
 
@@ -313,9 +328,13 @@ class ParleyTUI(App):
     async def action_seek(self, seconds: float) -> None:
         await self._mpv("seek", seconds, "relative")
 
+    def _showing_replay(self) -> bool:
+        """The transcript on screen is the clip being replayed (not another line picked since)."""
+        return bool(self.replaying and self.selected and (self.selected["id"], self.full) == self.replay_key)
+
     async def action_seek_to(self, seconds: float) -> None:
-        if not self.replaying:
-            await self.action_play()
+        if not self._showing_replay():
+            self.action_play()  # a worker: starts the line on screen; not awaitable
             return
         await self._mpv("seek", seconds, "absolute")
 
@@ -323,11 +342,7 @@ class ParleyTUI(App):
         cur = float(self.mpv.properties.get("speed") or 1.0)
         i = min(range(len(SPEEDS)), key=lambda k: abs(SPEEDS[k] - cur))
         new = SPEEDS[max(0, min(len(SPEEDS) - 1, i + step))]
-        if self.mpv.connected:
-            try:
-                await self.mpv.set("speed", new)
-            except MPVError:
-                pass
+        await self._mpv("set_property", "speed", new)  # never a live line's speed
 
     async def action_full(self) -> None:
         self.full = not self.full

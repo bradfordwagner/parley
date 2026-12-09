@@ -716,3 +716,21 @@ async def test_kokoro_gets_a_lead_in_pause_and_text_tags_are_removed():
     await k.speak("api: Done.")
     assert sent["input"] == "api: Done."
     await k.close()
+
+
+async def test_concurrent_full_requests_synthesize_once(tmp_path):
+    tts = FakeTTS(delay=0.1)
+    app = kokoro_app(tmp_path, tts)
+    async with client(app) as c:
+        a = await play_one(c, "a", "One. Two.")
+        n = len(tts.calls)
+        r1, r2 = await asyncio.gather(c.post(f"/history/{a['id']}/full"), c.post(f"/replay/{a['id']}?full=true"))
+        assert r1.status_code == 200 and r2.status_code == 200
+        assert len(tts.calls) == n + 1
+
+
+def test_synth_timeout_grows_with_text():
+    from parley.tts import TIMEOUT_S, synth_timeout
+
+    assert synth_timeout("short line") == TIMEOUT_S
+    assert synth_timeout("x" * 4000) == 80

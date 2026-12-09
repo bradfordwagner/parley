@@ -551,17 +551,26 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         from dataclasses import asdict
         return asdict(_entry_or_404(entry_id))
 
+    # One synthesis per clip at a time: the TUI asks for timings, the replay and mpv's
+    # audio fetch of the same clip together, and they must not write the same file at once.
+    synth_locks: dict[str, asyncio.Lock] = {}
+
+    def _synth_lock(key: str) -> asyncio.Lock:
+        return synth_locks.setdefault(key, asyncio.Lock())
+
     async def _clip_for(entry):
         """The entry's clip; made now (and saved) if it was spoken with say or the file is gone."""
-        path = daemon.history.audio_path(entry)
-        if path is not None:
-            return path, entry.timings or []
-        made = await daemon._synthesize(entry.id, entry.text)
-        if made is None:
-            raise HTTPException(503, "Kokoro is unavailable, so this line has no clip yet")
-        timings = json.loads(made.with_suffix(".json").read_text())["timings"]
-        daemon.history.set_audio(entry.id, made, timings)
-        return made, timings
+        async with _synth_lock(entry.id):
+            entry = daemon.history.get(entry.id) or entry  # another request may have made it
+            path = daemon.history.audio_path(entry)
+            if path is not None:
+                return path, entry.timings or []
+            made = await daemon._synthesize(entry.id, entry.text)
+            if made is None:
+                raise HTTPException(503, "Kokoro is unavailable, so this line has no clip yet")
+            timings = json.loads(made.with_suffix(".json").read_text())["timings"]
+            daemon.history.set_audio(entry.id, made, timings)
+            return made, timings
 
     @app.get("/history/{entry_id}/audio")
     async def history_audio(entry_id: str):
@@ -582,18 +591,18 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         """The full stripped message (not just the one-liner), synthesized once and cached."""
         entry = _entry_or_404(entry_id)
         key = f"{entry.id}.full"
-        path = daemon._audio_path(key)
-        text = _full_text(entry)
-        if not path.exists():
-            if await daemon._synthesize(key, text) is None:
-                raise HTTPException(503, "Kokoro is unavailable")
-        meta = json.loads(path.with_suffix(".json").read_text())
+        meta_path = daemon._audio_path(key).with_suffix(".json")  # written last, so the clip is whole
+        async with _synth_lock(key):
+            if not meta_path.exists():
+                if await daemon._synthesize(key, _full_text(entry)) is None:
+                    raise HTTPException(503, "Kokoro is unavailable")
+        meta = json.loads(meta_path.read_text())
         return {"text": meta["text"], "timings": meta["timings"], "audio_url": f"/history/{entry.id}/full/audio"}
 
     @app.get("/history/{entry_id}/full/audio")
     async def history_full_audio(entry_id: str):
         path = daemon._audio_path(f"{_entry_or_404(entry_id).id}.full")
-        if not path.exists():
+        if not path.with_suffix(".json").exists():  # still being written
             raise HTTPException(404, "POST /history/{id}/full first")
         return FileResponse(path, media_type="audio/mpeg")
 
