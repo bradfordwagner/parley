@@ -63,6 +63,33 @@ echo "ok"
 
 mkdir -p "$parley_home"/{bin,logs,launchd,data}
 
+# ~/.parley/env, as the launch agents read it; a PARLEY_* value exported in this shell wins.
+if [ -f "$parley_home/env" ]; then
+  saved="$(for v in ${!PARLEY_@}; do declare -p "$v"; done)"  # declare -p keeps multi-line values (PARLEY_CA_PEM) whole
+  . "$parley_home/env"
+  eval "$saved"
+fi
+
+say "Certificates"
+# Behind a TLS-inspecting proxy every download below needs the proxy's CA: see host/parley-ca.
+. "$repo/host/parley-ca"
+# Stored in ~/.parley/env and read later from other folders: keep an absolute path.
+case "${PARLEY_CA_CERT:-}" in
+  "" | keychain | /*) ;;
+  "~" | "~/"*) export PARLEY_CA_CERT="$HOME${PARLEY_CA_CERT#\~}" ;;
+  *) export PARLEY_CA_CERT="$PWD/$PARLEY_CA_CERT" ;;
+esac
+parley_ca_build "$parley_home" || die "fix PARLEY_CA_CERT (a PEM file, or keychain) and run this again"
+parley_ca_env "$parley_home"
+if [ -n "${PARLEY_CA_CERT:-}" ]; then
+  echo "trusting the CA in ${PARLEY_CA_CERT} ($(grep -c -- '-----BEGIN CERTIFICATE-----' "$parley_home/certs/parley-ca.crt") certificates)"
+else
+  echo "system roots only (set PARLEY_CA_CERT behind a TLS-inspecting proxy)"
+fi
+if [ -n "${PARLEY_BASTION:-}" ]; then
+  echo "models download through an SSH tunnel to ${PARLEY_BASTION} (ssh may ask you to sign in)"
+fi
+
 say "Kokoro voice"
 if [ -x "$parley_home/kokoro/.venv/bin/python" ]; then echo "already installed"; else "$repo/scripts/dev.sh" kokoro-install; fi
 
@@ -103,14 +130,21 @@ uv tool install --quiet --force --editable "$repo"
 command -v parley >/dev/null || echo "Note: add ~/.local/bin to your PATH to use the parley command (uv tool update-shell)"
 
 say "Host scripts and settings"
+install -m 644 "$repo/host/parley-ca" "$parley_home/bin/parley-ca"
 for f in parley-hook parley-player parley-service; do install -m 755 "$repo/host/$f" "$parley_home/bin/$f"; done
 uv run --quiet python - "$repo" <<'PY'
 import os, sys
 from pathlib import Path
 from parley import models
 home = Path(os.environ.get("PARLEY_HOME") or Path.home() / ".parley")
-models.write_env(home, {"PARLEY_REPO": sys.argv[1]})
+updates = {"PARLEY_REPO": sys.argv[1]}
+for key in ("PARLEY_CA_CERT", "PARLEY_BASTION"):
+    if os.environ.get(key):
+        updates[key] = os.environ[key]  # kept for later runs, `parley models use` and the agents
+models.write_env(home, updates)
 PY
+# The env file sourced above may name an older checkout; `parley start` below reads this one.
+export PARLEY_REPO="$repo"
 echo "~/.parley/env: $(grep -c '^export' "$parley_home/env") settings"
 
 say "Claude Code hooks"
@@ -137,6 +171,23 @@ for a in "${agents[@]}"; do
 done
 echo "installed: ${agents[*]} (start at login; logs in $parley_home/logs)"
 uv run --quiet python -c 'import os; from pathlib import Path; from parley import roots; print("thread folder mounts:", roots.write_override(Path(os.environ.get("PARLEY_HOME") or Path.home() / ".parley")))'
+
+say "Container images"
+# Pulled and built here, not inside `parley start`, so a certificate error says what to do.
+if ! out="$(cd "$repo" && docker compose pull --quiet --ignore-buildable 2>&1 && docker compose build --quiet 2>&1)"; then
+  echo "$out" | tail -n 5
+  if echo "$out" | grep -qiE 'x509|certificate'; then
+    cat <<EOF
+
+The Docker engine does not trust your proxy's CA. Set PARLEY_CA_CERT (see the README,
+"Behind a TLS-inspecting proxy"), run this installer again, then add the CA to the engine:
+  Colima:          colima ssh -- sudo sh -c 'cp "\$1" /usr/local/share/ca-certificates/parley-ca.crt && update-ca-certificates && systemctl restart docker' sh $parley_home/certs/parley-ca.crt
+  Docker Desktop:  trust the CA in Keychain Access (System keychain, Always Trust), then restart Docker Desktop
+EOF
+  fi
+  die "pulling or building the container images failed"
+fi
+echo "ok"
 
 say "Starting parley"
 if command -v parley >/dev/null; then parley start; else "$HOME/.local/bin/parley" start; fi

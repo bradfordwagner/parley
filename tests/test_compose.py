@@ -62,3 +62,10 @@ def test_override_adds_read_only_mounts(tmp_path):
         pytest.skip(f"docker compose config unavailable: {r.stderr.strip()[:80]}")
     # `config` prints `$` re-escaped as `$$`; unescaped, Compose would have cut the path at `$y`.
     assert f"source: {HOME}/x$$y" in r.stdout and "read_only: true" in r.stdout
+
+
+def test_proxy_ca_is_a_build_arg():
+    pem = "-----BEGIN CERTIFICATE-----\nTUlJQ3Rlc3Q=\n-----END CERTIFICATE-----"
+    assert "PARLEY_CA_PEM: TUlJ" not in config({})
+    out = config({"PARLEY_CA_PEM": pem})
+    assert "PARLEY_CA_PEM:" in out and "TUlJQ3Rlc3Q=" in out

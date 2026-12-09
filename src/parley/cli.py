@@ -29,7 +29,7 @@ from pathlib import Path
 
 import httpx
 
-from . import control, models
+from . import bastion, control, models
 from .config import Settings
 from .llm import MLXChat
 from .summarize import summarize
@@ -61,7 +61,7 @@ def _download(home: Path, repo: str) -> None:
     if Path(repo).expanduser().is_dir() or repo in models.downloaded(home):
         return
     print(f"downloading {repo} into {models.models_dir(home)} ...")
-    env = {**os.environ, "HF_HOME": str(models.models_dir(home))}
+    env = {**os.environ, **models.ca_env(home), **bastion.proxy_env(home, py), "HF_HOME": str(models.models_dir(home))}
     code = "import sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1])"
     subprocess.run([str(py), "-c", code, repo], env=env, check=True)
 

@@ -17,10 +17,17 @@ parley_home="${PARLEY_HOME:-$HOME/.parley}"
 
 # Load ~/.parley/env without overriding values already set by the caller.
 if [ -f "$parley_home/env" ]; then
-  saved="$(export -p | grep -E '^(declare -x|export) PARLEY_' || true)"
+  saved="$(for v in ${!PARLEY_@}; do declare -p "$v"; done)"  # declare -p keeps multi-line values (PARLEY_CA_PEM) whole
   # shellcheck disable=SC1091
   . "$parley_home/env"
   eval "$saved"
+fi
+# Trust a TLS-inspecting proxy's CA (PARLEY_CA_CERT) for anything that downloads,
+# including a parleyd image build when `up` finds no image.
+if [ -f "$(dirname "$0")/parley-ca" ]; then
+  # shellcheck disable=SC1091
+  . "$(dirname "$0")/parley-ca"
+  parley_ca_env "$parley_home"
 fi
 
 case "${1:-}" in

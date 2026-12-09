@@ -94,6 +94,27 @@ def env_path(home: Path) -> Path:
     return home / "env"
 
 
+CA_VARS = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "PIP_CERT")
+
+
+def ca_env(home: Path) -> dict[str, str]:
+    """Variables that make downloads trust PARLEY_CA_CERT (a TLS-inspecting proxy's CA).
+
+    The installer writes the two files (host/parley-ca); this mirrors its parley_ca_env.
+    Empty when no CA is configured, so nothing changes then.
+    """
+    certs = home / "certs"
+    bundle, ca = certs / "ca-bundle.pem", certs / "parley-ca.crt"
+    if not (bundle.is_file() and ca.is_file()):
+        return {}
+    # hf_xet (Hugging Face's Xet transfer) trusts only the macOS keychain: use plain HTTPS.
+    return {
+        **dict.fromkeys(CA_VARS, str(bundle)),
+        "HF_HUB_DISABLE_XET": "1",
+        "PARLEY_CA_PEM": ca.read_text().rstrip("\n"),  # as the shell's $(cat) gives it: same build arg, no rebuild
+    }
+
+
 def read_env(home: Path) -> dict[str, str]:
     out = {}
     p = env_path(home)

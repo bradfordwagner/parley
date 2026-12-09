@@ -12,7 +12,11 @@ name: parley
 
 services:
   parleyd:
-    build: .
+    build:
+      context: .
+      # The TLS-inspecting proxy's CA, if any (PARLEY_CA_CERT; set from ~/.parley/certs by parley).
+      args:
+        PARLEY_CA_PEM: ${PARLEY_CA_PEM:-}
     image: parley/parleyd:local
     restart: unless-stopped
     networks: [internal]

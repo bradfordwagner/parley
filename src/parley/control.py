@@ -118,11 +118,14 @@ def agent_stop(name: str, timeout: float = 20) -> None:
 def compose(*args: str, check: bool = True, quiet: bool = False) -> subprocess.CompletedProcess:
     repo = repo_dir()
     files = ["-f", str(repo / "compose.yaml")]
-    override = roots.override_path(Settings.from_env().home)
+    home = Settings.from_env().home
+    override = roots.override_path(home)
     if override.exists():
         files += ["-f", str(override)]  # read-only mounts for folders granted to threads
     cmd = ["docker", "compose", *files, "--project-directory", str(repo), *args]
-    return subprocess.run(cmd, check=check, text=True, capture_output=quiet)
+    # The image build downloads too: it gets the proxy's CA as a build arg (compose.yaml).
+    env = {**os.environ, **models.ca_env(home)}
+    return subprocess.run(cmd, check=check, text=True, capture_output=quiet, env=env)
 
 
 def docker_up() -> bool:
