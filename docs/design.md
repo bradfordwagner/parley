@@ -78,7 +78,7 @@ Everything except the GPU workloads ships as one Docker Compose project. On the 
 7. renders the launchd agents into `~/.parley/launchd/` (including `com.parley.mlx-thread` unless the thread model is `off`) and symlinks them into `~/Library/LaunchAgents/`, and writes `~/.parley/compose.override.yaml` from `~/.parley/roots` (empty until you grant a folder);
 8. runs `parley start`.
 
-**Login:** four agents, all `RunAtLoad`. `com.parley.kokoro`, `com.parley.mlx-summary` and `com.parley.player` are `KeepAlive` services started through `parley-service` (the same script `scripts/dev.sh run` uses). `com.parley.daemon` runs once: it waits up to 5 minutes for Docker, then `docker compose up -d`. It exists because Compose's `restart: unless-stopped` does not restart containers that `parley stop` stopped, even after a reboot. The agents get `PATH` with Homebrew (`/opt/homebrew/bin`) so the player finds `mpv`, `jq` and `curl`.
+**Login:** up to five agents, all `RunAtLoad`. `com.parley.kokoro`, `com.parley.mlx-summary`, `com.parley.mlx-thread` (only when the thread model has its own server) and `com.parley.player` are `KeepAlive` services started through `parley-service` (the same script `scripts/dev.sh run` uses). `com.parley.daemon` runs once: it waits up to 5 minutes for Docker, then `docker compose up -d`. It exists because Compose's `restart: unless-stopped` does not restart containers that `parley stop` stopped, even after a reboot. The agents get `PATH` with Homebrew (`/opt/homebrew/bin`) so the player finds `mpv`, `jq` and `curl`.
 
 **Inside Compose:** parleyd is on an `internal: true` network. The forwarder (`alpine/socat`) sits on that network and a normal one: it publishes `127.0.0.1:${PARLEY_PORT}` to parleyd, and listens on the Kokoro, summary and thread ports to pass them to `host.docker.internal`. parleyd's `PARLEY_TTS_URL`, `PARLEY_SUMMARY_URL` and `PARLEY_THREAD_URL` point at `http://forwarder:<port>`. Verified with Colima: from parleyd, the internet and `host.docker.internal` are unreachable; only the forwarder's ports answer. `~/.parley/data` (read-write), `~/.claude/projects` (read-only) and each folder granted in `~/.parley/roots` (read-only, through the generated `~/.parley/compose.override.yaml`, which `parley start` passes to Compose with a second `-f`) are mounted at the same absolute paths. The image is `python:3.12.13-slim` with dependencies from `uv.lock`; the forwarder is pinned to `alpine/socat:1.8.1.1`.
 
@@ -178,7 +178,7 @@ Only two writes fall outside it, because other tools fix the location: the hook 
 | --- | --- |
 | `parley start` | Starts every piece in order: Kokoro, the MLX servers, `docker compose up -d` (parleyd and the forwarder), then the player. Waits for each health check (Kokoro `/health`, MLX `/v1/models`, parleyd `/health`) up to a timeout, then prints the same table as `status`. Already-running pieces are left alone, so it is safe to run twice. Exits non-zero if any piece fails to come up, naming it. If Docker Desktop is not running, says so and stops there. |
 | `parley stop` | Stops everything in reverse order: player, `docker compose stop`, MLX servers, Kokoro. Frees the model memory (several GB). Jobs already in the spool stay there and are handled after the next start, subject to their TTL. Login autostart is unchanged, so everything comes back at the next login unless you stop it again. |
-| `parley start [piece]`, `parley stop [piece]`, `parley restart [piece]` | Everything, or one piece: `kokoro`, `mlx-summary`, `daemon` (parleyd and the forwarder), `player` (`mlx-thread` joins in M8). With one piece, only that piece decides the exit code. `start` skips a service already answering outside launchd (a development run) and refuses to start the daemon while `scripts/dev.sh run` holds the port. |
+| `parley start [piece]`, `parley stop [piece]`, `parley restart [piece]` | Everything, or one piece: `kokoro`, `mlx-summary`, `mlx-thread`, `daemon` (parleyd and the forwarder), `player`. `mlx-thread` is skipped when threads are off or share the summary server. With one piece, only that piece decides the exit code. `start` skips a service already answering outside launchd (a development run) and refuses to start the daemon while `scripts/dev.sh run` holds the port. |
 | `parley status` | One row per piece (player, parleyd, forwarder, MLX summary, MLX thread, Kokoro): running or not, port, health, plus models in use, mute state and queue length. Exits non-zero if anything that should be running is not. |
 | `parley mute` / `unmute` | Silences speech but keeps everything running and warm: jobs still arrive and are dropped as they reach the front (logged `dropped … muted`). The state is a file, `~/.parley/data/muted`, so it survives restarts. Use `mute` for a quiet hour, `stop` to free memory. |
 | `parley say <text>` | Speaks a line through the normal queue; useful for testing. |
@@ -474,13 +474,13 @@ parley/
     tui.py                   # Textual replay + thread UI
     player.py                # parley player: /next loop, one long-lived mpv, say fallback
     mpv.py                   # asyncio client for mpv's JSON IPC (player and TUI)
-    cli.py                   # the parley command: models|bench, start|stop|restart|status|mute|unmute|say|flush (tui in M7)
+    cli.py                   # the parley command: models|bench, start|stop|restart|status|mute|unmute|say|flush, tui, roots
     control.py               # start/stop/status over launchd and Docker Compose
     roots.py                 # ~/.parley/roots: validation, tool-path checks, compose.override.yaml
   host/
     parley-hook              # Claude Code hook
     parley-player            # starts `parley player` (the installed or PARLEY_BIN parley)
-    parley-service           # runs kokoro | mlx-summary | daemon for launchd and dev.sh
+    parley-service           # runs kokoro | mlx-summary | mlx-thread | daemon | player for launchd and dev.sh
     com.parley.daemon.plist  # launchd agent: once at login, start parleyd + forwarder
     com.parley.player.plist  # launchd agent: player
     com.parley.kokoro.plist  # launchd agent: parley's own Kokoro

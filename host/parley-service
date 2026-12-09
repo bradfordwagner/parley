@@ -3,10 +3,11 @@
 #
 #   parley-service kokoro        parley's own Kokoro-FastAPI (127.0.0.1:$PARLEY_KOKORO_PORT)
 #   parley-service mlx-summary   the summary model's mlx_lm.server (127.0.0.1:$PARLEY_SUMMARY_PORT)
+#   parley-service mlx-thread    the thread model's mlx_lm.server (127.0.0.1:$PARLEY_THREAD_PORT)
 #   parley-service daemon        once at login: wait for Docker, then start parleyd and the forwarder
 #   parley-service player        the player loop (so it also reads ~/.parley/env, e.g. PARLEY_PORT)
 #
-# Used by the launchd agents (com.parley.kokoro, .mlx-summary, .daemon, .player) and by
+# Used by the launchd agents (com.parley.kokoro, .mlx-summary, .mlx-thread, .daemon, .player) and by
 # scripts/dev.sh run, so both start the services the same way. Settings come from
 # ~/.parley/env (written by the installer and `parley models use`); a PARLEY_*
 # value already exported in the environment wins over the file.
@@ -51,6 +52,17 @@ case "${1:-}" in
     HF_HOME="$parley_home/models" HF_HUB_OFFLINE=1 \
       exec "$server" --model "$model" --host 127.0.0.1 --port "$port" --log-level WARNING
     ;;
+  mlx-thread)
+    server="$parley_home/mlx/bin/mlx_lm.server"
+    model="${PARLEY_THREAD_MODEL:-off}"
+    port="${PARLEY_THREAD_PORT:-8892}"
+    [ -x "$server" ] || { echo "parley-service: MLX is not installed (scripts/dev.sh mlx-install)" >&2; exit 1; }
+    [ "$model" != "off" ] || { echo "parley-service: PARLEY_THREAD_MODEL is off; threads are disabled" >&2; exit 1; }
+    echo "parley-service: thread model $model on 127.0.0.1:$port"
+    # Offline, as for the summary server. Thinking is switched on per request by parleyd.
+    HF_HOME="$parley_home/models" HF_HUB_OFFLINE=1 \
+      exec "$server" --model "$model" --host 127.0.0.1 --port "$port" --log-level WARNING
+    ;;
   player)
     exec "$(dirname "$0")/parley-player"
     ;;
@@ -62,10 +74,13 @@ case "${1:-}" in
     for _ in $(seq 150); do docker info >/dev/null 2>&1 && break; sleep 2; done
     docker info >/dev/null 2>&1 || { echo "parley-service: Docker did not come up; run: parley start" >&2; exit 1; }
     echo "parley-service: starting parleyd and the forwarder"
-    exec docker compose -f "$repo/compose.yaml" --project-directory "$repo" up -d
+    files=(-f "$repo/compose.yaml")
+    # Read-only mounts for folders granted to threads (generated from ~/.parley/roots).
+    [ -f "$parley_home/compose.override.yaml" ] && files+=(-f "$parley_home/compose.override.yaml")
+    exec docker compose "${files[@]}" --project-directory "$repo" up -d
     ;;
   *)
-    sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
     ;;
 esac

@@ -1,6 +1,6 @@
 """The `parley` command.
 
-    parley start|stop [PIECE]                      everything, or one of: kokoro, mlx-summary, daemon, player
+    parley start|stop [PIECE]                      everything, or one of: kokoro, mlx-summary, mlx-thread, daemon, player
     parley restart [PIECE]
     parley status                                  one row per piece; exits non-zero if anything is down
     parley mute | unmute | flush | say TEXT
@@ -8,6 +8,8 @@
     parley models                                  this Mac, the recommended tier, models in use and on disk
     parley models use --summary REPO [--thread REPO|off]   download if needed, save to ~/.parley/env
     parley bench [REPO ...]                        time summary models on the sample messages, recommend one
+
+    parley roots [list] | add FOLDER | rm FOLDER    folders threads may read (read-only)
 """
 
 from __future__ import annotations
@@ -226,7 +228,7 @@ def main(argv: list[str] | None = None) -> None:
     msub = pm.add_subparsers(dest="action")
     pu = msub.add_parser("use", help="pick models; downloads if needed and saves to ~/.parley/env")
     pu.add_argument("--summary", help="summary model: Hugging Face repo id or local folder")
-    pu.add_argument("--thread", help="thread model (used from M8), or 'off'")
+    pu.add_argument("--thread", help="thread model, or 'off'")
 
     pb = sub.add_parser("bench", help="time summary models on sample messages and recommend one")
     pb.add_argument("models", nargs="*", help="repo ids to compare (default: downloaded candidates)")
@@ -252,6 +254,12 @@ def main(argv: list[str] | None = None) -> None:
     pt.set_defaults(fn=lambda args, s: __import__("parley.tui", fromlist=["main"]).main(s))
     pp = sub.add_parser("player", help="run the player loop (the launchd agent runs this)")
     pp.set_defaults(fn=lambda args, s: __import__("parley.player", fromlist=["main"]).main(s))
+    pr = sub.add_parser("roots", help="folders deep-dive threads may read (read-only)")
+    rsub = pr.add_subparsers(dest="action")
+    rsub.add_parser("list", help="show the granted folders")
+    for name, help_ in (("add", "grant a folder (validated; recreates parleyd)"), ("rm", "revoke a folder")):
+        rsub.add_parser(name, help=help_).add_argument("folder")
+    pr.set_defaults(fn=control.cmd_roots)
     ps = sub.add_parser("say", help="queue a line through the normal path (for testing)")
     ps.add_argument("text", nargs="+")
     ps.set_defaults(fn=control.cmd_say)

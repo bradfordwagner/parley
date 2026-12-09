@@ -33,6 +33,7 @@ from fastapi import FastAPI, HTTPException, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from . import roots
 from .config import Settings
 from .history import History
 from .queue import Job, Pick, Spool, now_ms, rollup_line
@@ -460,6 +461,9 @@ class Daemon:
                 id=item.id, repo=item.repo or "parley", session=job.session, kind=item.kind, via=item.via,
                 voice=voice, text=item.text, original=self._original(item),
                 audio=item.audio if voice == "kokoro" and item.audio and item.audio.exists() else None,
+                # A roll-up covers several sessions, so it has no one folder or transcript.
+                cwd="" if item.pick.rollup else job.cwd,
+                transcript_path="" if item.pick.rollup else job.transcript_path,
             )
             if time.monotonic() - self._pruned_at > 3600:
                 self.history.prune(self.settings.history_days)
@@ -677,6 +681,14 @@ def _single_instance(settings: Settings):
     return fh
 
 
+def check_roots(settings: Settings) -> list[Path]:
+    """Every folder granted to threads, checked; exits if any line of ~/.parley/roots fails."""
+    try:
+        return roots.load(settings.home)
+    except roots.RootError as exc:
+        sys.exit(f"parleyd: refusing to start: {exc}")
+
+
 def main() -> None:
     import uvicorn
 
@@ -689,9 +701,11 @@ def main() -> None:
             super().handle_exit(sig, frame)
 
     settings = Settings.from_env()
+    granted = check_roots(settings)
     lock = _single_instance(settings)  # noqa: F841  (held for the process lifetime)
     host = "0.0.0.0" if Path("/.dockerenv").exists() else "127.0.0.1"
-    print(f"parleyd: listening on {host}:{settings.port}, data in {settings.data}", flush=True)
+    print(f"parleyd: listening on {host}:{settings.port}, data in {settings.data}, "
+          f"{len(granted)} granted folder{'s' if len(granted) != 1 else ''}", flush=True)
     app = create_app(settings)
     Server(uvicorn.Config(app, host=host, port=settings.port, log_level="warning", timeout_graceful_shutdown=3)).run()
 

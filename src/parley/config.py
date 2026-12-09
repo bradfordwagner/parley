@@ -36,6 +36,9 @@ class Settings:
     model: str = "mlx-community/Qwen3.5-4B-MLX-4bit"
     summary_timeout: float = 4.0
     history_days: float = 7.0
+    thread_url: str = ""
+    thread_model: str = ""  # "off" disables threads; empty means not chosen yet
+    thread_days: float = 30.0
 
     @property
     def data(self) -> Path:
@@ -52,6 +55,7 @@ class Settings:
         host = "host.docker.internal" if _in_container() else "127.0.0.1"
         kokoro_port = _int("PARLEY_KOKORO_PORT", 8890)
         summary_port = _int("PARLEY_SUMMARY_PORT", 8891)
+        thread_port = _int("PARLEY_THREAD_PORT", 8892)
         return cls(
             home=home,
             port=_int("PARLEY_PORT", 7777),
@@ -66,6 +70,9 @@ class Settings:
             model=os.environ.get("PARLEY_MODEL") or "mlx-community/Qwen3.5-4B-MLX-4bit",
             summary_timeout=_float("PARLEY_SUMMARY_TIMEOUT", 4.0),
             history_days=_float("PARLEY_HISTORY_DAYS", 7.0),
+            thread_url=(os.environ.get("PARLEY_THREAD_URL") or f"http://{host}:{thread_port}").rstrip("/"),
+            thread_model=(os.environ.get("PARLEY_THREAD_MODEL") or "").strip(),
+            thread_days=_float("PARLEY_THREAD_DAYS", 30.0),
         )
 
     @property
