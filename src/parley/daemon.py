@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -95,6 +96,12 @@ class SpeakBody(BaseModel):
     thread_id: str = ""
     turn: int = 0
     parts: list[SpeakPart]
+    voice_speed: float | None = None  # the TUI's voice-speed setting; None keeps PARLEY_VOICE_SPEED
+
+
+class AnnounceBody(BaseModel):
+    text: str
+    voice_speed: float | None = None
 
 
 class PlayedBody(BaseModel):
@@ -336,9 +343,9 @@ class Daemon:
     def _audio_path(self, job_id: str) -> Path:
         return self.audio_dir / f"{job_id}.mp3"
 
-    async def _synthesize(self, job_id: str, text: str) -> Path | None:
+    async def _synthesize(self, job_id: str, text: str, speed: float | None = None) -> Path | None:
         try:
-            speech = await self.tts.speak(text)
+            speech = await self.tts.speak(text) if speed is None else await self.tts.speak(text, speed=speed)
         except TTSError as exc:
             if not exc.skipped:  # log the failure once, not every line while Kokoro stays down
                 print(f"parleyd: kokoro unavailable, using say for {DOWN_NOTE} ({exc})", flush=True)
@@ -861,13 +868,13 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
 
     _CLIP_KEY = re.compile(r"^[A-Za-z0-9_.-]{1,160}$")
 
-    async def _clip(key: str, text: str) -> Path | None:
+    async def _clip(key: str, text: str, speed: float | None = None) -> Path | None:
         """A cached clip with timings (audio/<key>.mp3 + .json), made once."""
         path = daemon._audio_path(key)
         async with _synth_lock(key):
             if path.with_suffix(".json").exists():
                 return path
-            return await daemon._synthesize(key, text)
+            return await daemon._synthesize(key, text, speed)
 
     @app.get("/clips/{key}")
     async def clip_audio(key: str):
@@ -905,14 +912,18 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         if not body.parts:
             raise HTTPException(422, "nothing to speak")
         secs = _sections(text)
+        speed = None
+        if body.voice_speed is not None and math.isfinite(body.voice_speed):
+            speed = round(min(2.0, max(0.5, body.voice_speed)), 2)
+        vs = "" if speed is None else f"-v{speed:g}"  # a different voice speed is a different clip
         plan = []
         for part in body.parts:
             if part.kind == "said":
-                plan.append((f"{prefix}-said", part, None))
+                plan.append((f"{prefix}-said{vs}", part, None))
             else:
                 _section_or_404(secs, part.n)
                 tag = "s" if part.kind == "section" else "ss"
-                plan.append((f"{prefix}-{tag}{part.n}", part, secs[part.n - 1]))
+                plan.append((f"{prefix}-{tag}{part.n}{vs}", part, secs[part.n - 1]))
 
         async def words(part: SpeakPart, sec) -> str:
             if part.kind == "said":
@@ -925,10 +936,19 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         daemon.hold()
 
         async def make(key, part, sec) -> dict | None:
+            if part.kind == "said" and body.history_id:
+                # The line as it was played: the history clip (made now if it was spoken with say).
+                try:
+                    await _clip_for(entry)
+                except HTTPException:
+                    return None
+                return {"key": key, "kind": "said", "n": 0, "audio_url": f"/history/{entry.id}/audio",
+                        "timings_url": f"/history/{entry.id}/timings", "text": entry.text}
             spoken = await words(part, sec)
-            if not spoken or await _clip(key, spoken) is None:
+            if not spoken or await _clip(key, spoken, speed) is None:
                 return None
-            return {"key": key, "kind": part.kind, "n": part.n, "audio_url": f"/clips/{key}", "text": spoken}
+            return {"key": key, "kind": part.kind, "n": part.n, "audio_url": f"/clips/{key}",
+                    "timings_url": f"/clips/{key}/timings", "text": spoken}
 
         first = await make(*plan[0])
         if first is None:
@@ -948,7 +968,22 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
             task = asyncio.create_task(rest())
             daemon.background.add(task)
             task.add_done_callback(daemon.background.discard)
-        return {"clips": [first] + [{"key": k, "kind": p.kind, "n": p.n, "audio_url": f"/clips/{k}"} for k, p, _ in plan[1:]]}
+        later = [{"key": k, "kind": p.kind, "n": p.n, "audio_url": f"/clips/{k}", "timings_url": f"/clips/{k}/timings"}
+                 for k, p, _ in plan[1:]]
+        return {"clips": [first] + later}
+
+    @app.post("/announce")
+    async def announce(body: AnnounceBody) -> dict:
+        """Speak one line now, ahead of live lines (a permission request). Holds the queue."""
+        text = " ".join(body.text.split())[:300]
+        if not text:
+            raise HTTPException(422, "nothing to say")
+        key = "t-announce-" + hashlib.sha1(text.encode()).hexdigest()[:12]
+        if await _clip(key, text) is None:
+            raise HTTPException(503, "Kokoro is unavailable")
+        daemon.hold()
+        daemon.replay("announce", f"/clips/{key}", text)
+        return {"audio_url": f"/clips/{key}", "timings_url": f"/clips/{key}/timings", "text": text}
 
     # --- replay control (the TUI) ---------------------------------------------------
 

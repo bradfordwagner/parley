@@ -1,71 +1,43 @@
-"""`parley tui`: replay what was said, with a click-to-seek transcript.
+"""`parley tui`: replay what was said, read the full message by section, open deep-dive threads.
 
-Left: played lines, newest first. Right: the transcript of the selected line; the
-current word is highlighted as it plays, and clicking a word seeks there. Bottom:
-play/pause, position, speed.
+Left: played lines, newest first (◆n marks lines with threads). Right: the parley
+pane: the spoken line above the full message, split into sections, with the same
+gutter, word highlight and keys as a thread. `Tab` moves between the two.
 
 Playback goes through the player's single mpv: the TUI asks parleyd to hold live
-lines and queue a replay (POST /hold, /replay/{id}); the player loads the clip, and
-the TUI controls it over the same mpv IPC socket (pause, seek, speed) and follows its
-position. Esc (or the end of the clip) releases the hold, and live lines resume.
+lines and queue clips (POST /speak); the player loads them, and the TUI controls
+them over the same mpv IPC socket (pause, seek, speed) and follows their position.
+Esc (or the end of the reading) releases the hold, and live lines resume.
 """
 
 from __future__ import annotations
 
-import time
 from datetime import datetime
 
 import httpx
 from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.containers import Horizontal, Vertical
 from textual.markup import escape
 from textual.widgets import Footer, Header, Input, Label, ListItem, ListView, Static
 
+from . import tui_settings as ts
 from .config import Settings
 from .mpv import MPV, MPVError, socket_path
+from .tui_doc import Block, Doc, Reader, current_word, transcript_markup  # noqa: F401  (re-exported for tests)
+from .tui_thread import PickerModal, SettingsModal, ThreadScreen, ThreadsScreen, when
 
 REFRESH_S = 3.0
-SYNTH_TIMEOUT_S = 120.0  # longer than Kokoro's own limit for a 4,000-character message (80 s); /replay and /full may synthesize a clip first (a full message takes a while)
-HOLD_RENEW_S = 10.0
-SPEEDS = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
-
-
-def when(ts: float) -> str:
-    t = datetime.fromtimestamp(ts)
-    return t.strftime("%H:%M") if t.date() == datetime.now().date() else t.strftime("%a %H:%M")
-
-
-def transcript_markup(timings: list[dict], text: str, current: int | None) -> str:
-    """Words as clickable links (seek to their start); the current one highlighted."""
-    if not timings:
-        return escape(text)
-    out = []
-    for i, w in enumerate(timings):
-        word = str(w.get("word", ""))
-        piece = f"[@click=app.seek_to({float(w.get('start', 0)):.3f})]{escape(word)}[/]"
-        if i == current:
-            piece = f"[reverse]{piece}[/reverse]"
-        glue = "" if (not out or not any(ch.isalnum() for ch in word)) else " "
-        out.append(glue + piece)
-    return "".join(out)
-
-
-def current_word(timings: list[dict], pos: float | None) -> int | None:
-    if pos is None:
-        return None
-    for i, w in enumerate(timings):
-        if float(w.get("start", 0)) <= pos < float(w.get("end", 0)):
-            return i
-    return None
+SPEEDS = ts.SPEEDS
 
 
 class EntryItem(ListItem):
     def __init__(self, entry: dict):
         self.entry = entry
         repo = entry.get("repo") or "parley"
-        super().__init__(Label(f"[dim]{when(entry['played_at'])}[/dim] [b]{escape(repo)}[/b]  {escape(entry['text'])}"))
+        mark = f"[#ff8a4c]◆{entry['threads']}[/] " if entry.get("threads") else ""
+        super().__init__(Label(f"[dim]{when(entry['played_at'])}[/dim] [b]{escape(repo)}[/b] {mark} {escape(entry['text'])}"))
 
 
 class ParleyTUI(App):
@@ -74,25 +46,29 @@ class ParleyTUI(App):
     #body { height: 1fr; }
     #list { width: 45%; border-right: solid $panel; }
     #right { width: 1fr; padding: 0 1; }
-    #transcript { height: 1fr; }
-    #transcript Static { width: 100%; }
+    #meta { height: 1; color: $text-muted; }
     #bar { height: 1; background: $panel; padding: 0 1; }
     #search { display: none; }
     #search.open { display: block; }
     """
     BINDINGS = [
+        Binding("tab", "toggle_focus", "list / parley", priority=True),
         Binding("j", "cursor(1)", "down", show=False),
         Binding("k", "cursor(-1)", "up", show=False),
-        Binding("enter", "play", "play"),
+        Binding("enter", "read", "play"),
+        Binding("a", "read_all", "read full"),
+        Binding("s", "summary", "summary", show=False),
         Binding("space", "pause", "pause"),
-        Binding("left", "seek(-5)", "-5s", show=False),
-        Binding("right", "seek(5)", "+5s", show=False),
+        Binding("less_than_sign", "seek(-5)", "-5s", show=False),
+        Binding("greater_than_sign", "seek(5)", "+5s", show=False),
         Binding("left_square_bracket", "speed(-1)", "slower", show=False),
         Binding("right_square_bracket", "speed(1)", "faster", show=False),
-        Binding("f", "full", "full message"),
+        Binding("f", "follow", "follow", show=False),
         Binding("r", "repo", "repo filter"),
         Binding("slash", "search", "search"),
         Binding("t", "thread", "thread"),
+        Binding("T", "threads", "all threads"),
+        Binding("comma", "settings", "settings"),
         Binding("escape", "stop", "stop"),
         Binding("q", "quit_tui", "quit"),
     ]
@@ -102,22 +78,14 @@ class ParleyTUI(App):
         self.s = s
         self.http = http or httpx.AsyncClient(base_url=f"http://127.0.0.1:{s.port}", timeout=10)
         self.mpv = mpv or MPV(socket_path(s.home))
+        self.settings = ts.load(s.home)
+        self.reader = Reader(self)
         self.entries: list[dict] = []
         self.repo_filter: str | None = None
         self.query: str | None = None
         self.selected: dict | None = None
-        self.full = False
-        self.text = ""
-        self.timings: list[dict] = []
-        self.replaying = False       # a replay was asked for (the hold is ours)
-        self.replay_url = ""         # what the player will load for it
-        self.replay_started = False  # mpv is actually playing it (not a live line finishing first)
-        self.replay_key: tuple[str, bool] | None = None  # (entry id, full) of the replay
-        self.highlight: int | None = None
-        self._last_markup = ""
-        self._hold_at = 0.0
 
-    # --- layout --------------------------------------------------------------------
+    # --- layout ----------------------------------------------------------------------
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -125,10 +93,14 @@ class ParleyTUI(App):
             yield ListView(id="list")
             with Vertical(id="right"):
                 yield Input(placeholder="search spoken lines and messages, Enter to apply", id="search")
-                with VerticalScroll(id="transcript"):
-                    yield Static("Pick a line and press Enter.", id="words")
+                yield Static("", id="meta")
+                yield Doc(id="doc")
         yield Static("", id="bar")
         yield Footer()
+
+    @property
+    def doc(self) -> Doc:
+        return self.query_one("#doc", Doc)
 
     async def on_mount(self) -> None:
         self.refresh_history()
@@ -142,15 +114,15 @@ class ParleyTUI(App):
             if not self.mpv.connected:
                 await self.mpv.connect(timeout=3)
                 await self.mpv.observe("time-pos", "pause", "speed", "duration")
-            self.watch_end()
+            self.watch_mpv()
         except MPVError:
             self.notify("The player isn't running (parley start), so replay is unavailable.", severity="warning")
 
     @work(exclusive=True, group="events")  # one listener: a reconnect replaces the old one
-    async def watch_end(self) -> None:
-        """Follow mpv: mark the replay started when mpv loads *its* clip, and release the
-        hold when that clip ends. A live line that was already playing when Enter was
-        pressed finishes first; its end must not count as the replay's end."""
+    async def watch_mpv(self) -> None:
+        """Follow mpv for the reader: which of its clips started, and when it ended. A live line
+        that was already playing when a reading was asked for finishes first; its end must not
+        count as the reading's."""
         while self.mpv.connected:
             ev = await self.mpv.wait_event("start-file", "end-file")
             if ev.get("event") == "start-file":
@@ -158,12 +130,9 @@ class ParleyTUI(App):
                     path = str(await self.mpv.get("path") or "")
                 except MPVError:
                     path = ""
-                self.replay_started = bool(self.replaying and self.replay_url and path.endswith(self.replay_url))
-            elif self.replay_started and ev.get("reason") in ("eof", "stop", "error"):
-                self.replaying = self.replay_started = False
-                self.highlight = None
-                self.render_words()
-                await self._release()
+                await self.reader.on_start_file(path)
+            else:
+                await self.reader.on_end_file(ev.get("reason", ""))
 
     # --- data ----------------------------------------------------------------------
 
@@ -181,10 +150,9 @@ class ParleyTUI(App):
         except (httpx.HTTPError, ValueError):
             self.sub_title = "parleyd isn't answering (parley start)"
             return
-        title = f"{len(entries)} lines" + (f" in {self.repo_filter}" if self.repo_filter else "") + (
+        self.sub_title = f"{len(entries)} lines" + (f" in {self.repo_filter}" if self.repo_filter else "") + (
             f" matching '{self.query}'" if self.query else "")
-        self.sub_title = title
-        if [e["id"] for e in entries] == [e["id"] for e in self.entries]:
+        if [(e["id"], e.get("threads")) for e in entries] == [(e["id"], e.get("threads")) for e in self.entries]:
             return
         self.entries = entries
         lv = self.query_one("#list", ListView)
@@ -202,119 +170,116 @@ class ParleyTUI(App):
         if self.selected and self.selected["id"] == event.item.entry["id"]:
             return
         self.selected = event.item.entry
-        self.full = False
-        self.text, self.timings = self.selected["text"], []
-        self.highlight = None
-        self.render_words()
-        self.load_timings()
+        self.load_entry()
 
     @on(ListView.Selected, "#list")
     def _enter(self, event: ListView.Selected) -> None:
-        # The focused list takes Enter as its own "select", so replay from here.
-        self.action_play()
+        # The focused list takes Enter as its own "select", so play from here.
+        self.play_said()
 
-    @work(exclusive=True, group="timings")
-    async def load_timings(self) -> None:
-        if not self.selected:
+    @work(exclusive=True, group="entry")
+    async def load_entry(self) -> None:
+        entry = self.selected
+        if not entry:
             return
-        entry_id = self.selected["id"]
+        doc = self.doc
+        said = Block("said", "said", entry["text"])
+        if self.reader.doc is doc and self.reader.active:
+            await self.reader.stop()
+        await doc.set_blocks([said])
+        self.query_one("#meta", Static).update(
+            f"[dim]{escape(entry.get('repo') or 'parley')} · {when(entry['played_at'])} · {entry.get('kind', '')}"
+            f" · {entry.get('voice', '')}[/dim]")
         try:
-            if self.full:
-                r = await self.http.post(f"/history/{entry_id}/full", timeout=SYNTH_TIMEOUT_S)
-            else:
-                r = await self.http.get(f"/history/{entry_id}/timings")
-            r.raise_for_status()
-            data = r.json()
-        except (httpx.HTTPError, ValueError):
-            if self.full:
-                self.notify("Couldn't make the full message (is Kokoro running?)", severity="warning")
+            secs, tim = await self._fetch(entry["id"])
+        except (httpx.HTTPError, ValueError, KeyError):
             return
-        if self.selected and self.selected["id"] == entry_id:
-            self.text, self.timings = data.get("text", self.text), data.get("timings") or []
-            self.render_words()
+        if not self.selected or self.selected["id"] != entry["id"]:
+            return
+        said.timings, said.text = tim.get("timings") or [], tim.get("text", said.text)
+        blocks = [said] + [Block(f"s{s['n']}", "section", s["text"], s.get("title", ""), s["n"], said=s.get("said", ""))
+                           for s in secs]
+        await doc.set_blocks(blocks)
 
-    # --- rendering -----------------------------------------------------------------
+    async def _fetch(self, entry_id: str) -> tuple[list[dict], dict]:
+        r = await self.http.get(f"/history/{entry_id}/sections")
+        r.raise_for_status()
+        secs = r.json()["sections"]
+        try:
+            t = await self.http.get(f"/history/{entry_id}/timings", timeout=60)
+            tim = t.json() if t.status_code == 200 else {}
+        except httpx.HTTPError:
+            tim = {}
+        return secs, tim
 
-    def render_words(self) -> None:
-        label = "full message" if self.full else "spoken line"
-        markup = f"[dim]{label}[/dim]\n\n" + transcript_markup(self.timings, self.text, self.highlight)
-        if markup != self._last_markup:
-            self._last_markup = markup
-            self.query_one("#words", Static).update(markup)
+    # --- reading -------------------------------------------------------------------
+
+    def _voice_speed(self) -> float:
+        return float(self.settings["voice_speed"])
+
+    @work(exclusive=True, group="play")
+    async def play_said(self) -> None:
+        if self.selected:
+            await self.reader.start(self.doc, {"history_id": self.selected["id"], "parts": [{"kind": "said"}]}, ["said"])
+            self.doc.following = True
+
+    def action_read(self) -> None:
+        b = self.doc.current() if self.focused is self.doc else None
+        if b is None or b.kind == "said":
+            self.play_said()
+        elif b.kind == "section":
+            self.read_parts([b.key], [{"kind": "section", "n": b.n}])
+
+    @work(exclusive=True, group="play")
+    async def read_parts(self, targets: list[str], parts: list[dict]) -> None:
+        if self.selected:
+            await self.reader.start(self.doc, {"history_id": self.selected["id"], "parts": parts}, targets,
+                                    voice_speed=self._voice_speed())
+            self.doc.following = True
+
+    def action_read_all(self) -> None:
+        secs = [b for b in self.doc.blocks if b.kind == "section"]
+        if secs:
+            self.read_parts([b.key for b in secs], [{"kind": "section", "n": b.n} for b in secs])
+
+    @work(group="summary")
+    async def action_summary(self) -> None:
+        b = self.doc.current()
+        if b is None or b.kind != "section" or not self.selected:
+            return
+        try:
+            r = await self.http.post(f"/history/{self.selected['id']}/sections/{b.n}/summary", timeout=30)
+            r.raise_for_status()
+            b.said, b.show_said = r.json()["text"], True
+        except (httpx.HTTPError, ValueError, KeyError):
+            self.notify("Couldn't summarize that section", severity="warning")
+            return
+        self.doc.redraw(b.key)
+        self.read_parts([b.key], [{"kind": "section_summary", "n": b.n}])
 
     def tick(self) -> None:
         p = self.mpv.properties
-        pos, dur = p.get("time-pos"), p.get("duration")
-        if self.replaying and time.monotonic() - self._hold_at > HOLD_RENEW_S:
-            self.renew_hold()
-        if self.replay_started:
-            # Only the replay's own words follow it; another line may be shown meanwhile.
-            self.highlight = current_word(self.timings, pos) if self._showing_replay() else None
-            self.render_words()
+        pos = p.get("time-pos")
+        self.reader.tick(pos)
+        if not self.on_history():
+            return  # a thread screen draws its own bar
+        b = self.reader.playing_block()
         icon = "⏸" if p.get("pause") else "▶"
-        if self.replay_started:
-            state = f"{icon} {pos or 0:5.1f}s / {dur or 0:4.1f}s"
-        elif self.replaying:
+        if b is not None:
+            what = "spoken line" if b.kind == "said" else f"§{b.n}"
+            state = f"{icon} {what} {pos or 0:5.1f}s / {p.get('duration') or 0:4.1f}s"
+        elif self.reader.active:
             state = "waiting for the current line to finish…"
         else:
-            state = "live (Enter replays the selected line)"
-        self.query_one("#bar", Static).update(f"{state}    speed {float(p.get('speed') or 1):.2f}x    "
-                                              f"{'full message' if self.full else 'spoken line'}")
+            state = "live (Enter replays the selected line, a reads the full message)"
+        follow = "" if self.doc.following else "   following paused · f to follow"
+        self.query_one("#bar", Static).update(f"{state}    speed {float(self.settings['playback_speed']):.2f}x{follow}")
 
-    # --- playback ------------------------------------------------------------------
-
-    @work(group="hold")
-    async def renew_hold(self) -> None:
-        self._hold_at = time.monotonic()
-        try:
-            await self.http.post("/hold")
-        except httpx.HTTPError:
-            pass
-
-    async def _release(self) -> None:
-        try:
-            await self.http.post("/release")
-        except httpx.HTTPError:
-            pass
-
-    @work(exclusive=True, group="play")
-    async def action_play(self) -> None:
-        if not self.selected:
-            return
-        if not self.mpv.connected:
-            self.connect_mpv()
-            self.notify("Connecting to the player…")
-            return
-        # Fixed now: the selection may move while the requests below are in flight.
-        entry_id, full = self.selected["id"], self.full
-        if self.replay_started:
-            # Another replay is playing: end it now. Its end must not release the hold.
-            self.replay_started = False
-            try:
-                await self.mpv.command("stop")
-            except MPVError:
-                pass
-        # Set before asking: the player may load the clip before the reply arrives.
-        self.replaying, self.replay_started = True, False
-        self.replay_key = (entry_id, full)
-        self.replay_url = f"/history/{entry_id}/full/audio" if full else f"/history/{entry_id}/audio"
-        try:
-            await self.http.post("/hold")
-            self._hold_at = time.monotonic()
-            r = await self.http.post(f"/replay/{entry_id}", params={"full": str(full).lower()},
-                                     timeout=SYNTH_TIMEOUT_S)
-            r.raise_for_status()
-        except httpx.HTTPError:
-            self.replaying = self.replay_started = False
-            self.notify("Couldn't replay that line (is Kokoro running?)", severity="warning")
-            await self._release()
-            return
-        if not self.timings:
-            self.load_timings()
+    # --- playback control ------------------------------------------------------------
 
     async def _mpv(self, *cmd) -> None:
-        # Only the replay's own clip is ours to control, never a live line still finishing.
-        if not self.replay_started or not self.mpv.connected:
+        # Only the reading's own clip is ours to control, never a live line still finishing.
+        if not self.reader.started or not self.mpv.connected:
             return
         try:
             await self.mpv.command(*cmd)
@@ -322,35 +287,62 @@ class ParleyTUI(App):
             pass
 
     async def action_pause(self) -> None:
-        if self.replaying:
+        if self.reader.active:
             await self._mpv("cycle", "pause")
 
     async def action_seek(self, seconds: float) -> None:
         await self._mpv("seek", seconds, "relative")
 
-    def _showing_replay(self) -> bool:
-        """The transcript on screen is the clip being replayed (not another line picked since)."""
-        return bool(self.replaying and self.selected and (self.selected["id"], self.full) == self.replay_key)
-
-    async def action_seek_to(self, seconds: float) -> None:
-        if not self._showing_replay():
-            self.action_play()  # a worker: starts the line on screen; not awaitable
-            return
-        await self._mpv("seek", seconds, "absolute")
+    async def action_seek_to(self, seconds: float, key: str = "said") -> None:
+        playing = self.reader.playing_block()
+        if playing is not None and playing.key == key:
+            await self._mpv("seek", seconds, "absolute")
+        elif key == "said" and self.on_history():
+            self.play_said()  # a worker: starts the line on screen; not awaitable
 
     async def action_speed(self, step: int) -> None:
-        cur = float(self.mpv.properties.get("speed") or 1.0)
+        cur = float(self.settings["playback_speed"])
         i = min(range(len(SPEEDS)), key=lambda k: abs(SPEEDS[k] - cur))
         new = SPEEDS[max(0, min(len(SPEEDS) - 1, i + step))]
+        self.settings["playback_speed"] = new
+        ts.save(self.s.home, self.settings)  # remembered
         await self._mpv("set_property", "speed", new)  # never a live line's speed
 
-    async def action_full(self) -> None:
-        self.full = not self.full
-        self.timings, self.highlight = [], None
-        self.render_words()
-        self.load_timings()
-        if self.replaying:
-            self.action_play()
+    def action_follow(self) -> None:
+        self.doc.following = True
+        b = self.reader.playing_block()
+        if b is not None:
+            self.doc.scroll_to_block(b.key)
+
+    async def open_settings(self) -> None:
+        values = await self.push_screen_wait(SettingsModal(self.settings))
+        if values is not None:
+            self.settings = {**self.settings, **values}
+            ts.save(self.s.home, self.settings)
+            if self.reader.started:
+                await self._mpv("set_property", "speed", float(self.settings["playback_speed"]))
+
+    @work(group="settings")
+    async def action_settings(self) -> None:
+        await self.open_settings()
+
+    # --- list, search, threads -------------------------------------------------------
+
+    def on_history(self) -> bool:
+        """The history screen is showing (not a thread or a panel on top of it)."""
+        return len(self.screen_stack) == 1
+
+    def check_action(self, action: str, parameters: tuple) -> bool | None:
+        # History-only keys do nothing on a thread screen (which has its own for the rest).
+        if action in ("thread", "threads", "repo", "search", "read", "read_all", "summary", "cursor", "toggle_focus", "quit_tui"):
+            return self.on_history()
+        return True
+
+    def action_toggle_focus(self) -> None:
+        if self.focused is self.doc:
+            self.query_one("#list", ListView).focus()
+        else:
+            self.doc.focus()
 
     def action_repo(self) -> None:
         repos = sorted({e.get("repo") or "parley" for e in self.entries} | ({self.repo_filter} if self.repo_filter else set()))
@@ -372,8 +364,31 @@ class ParleyTUI(App):
         self.entries = []
         self.refresh_history()
 
-    def action_thread(self) -> None:
-        self.notify("Deep-dive threads arrive in M8.")
+    @work(group="thread")
+    async def action_thread(self) -> None:
+        entry = self.selected
+        if not entry:
+            return
+        await self.reader.stop()
+        try:  # asked fresh: the selected entry may predate a thread opened since
+            existing = (await self.http.get("/threads", params={"history_id": entry["id"]})).json()
+        except (httpx.HTTPError, ValueError):
+            existing = []
+        if existing:
+            options = [("new", "+ new thread")] + [
+                (t["id"], f"{when(t['created_at'])}  {escape((t.get('title') or '(no question yet)')[:60])}  [dim]{t.get('turns', 0)} turns[/dim]")
+                for t in existing]
+            pick = await self.push_screen_wait(PickerModal("threads on this line", options))
+            if pick is None:
+                return
+            if pick != "new":
+                await self.push_screen(ThreadScreen(thread_id=pick))
+                return
+        await self.push_screen(ThreadScreen(history=entry))
+
+    async def action_threads(self) -> None:
+        await self.reader.stop()
+        await self.push_screen(ThreadsScreen())
 
     async def action_stop(self) -> None:
         box = self.query_one("#search", Input)
@@ -381,17 +396,10 @@ class ParleyTUI(App):
             box.remove_class("open")
             self.query_one("#list", ListView).focus()
             return
-        if self.replaying:
-            await self._mpv("stop")
-            self.replaying = self.replay_started = False
-            self.highlight = None
-            self.render_words()
-            await self._release()
+        await self.reader.stop()
 
     async def action_quit_tui(self) -> None:
-        if self.replaying:
-            await self._mpv("stop")
-            await self._release()
+        await self.reader.stop()
         await self.mpv.close()
         await self.http.aclose()
         self.exit()

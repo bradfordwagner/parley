@@ -366,12 +366,17 @@ def cmd_say(args, s):
 # --- folders granted to threads --------------------------------------------------------------
 
 
-def apply_roots(s: Settings) -> None:
-    """Regenerate the mount override; recreate parleyd if it runs, so its mounts match the list."""
+def apply_roots(s: Settings, quiet: bool = False) -> bool:
+    """Regenerate the mount override; recreate parleyd if it runs in Compose, so its mounts match.
+
+    True if parleyd was recreated (a development parleyd reads ~/.parley/roots itself)."""
     roots.write_override(s.home)
     if docker_up() and containers().get("parleyd") == "running":
-        print("recreating parleyd so its read-only mounts match ...")
+        if not quiet:
+            print("recreating parleyd so its read-only mounts match ...")
         compose("up", "-d", "parleyd", quiet=True, check=False)
+        return True
+    return False
 
 
 def cmd_roots(args, s: Settings) -> None:

@@ -25,6 +25,14 @@ POLL_S = 25
 PLAY_TIMEOUT_S = 600  # a clip longer than this is treated as stuck
 
 
+def live_speed(home: Path) -> float:
+    """Speed for a live line: 1.0, or the TUI's playback speed when its settings ask for that."""
+    from . import tui_settings  # small and pure; no Textual import
+
+    v = tui_settings.load(home)
+    return float(v["playback_speed"]) if v["live_speed"] == "playback" else 1.0
+
+
 class Player:
     def __init__(self, s: Settings):
         self.s = s
@@ -73,8 +81,10 @@ class Player:
         try:
             self.mpv.drain_events()
             await self.mpv.set("pause", False)
-            if not url.startswith(f"{self.base}/history/"):
-                await self.mpv.set("speed", 1.0)  # live lines at normal speed; replays keep the TUI's
+            if not url.startswith((f"{self.base}/history/", f"{self.base}/clips/")):
+                # Live lines at normal speed, unless the TUI's settings say "same as playback";
+                # replays and thread clips keep the TUI's speed.
+                await self.mpv.set("speed", live_speed(self.s.home))
             await self.mpv.command("loadfile", url, "replace")
             await self.mpv.wait_event("start-file", timeout=15)
             while True:

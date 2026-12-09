@@ -206,6 +206,9 @@ class FakeModel:
     async def window(self, hint=None):
         return hint or 32_768
 
+    async def close(self):
+        pass
+
 
 async def run(engine, tid, text, settings=None, **kw):
     return [e async for e in engine.turn(tid, text, settings or TurnSettings(), **kw)]

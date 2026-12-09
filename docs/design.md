@@ -268,7 +268,7 @@ flowchart TD
 The model's context is built from fixed layers and stored with the thread. `c` opens a panel that lists each layer, its source and its size, and shows the exact text sent.
 
 1. The built-in parley thread prompt: read-only role, tool rules, cite `file:line`, write sections under headings.
-2. `~/.parley/thread.md`: your own rules for every thread (optional).
+2. `~/.parley/thread.md`: your own rules for every thread (optional). The TUI reads it on the host and sends it when a thread starts or is re-seeded, since parleyd only sees `~/.parley/data`.
 3. Global `~/.claude/CLAUDE.md`: **not loaded**. It sits in `~/.claude`, which is never mounted, and it is written for Claude Code rather than a small local model. An opt-in that mounts just that file read-only may come later.
 4. Project memory, as Claude Code loads it: `CLAUDE.md` and `CLAUDE.local.md` from the repo root down to the session's `cwd`. A nested `CLAUDE.md` below `cwd` is added the first time a tool reads in its folder. `@imports` resolve only inside granted folders.
 5. `<repo>/.parley/thread.md`: rules for one repo (optional; can be checked in).
@@ -278,7 +278,7 @@ Not carried over from the session: skills, hooks, MCP servers, plugins and auto-
 
 **Context window, detected not configured**
 
-At thread start parleyd asks the backend for its window, in order: the endpoint's model info (`max_input_tokens`, as AI gateways report it), then fields in `/v1/models` such as `context_length` or `max_model_len`. `mlx_lm.server` reports neither, so for a local model parleyd reads `max_position_embeddings` from the model's `config.json` and caps it by the memory tier (32k at 24–64 GB). The seed cap, the per-result tool cut and the point where old turns drop all scale from that number; the thread header shows it (`context 11.2k/32k`). Over the window, old tool results are dropped first (replaced by a note that the tool can be run again), then the oldest turns.
+At thread start parleyd asks the backend for its window, in order: the endpoint's model info (`max_input_tokens`, as AI gateways report it), then fields in `/v1/models` such as `context_length` or `max_model_len`. `mlx_lm.server` reports neither, and parleyd can't see `~/.parley/models` or the Mac's memory from its container, so for a local model the TUI sends a hint: `max_position_embeddings` from the model's `config.json` (`models.thread_window`), capped by memory (16k below 24 GB, 32k from 24 GB). The seed cap, the per-result tool cut and the point where old turns drop all scale from that number; the thread header shows it (`context 11.2k/32k`). Over the window, old tool results are dropped first (replaced by a note that the tool can be run again), then the oldest turns.
 
 **Read-only tools**
 
@@ -331,11 +331,11 @@ Thread tools may only read folders listed in `~/.parley/roots`, one per line. Th
 
 **Keys.** `Tab` moves focus between the text input and the parley section.
 
-- Input: `Enter` send, `Ctrl+R` regenerate the last reply (same context snapshot), `y` conclusion, `m` mute thread voice (and release the hold), `,` settings, `c` context, `R` re-seed, `Esc` close.
-- Parley section: `j`/`k` or `↓`/`↑` move between sections, tool steps and thinking; `h`/`←` fold a section to its one-line summary (or collapse a step), `l`/`→` unfold (or expand); `g`/`G` first or last turn; `s` speak a section's summary; `Enter` read the section; `a` read the whole reply; `d` dive in; `[`/`]` playback speed; `f` follow; `Space` pause.
+- Input: `Enter` send, `Ctrl+R` regenerate the last reply (same context snapshot), `Esc` close. Letters type, so the single-letter keys below work in the parley section only.
+- Parley section: `j`/`k` or `↓`/`↑` move between sections, tool steps and thinking; `h`/`←` fold a section to its one-line summary (or collapse a step), `l`/`→` unfold (or expand); `g`/`G` first or last turn; `s` speak a section's summary; `Enter` read the section (or open a step); `a` read the whole reply; `d` dive in; `y` conclusion; `m` mute thread voice (and release the hold); `c` context; `R` re-seed; `,` settings; `[`/`]` playback speed; `<`/`>` seek; `f` follow; `Space` pause; `i` back to the input.
 - **Dive in** (`d`) sends a follow-up in the same thread ("go deeper on §3", with the section quoted). Its reply has its own summary and sections.
 
-**Voice.** By default a reply's summary is spoken as soon as it is ready; `a` reads the rest. Live lines are held while a thread is open (the hold renews every 10 s and lapses 30 s after a crash). Thread clips play through the same replay path as history: the TUI asks parleyd for a clip, and the player loads it.
+**Voice.** By default a reply's summary is spoken as soon as it is ready; `a` reads the rest. Live lines are held while a thread is open (the hold renews every 10 s and lapses 30 s after a crash). Thread clips play through the same replay path as history: the TUI asks parleyd for clips (`POST /speak`), and the player loads them in order. A permission request is spoken with `POST /announce`, which plays ahead of live lines even while they are held.
 
 **Settings** (`,`, from history or a thread; saved in `~/.parley/settings.json` by the TUI and sent with each request, so parleyd needs no restart; `0` resets a row):
 
@@ -345,7 +345,7 @@ Thread tools may only read folders listed in `~/.parley/roots`, one per line. Th
 | Voice speed | 1.0× | Kokoro's own pace; new clips only |
 | Read replies aloud | summary first | off, summary only, summary first |
 | Follow the spoken word | on | |
-| Live lines speed | normal (1.0×) | normal, same as playback |
+| Live lines speed | normal (1.0×) | normal, same as playback (the player reads this file before each live line) |
 | Hold live lines in threads | on | |
 | Tool steps per turn | 8 | 1 to 32 |
 | Show thinking | live | live, collapsed, hidden |
@@ -358,13 +358,16 @@ Thread tools may only read folders listed in `~/.parley/roots`, one per line. Th
 
 | Endpoint | Returns |
 | --- | --- |
-| `POST /threads` | New thread from a `history_id` or a repo; returns its id and context summary, or a permission request |
+| `POST /threads` | New thread from a `history_id`, or a `cwd` for a blank repo thread; takes `user_rules` (thread.md) and `window_hint`; returns the thread, its context layers, and `permission` when the session's folder isn't granted |
 | `GET /threads?repo=&history_id=&q=` | Past threads, newest first |
 | `GET /threads/{id}` | One thread with every turn, for resuming |
 | `POST /threads/{id}/messages` | Streams the turn as NDJSON events: `thinking`, `tool_call`, `tool_result`, `permission`, `text`, `summary`, `done`, `error`. Takes the settings (step cap, budgets) in the body |
-| `POST /threads/{id}/permission` | Answers a pending request: `repo`, `parent`, `once`, `never` |
-| `POST /threads/{id}/sections/{turn}/{n}/summary` | One-line summary of a section (cached) |
-| `POST /threads/{id}/speak` | Queues a clip of a turn's summary, one section or the whole reply, with word timings; holds the live queue |
+| `POST /threads/{id}/permission` | Answers a pending mid-turn request: `granted` (the TUI granted it and no restart was needed), `once` or `never`. Granting writes `~/.parley/roots` on the host; when that recreates parleyd, the TUI asks the turn again instead |
+| `GET /threads/{id}/turns/{turn}/sections`, `GET /history/{id}/sections` | A reply's or a message's sections, with any section summaries made so far |
+| `POST /threads/{id}/turns/{turn}/sections/{n}/summary`, `POST /history/{id}/sections/{n}/summary` | One-line summary of a section (cached) |
+| `POST /speak` | Queues clips for a history entry or a thread reply, in order: the spoken line, whole sections or section summaries (optional `voice_speed`). Holds the live queue; the first clip is made before it returns, the rest behind it, and a release stops them. Clips are served from `/clips/{key}` with `/clips/{key}/timings` |
+| `POST /announce` | Speaks one line ahead of live lines (permission requests) |
+| `DELETE /threads/{id}` | Deletes a thread |
 | `POST /threads/{id}/reseed` | Adds a fresh git and transcript snapshot as a turn |
 | `GET /threads/{id}/context` | Every context layer with its source, size and text |
 | `POST /threads/{id}/conclusion` | Draft hand-off note for the clipboard |
@@ -471,7 +474,10 @@ parley/
     history.py               # SQLite history + timings
     threads.py               # context layers, tool loop, thread store, permission requests
     sections.py              # split a reply or message into sections; section summaries
-    tui.py                   # Textual replay + thread UI
+    tui.py                   # Textual app: history list and the parley pane
+    tui_doc.py               # the parley pane (blocks, gutter, vim keys) and the reader that follows speech
+    tui_thread.py            # thread screen, all-threads screen, permission/settings/context/conclusion panels
+    tui_settings.py          # ~/.parley/settings.json
     player.py                # parley player: /next loop, one long-lived mpv, say fallback
     mpv.py                   # asyncio client for mpv's JSON IPC (player and TUI)
     cli.py                   # the parley command: models|bench, start|stop|restart|status|mute|unmute|say|flush, tui, roots

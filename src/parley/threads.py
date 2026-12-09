@@ -917,6 +917,7 @@ class Engine:
                                 output = "refused: folder not granted"
                     self.store.add(thread_id, Turn(0, "tool", output, tool_call_id=call["id"], name=name))
                     yield Event("tool_result", {"id": call["id"], "name": name, "tokens": tokens(output),
+                                                "result": output[:2000],
                                                 "seconds": round(time.monotonic() - t0, 2),
                                                 "refused": output.startswith("refused")})
                 if steps >= settings.tool_steps:
