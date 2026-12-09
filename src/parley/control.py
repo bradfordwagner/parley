@@ -252,7 +252,10 @@ REQUIRED = ("models", "kokoro", "mlx")  # under ~/.parley
 
 def du(path: Path) -> int:
     """Bytes under `path`. Symlinks are not followed, so a Hugging Face snapshot (symlinks
-    into the blob store) is counted once."""
+    into the blob store) is counted once. A top-level link to a folder (models moved to
+    another disk) is followed."""
+    if path.is_symlink() and path.is_dir():
+        path = path.resolve()
     if path.is_symlink() or path.is_file():
         try:
             return path.lstat().st_size
@@ -270,10 +273,17 @@ def du(path: Path) -> int:
 
 def human(n: float) -> str:
     for unit in ("B", "KB", "MB"):
-        if n < 1024:
+        if round(n, 1) < 1024:
             return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
         n /= 1024
     return f"{n:.1f} GB"
+
+
+def _mtime(p: Path) -> float | None:
+    try:
+        return p.stat().st_mtime
+    except OSError:  # pruned or failed clip, removed since the glob
+        return None
 
 
 def _plural(n: int, word: str) -> str:
@@ -283,7 +293,7 @@ def _plural(n: int, word: str) -> str:
 def storage(s: Settings) -> list[tuple[str, int, str]]:
     """(name, bytes, detail): what could be deleted, then one row for what is required."""
     mp3s = list(s.audio.glob("*.mp3")) if s.audio.is_dir() else []
-    oldest = min((p.stat().st_mtime for p in mp3s), default=None)
+    oldest = min((m for m in map(_mtime, mp3s) if m is not None), default=None)
     since = f", oldest {time.strftime('%Y-%m-%d', time.localtime(oldest))}" if oldest else ""
     db = sum(du(s.data / f"history.db{x}") for x in ("", "-wal", "-shm", "-journal"))
     logs = s.home / "logs"
