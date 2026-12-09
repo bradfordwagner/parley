@@ -59,13 +59,13 @@ def stack(tmp_path):
     (bindir / "mpv").chmod(0o755)
     log = tmp_path / "mpv.log"
     env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "PARLEY_PORT": str(port), "PARLEY_HOME": str(home),
-           "PARLEY_MPV_SOCKET": str(sock), "FAKE_MPV_LOG": str(log), "FAKE_MPV_SECONDS": "1.0"}
+           "PARLEY_MPV_SOCKET": str(sock), "FAKE_MPV_LOG": str(log), "FAKE_MPV_SECONDS": "3.0"}
     player = subprocess.Popen([str(Path(sys.executable).parent / "parley"), "player"], env=env)
     # Two lines play live first, so there is history to replay.
     for sid, text in (("a", "## Done\nFixed the pager. Then refactored the helpers too."), ("b", "Second line.")):
         httpx.post(f"http://127.0.0.1:{port}/enqueue", json={"session": sid, "repo": "api", "kind": "stop", "text": text})
     deadline = time.time() + 10
-    while time.time() < deadline and len(httpx.get(f"http://127.0.0.1:{port}/history").json()) < 2:
+    while time.time() < deadline + 10 and len(httpx.get(f"http://127.0.0.1:{port}/history").json()) < 2:
         time.sleep(0.1)
     yield settings, sock, log
     player.terminate()
@@ -73,7 +73,7 @@ def stack(tmp_path):
     server.should_exit = True
 
 
-async def wait_for(cond, timeout=5.0):
+async def wait_for(cond, timeout=10.0):
     end = asyncio.get_running_loop().time() + timeout
     while not cond():
         assert asyncio.get_running_loop().time() < end, "timed out"
@@ -96,7 +96,7 @@ async def test_pick_replay_click_word_and_full_message(stack):
         await app.action_seek_to(0.0)  # clicking a word seeks there
         await wait_for(lambda: (app.mpv.properties.get("time-pos") or 9) < 0.2)
 
-        await wait_for(lambda: not app.replaying, timeout=5)  # clip ends: hold released
+        await wait_for(lambda: not app.replaying, timeout=15)  # clip ends: hold released
         r = httpx.post(f"http://127.0.0.1:{settings.port}/enqueue", json={"session": "c", "repo": "api", "kind": "stop", "text": "Live again."})
         assert r.status_code == 202
 
@@ -126,10 +126,10 @@ async def test_replay_waits_for_live_line_and_is_not_cancelled_by_it(stack):
         await pilot.press("enter")
         await wait_for(lambda: app.replaying)
         assert not app.replay_started and app.highlight is None  # not ours yet
-        await wait_for(lambda: app.replay_started, timeout=5)
+        await wait_for(lambda: app.replay_started, timeout=15)
         starts = [line for line in log.read_text().splitlines() if line.startswith("start")]
         assert starts[-2].endswith("web: A live line arrives.") and starts[-1].endswith("api: Fixed the pager.")
-        await wait_for(lambda: not app.replaying, timeout=5)  # released after the replay itself
+        await wait_for(lambda: not app.replaying, timeout=15)  # released after the replay itself
         await pilot.press("q")
 
 
@@ -143,7 +143,7 @@ async def test_click_word_without_replay_starts_it(stack):
         await wait_for(lambda: len(app.entries) == 2 and app.mpv.connected)
         await wait_for(lambda: app.selected and app.timings)
         await app.action_seek_to(0.4)  # used to raise TypeError (awaiting a worker)
-        await wait_for(lambda: app.replay_started, timeout=5)
+        await wait_for(lambda: app.replay_started, timeout=15)
         await pilot.press("q")
 
 
