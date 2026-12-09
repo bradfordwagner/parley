@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+
 import pytest
 
 from parley import control
@@ -51,6 +53,7 @@ class Fake:
         elif args[0] == "stop":
             self.containers = {"parleyd": "exited", "forwarder": "exited"}
             self.healthy.discard("daemon")
+        return subprocess.CompletedProcess(["docker", "compose", *args], 0, "", "")
 
 
 def install(s, *names):
@@ -222,3 +225,15 @@ def test_roots_add_writes_mounts_and_recreates_parleyd(s, monkeypatch, tmp_path,
         control.cmd_roots(type("A", (), {"action": "add", "folder": str(tmp_path)})(), s)
     control.cmd_roots(type("A", (), {"action": "rm", "folder": str(home / "src" / "api")})(), s)
     assert "src/api" not in control.roots.override_path(s.home).read_text()
+
+
+def test_roots_add_says_so_when_parleyd_could_not_be_recreated(s, monkeypatch, tmp_path):
+    home = tmp_path / "hosthome"
+    (home / "src" / "api").mkdir(parents=True)
+    monkeypatch.setenv("PARLEY_HOST_HOME", str(home))
+    Fake(monkeypatch, containers={"parleyd": "running"})
+    monkeypatch.setattr(control, "compose", lambda *a, **kw: subprocess.CompletedProcess(a, 1, "", "port in use"))
+    with pytest.raises(RuntimeError, match="port in use"):
+        control.apply_roots(s, quiet=True)
+    with pytest.raises(SystemExit, match="port in use"):
+        control.cmd_roots(type("A", (), {"action": "add", "folder": str(home / "src" / "api")})(), s)

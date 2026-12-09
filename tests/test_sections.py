@@ -93,6 +93,39 @@ def test_release_stops_a_reading_being_queued(tmp_path):
     asyncio.run(go())
 
 
+def test_a_new_reading_replaces_the_one_before(tmp_path):
+    app = app_with_entry(tmp_path)
+    d = app.state.daemon
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+            d.replay("announce", "/clips/t-announce-x", "parley is requesting permission")
+            await c.post("/speak", json={"history_id": "h1", "parts": [{"kind": "section", "n": n} for n in (1, 2, 3)]})
+            r = (await c.post("/speak", json={"history_id": "h1", "parts": [{"kind": "section", "n": 2}]})).json()
+            await asyncio.gather(*d.background)
+            assert [x["audio_url"] for x in d.replays] == ["/clips/t-announce-x", r["clips"][0]["audio_url"]]
+
+    asyncio.run(go())
+
+
+def test_release_while_the_first_clip_is_made_queues_nothing(tmp_path):
+    app = app_with_entry(tmp_path)
+    d = app.state.daemon
+    made = d._synthesize
+
+    async def esc_meanwhile(*args, **kw):
+        d.release()  # Esc pressed while Kokoro works
+        return await made(*args, **kw)
+
+    d._synthesize = esc_meanwhile
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+            r = (await c.post("/speak", json={"history_id": "h1", "parts": [{"kind": "section", "n": 1}]})).json()
+            assert r["clips"] == [] and d.replays == []
+
+    asyncio.run(go())
+
 def test_thread_clips_and_section_clips_are_pruned(tmp_path):
     import os
     import time

@@ -144,6 +144,28 @@ def test_tool_results_are_cut_to_a_share_of_the_window(world):
     assert "cut at 500 tokens" in out and len(out) < 2_500
 
 
+def test_read_file_line_range_reaches_past_the_first_screenful(world):
+    (world["repo"] / "long.txt").write_text("".join(f"{'x' * 90} row {i}\n" for i in range(1, 5001)))
+    out = tools(world).run("read_file", {"path": "long.txt", "start": 4990, "end": 4991})
+    assert "4990\t" in out and "row 4991" in out and "of 5000" in out
+
+
+def test_git_options_that_read_outside_the_repo_are_refused(world):
+    t = tools(world)
+    for args in (["--no-index", "/etc/hosts", "/dev/null"], ["--outp=/tmp/x"], ["--no-inde"]):
+        assert t.run("git", {"cmd": "diff", "args": args}).startswith("refused: option"), args
+    assert t.run("git", {"cmd": "blame", "args": ["--contents=/etc/hosts", "pkg/retry.py"]}).startswith("refused: option")
+    assert "retry wrapper" in t.run("git", {"cmd": "log", "args": ["--oneline", "-1"]})
+
+
+def test_unseen_folder_asks_instead_of_refusing(world):
+    # In Compose an ungranted folder isn't mounted, so parleyd can't see it; it must still ask.
+    missing = world["home"] / "src" / "unmounted" / "app.py"
+    with pytest.raises(PermissionNeeded) as e:
+        tools(world).run("read_file", {"path": str(missing)})
+    assert e.value.folder == missing.parent
+
+
 # --- rendering and the store --------------------------------------------------------------------
 
 
@@ -431,6 +453,35 @@ def test_new_thread_on_an_ungranted_session_folder_asks(tmp_path, world):
     asyncio.run(go())
 
 
+def test_new_thread_asks_for_a_session_folder_parleyd_cannot_see(tmp_path, world):
+    app = thread_app(tmp_path, world, FakeModel())
+    unseen = world["home"] / "src" / "unmounted"
+    app.state.daemon.history.record(id="h3", repo="unmounted", session="s3", kind="stop", via="model", voice="kokoro",
+                                    text="x.", original="x", audio=None, cwd=str(unseen), transcript_path="")
+
+    async def go():
+        async with http(app) as c:
+            t = (await c.post("/threads", json={"history_id": "h3"})).json()
+            assert t["permission"]["folder"] == str(unseen)
+
+    asyncio.run(go())
+
+
+def test_regenerated_reply_gets_new_clips(tmp_path, world):
+    app = thread_app(tmp_path, world, FakeModel([{"content": "First answer."}], [{"content": "Second answer."}]))
+
+    async def go():
+        async with http(app) as c:
+            t = (await c.post("/threads", json={"history_id": "h1"})).json()
+            ev = [json.loads(x) for x in (await c.post(f"/threads/{t['id']}/messages", json={"text": "q"})).text.splitlines()]
+            one = (await c.post("/speak", json={"thread_id": t["id"], "turn": ev[-1]["turn"], "parts": [{"kind": "said"}]})).json()
+            ev2 = [json.loads(x) for x in (await c.post(f"/threads/{t['id']}/messages", json={"regenerate": True})).text.splitlines()]
+            assert ev2[-1]["turn"] == ev[-1]["turn"]  # the same turn number
+            two = (await c.post("/speak", json={"thread_id": t["id"], "turn": ev2[-1]["turn"], "parts": [{"kind": "said"}]})).json()
+            assert one["clips"][0]["key"] != two["clips"][0]["key"]
+
+    asyncio.run(go())
+
 def test_threads_off_is_409(tmp_path, world):
     app = thread_app(tmp_path, world, FakeModel(), thread_model="off")
 
@@ -467,7 +518,8 @@ def test_thread_reply_sections_summaries_and_speak(tmp_path, world):
             said2 = (await c.post(f"/threads/{t['id']}/turns/{turn}/sections/2/summary")).json()["text"]
             assert (await c.get(f"/threads/{t['id']}/turns/{turn}/sections")).json()["sections"][1]["said"] == said2
             r = (await c.post("/speak", json={"thread_id": t["id"], "turn": turn, "parts": [{"kind": "said"}, {"kind": "section_summary", "n": 2}]})).json()
-            assert r["clips"][0]["key"] == f"t-{t['id']}-{turn}-said" and r["clips"][1]["key"].endswith("-ss2")
+            assert r["clips"][0]["key"].startswith(f"t-{t['id']}-{turn}-") and r["clips"][0]["key"].endswith("-said")
+            assert r["clips"][1]["key"].endswith("-ss2")
             assert (await c.get(f"/threads/{t['id']}/turns/1/sections")).status_code == 404  # a user turn
 
     asyncio.run(go())

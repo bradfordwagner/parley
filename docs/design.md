@@ -297,7 +297,7 @@ Thread tools may only read folders listed in `~/.parley/roots`, one per line. Th
 
 - **When a request is made:** opening a thread whose session ran in a folder that isn't granted, or a tool call that reaches into one mid-turn (the tool loop waits).
 - **How it is made:** loudly. A spoken line, always with the same opening ("parley is requesting permission to read the notes folder"), queued ahead of live lines like a `notify`; a red PERMISSION REQUEST box in the TUI; a "permission needed" badge in the header. Other keys do nothing until you answer.
-- **Choices:** `y` grant the git repo (recommended), `p` grant its parent folder, `o` this thread only without repo tools (mid-turn: deny this one call), `n` deny and never ask for that folder.
+- **Choices:** `y` grant the git repo (recommended), `p` grant its parent folder, `o` this thread only without repo tools (mid-turn: deny this one call), `n` deny and never ask for that folder. parleyd in Compose can't see a folder that isn't granted (it isn't mounted), so it asks without checking the folder exists; the TUI checks it and finds the git repo around it on the host before granting.
 - **Applying a grant:** each granted folder is mounted read-only into parleyd, and Docker adds mounts only when a container is recreated. A grant rewrites `~/.parley/compose.override.yaml` and recreates parleyd (about 5 s; queued jobs survive in the spool). The mount is the hard boundary; the code check below is the second one.
 
 **Model and memory**
@@ -365,7 +365,7 @@ Thread tools may only read folders listed in `~/.parley/roots`, one per line. Th
 | `POST /threads/{id}/permission` | Answers a pending mid-turn request: `granted` (the TUI granted it and no restart was needed), `once` or `never`. Granting writes `~/.parley/roots` on the host; when that recreates parleyd, the TUI asks the turn again instead |
 | `GET /threads/{id}/turns/{turn}/sections`, `GET /history/{id}/sections` | A reply's or a message's sections, with any section summaries made so far |
 | `POST /threads/{id}/turns/{turn}/sections/{n}/summary`, `POST /history/{id}/sections/{n}/summary` | One-line summary of a section (cached) |
-| `POST /speak` | Queues clips for a history entry or a thread reply, in order: the spoken line, whole sections or section summaries (optional `voice_speed`). Holds the live queue; the first clip is made before it returns, the rest behind it, and a release stops them. Clips are served from `/clips/{key}` with `/clips/{key}/timings` |
+| `POST /speak` | Queues clips for a history entry or a thread reply, in order: the spoken line, whole sections or section summaries (optional `voice_speed`). Holds the live queue; the first clip is made before it returns, the rest behind it, and a release (or a new `/speak`, which replaces the reading) stops them. Clips are served from `/clips/{key}` with `/clips/{key}/timings` |
 | `POST /announce` | Speaks one line ahead of live lines (permission requests) |
 | `DELETE /threads/{id}` | Deletes a thread |
 | `POST /threads/{id}/reseed` | Adds a fresh git and transcript snapshot as a turn |

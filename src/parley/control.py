@@ -374,7 +374,10 @@ def apply_roots(s: Settings, quiet: bool = False) -> bool:
     if docker_up() and containers().get("parleyd") == "running":
         if not quiet:
             print("recreating parleyd so its read-only mounts match ...")
-        compose("up", "-d", "parleyd", quiet=True, check=False)
+        r = compose("up", "-d", "parleyd", quiet=True, check=False)
+        if r.returncode != 0:
+            # The old container (and its old mounts) is still running: say so, don't report a remount.
+            raise RuntimeError(f"docker compose up failed: {(r.stderr or r.stdout or '').strip()[:300]}")
         return True
     return False
 
@@ -405,4 +408,7 @@ def cmd_roots(args, s: Settings) -> None:
         if not roots.remove(s.home, folder):
             sys.exit(f"parley roots rm: {folder} is not in {roots.path(s.home)}")
         print(f"revoked: {folder}")
-    apply_roots(s)
+    try:
+        apply_roots(s)
+    except RuntimeError as exc:
+        sys.exit(f"parley roots: {exc}")

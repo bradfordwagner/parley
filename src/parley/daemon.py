@@ -715,9 +715,11 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         """The folder to ask about when a thread's session folder isn't granted (None if granted or not grantable)."""
         if not cwd or roots.inside(cwd, granted) is not None:
             return None
+        # In Compose an ungranted folder isn't mounted, so it can't be seen here: don't require
+        # it to exist (the TUI checks it, and finds the git repo, on the host before granting).
         folder = roots.repo_root(cwd) or Path(os.path.realpath(cwd))
         try:
-            roots.validate(folder)
+            roots.validate(folder, must_exist=False)
         except roots.RootError:
             return None
         return {"folder": str(folder), "name": folder.name, "parent": str(folder.parent),
@@ -904,7 +906,10 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
             ids = (entry.id,)
         elif body.thread_id:
             t = _reply_or_404(body.thread_id, body.turn)
-            prefix, said, text = f"t-{body.thread_id}-{body.turn}", t.meta.get("said", ""), t.content
+            # Regenerate reuses turn numbers, so the key carries the reply's hash: a new answer
+            # never plays the old answer's cached clips.
+            digest = hashlib.sha1(t.content.encode()).hexdigest()[:8]
+            prefix, said, text = f"t-{body.thread_id}-{body.turn}-{digest}", t.meta.get("said", ""), t.content
             section_summary = thread_section_summary
             ids = (body.thread_id, body.turn)
         else:
@@ -932,6 +937,10 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
                 return sec.spoken
             return (await section_summary(*ids, part.n))["text"]
 
+        # A new reading replaces the one before: its clips still being made are not queued,
+        # and those already queued are dropped (a permission announcement stays).
+        daemon.speak_gen += 1
+        daemon.replays[:] = [r for r in daemon.replays if r["history_id"] == "announce"]
         gen = daemon.speak_gen
         daemon.hold()
 
@@ -953,6 +962,8 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         first = await make(*plan[0])
         if first is None:
             raise HTTPException(503, "Kokoro is unavailable, or there is nothing to say")
+        if daemon.speak_gen != gen:
+            return {"clips": []}  # released (Esc) or replaced while the first clip was being made
         daemon.replay(body.history_id or f"thread-{body.thread_id}", first["audio_url"], first["text"])
 
         async def rest() -> None:

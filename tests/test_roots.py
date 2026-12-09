@@ -36,6 +36,22 @@ def test_home_and_sensitive_folders_are_rejected(home, rel):
         roots.validate(home / rel if rel else home, home)
 
 
+def test_sensitive_folders_are_rejected_in_any_case(home):
+    # macOS folders are case-insensitive: ~/LIBRARY is ~/Library, and realpath keeps the case typed.
+    for name in ("LIBRARY", ".SSH"):
+        (home / name).mkdir(exist_ok=True)
+        with pytest.raises(roots.RootError, match="never read"):
+            roots.validate(home / name, home)
+
+
+def test_asking_does_not_need_the_folder_to_exist(home):
+    unseen = home / "src" / "unmounted"
+    with pytest.raises(roots.RootError):
+        roots.validate(unseen, home)
+    assert roots.validate(unseen, home, must_exist=False) == unseen.resolve()
+    with pytest.raises(roots.RootError):
+        roots.validate(home / ".ssh" / "x", home, must_exist=False)
+
 def test_outside_home_missing_file_and_relative_are_rejected(home, tmp_path):
     (tmp_path / "elsewhere").mkdir()
     (home / "notes.txt").write_text("x")

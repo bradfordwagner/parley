@@ -44,6 +44,7 @@ SEED_SHARE = 0.5          # the whole seed is capped at half the window
 TRANSCRIPT_TURNS = 12
 GIT_TIMEOUT_S = 10
 GREP_MAX_LINES = 200
+READ_MAX_BYTES = 8_000_000  # read_file looks this far into a file for a line range
 CONNECT_TIMEOUT_S = 2.0
 
 PROMPT = """You are parley's deep-dive assistant. The developer heard a short spoken summary of a \
@@ -90,7 +91,20 @@ TOOLS = [
 
 GIT_ALLOWED = {"log", "diff", "show", "blame"}
 # Options that write files or run programs, even in a read-only subcommand.
-_GIT_BLOCKED = re.compile(r"^(--output|--ext-diff|--textconv|-c$|--config|--exec|--upload-pack|--open-files-in-pager|-O)")
+# --no-index (diff) and --contents / --ignore-revs-file (blame) read files outside the repo.
+_GIT_BLOCKED_LONG = ("--output", "--ext-diff", "--textconv", "--config", "--exec", "--upload-pack",
+                     "--open-files-in-pager", "--no-index", "--contents", "--ignore-revs-file")
+_GIT_BLOCKED = re.compile(r"^(" + "|".join(_GIT_BLOCKED_LONG) + r"|-c$|-O)")
+
+
+def _git_arg_blocked(arg: str) -> bool:
+    """A blocked option, also when abbreviated: git accepts unique prefixes such as --outp=x."""
+    if _GIT_BLOCKED.match(arg):
+        return True
+    if arg.startswith("--") and len(arg) > 3:
+        name = arg.split("=", 1)[0]
+        return any(b.startswith(name) for b in _GIT_BLOCKED_LONG)
+    return False
 
 
 def tokens(text: str) -> int:
@@ -313,10 +327,15 @@ class Tools:
         if real is not None:
             return real
         # Outside every granted folder: ask, if it is something that could be granted.
+        # In Compose an ungranted folder isn't mounted, so it may not exist here: ask anyway
+        # (the TUI checks it, and finds the git repo, on the host before granting).
         target = Path(os.path.realpath(p))
-        folder = roots.repo_root(target if target.is_dir() else target.parent) or (target if target.is_dir() else target.parent)
+        base = target if target.is_dir() else target.parent
+        if not target.exists() and base == roots.host_home():
+            base = target  # an unseen ~/notes is more likely a folder than a file in $HOME
+        folder = roots.repo_root(base) or base
         try:
-            roots.validate(folder)
+            roots.validate(folder, must_exist=False)
         except roots.RootError as exc:
             raise ValueError(f"refused: {exc}") from None
         raise PermissionNeeded(folder, raw)
@@ -361,14 +380,19 @@ class Tools:
         if real.is_dir():
             names = sorted(p.name + ("/" if p.is_dir() else "") for p in real.iterdir())[:300]
             return f"{real} is a folder:\n" + "\n".join(names)
-        data = real.read_bytes()[: self.max_tokens * CHARS_PER_TOKEN * 4]
+        # Read far enough that a line range can reach past the first screenful; only the
+        # range asked for is returned, and that is cut to the tool share below.
+        with open(real, "rb") as fh:
+            data = fh.read(READ_MAX_BYTES + 1)
         if b"\x00" in data[:4096]:
             return f"refused: {real} looks binary"
-        lines = data.decode(errors="replace").splitlines()
+        more = len(data) > READ_MAX_BYTES
+        lines = data[:READ_MAX_BYTES].decode(errors="replace").splitlines()
         a = max(1, int(start or 1))
         b = min(len(lines), int(end or len(lines)))
         body = "\n".join(f"{i}\t{lines[i - 1]}" for i in range(a, b + 1))
-        return cut(f"{real} lines {a}-{b} of {len(lines)}\n{body}", self.max_tokens, "; ask for a line range") + self._memory_note(real)
+        total = f"{len(lines)}+ (the rest is past {READ_MAX_BYTES // 1_000_000} MB)" if more else str(len(lines))
+        return cut(f"{real} lines {a}-{b} of {total}\n{body}", self.max_tokens, "; ask for a line range") + self._memory_note(real)
 
     def grep(self, pattern: str, glob=None) -> str:
         if self.root is None:
@@ -401,7 +425,7 @@ class Tools:
         if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
             return "refused: args must be a list of strings"
         for a in args:
-            if _GIT_BLOCKED.match(a) or "\n" in a:
+            if _git_arg_blocked(a) or "\n" in a:
                 return f"refused: option {a!r} is not allowed"
         safety = ["--no-ext-diff", "--no-textconv"] if cmd in ("log", "diff", "show") else ["--no-textconv"]
         return cut(git_text(self.root, cmd, "--no-color", *safety, *args) or "(no output)", self.max_tokens)

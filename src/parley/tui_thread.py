@@ -50,6 +50,21 @@ def short(text: str, n: int = 60) -> str:
 # --- modals -----------------------------------------------------------------------------------
 
 
+def grant_folder(ask: dict, answer: str) -> str:
+    """The folder a permission answer grants: the git repo around the asked folder ("repo"),
+    or that repo's parent ("parent"). Worked out here, on the host: parleyd in Compose can't
+    see an ungranted folder, so it can't find its .git."""
+    base = Path(ask["folder"])
+    top = roots.repo_root(base)
+    if top is not None and top != base:
+        try:
+            roots.validate(top)
+            base = top
+        except roots.RootError:
+            pass  # e.g. a dotfiles repo at $HOME: keep the folder that was asked for
+    return str(base if answer == "repo" else base.parent)
+
+
 class SettingsModal(ModalScreen[dict | None]):
     BINDINGS = [
         Binding("j,down", "move(1)", show=False), Binding("k,up", "move(-1)", show=False),
@@ -461,8 +476,9 @@ class ThreadScreen(Screen):
             ask = t.get("permission")
             if ask and ask["folder"] not in self.app.settings["never_ask"]:
                 answer = await self.ask_permission(ask, mid_turn=False)
-                if answer in ("repo", "parent") and await self.grant(ask, answer):
-                    # The new folder is mounted now: start the thread again so its context has the repo.
+                if answer in ("repo", "parent") and await self.grant(ask, answer) is not None:
+                    # The new folder is readable now (remounted, or read directly by a development
+                    # parleyd): start the thread again so its context has the repo.
                     await self.app.http.delete(f"/threads/{t['id']}")
                     self.thread_id = None
                     t = await self._create()
@@ -720,7 +736,7 @@ class ThreadScreen(Screen):
                 self.draw_top()
                 self.send(None, regenerate=True)
                 return
-            reply = "granted"
+            reply = "once" if restarted is None else "granted"  # None: the grant failed
         else:
             reply = "never" if answer == "never" else "once"
         try:
@@ -743,14 +759,15 @@ class ThreadScreen(Screen):
             ts.save(self.app.s.home, self.app.settings)
         return answer or "once"
 
-    async def grant(self, ask: dict, answer: str) -> bool:
-        """Add the folder to ~/.parley/roots and remount. True if parleyd was restarted."""
-        folder = ask["folder"] if answer == "repo" else ask.get("parent") or str(Path(ask["folder"]).parent)
+    async def grant(self, ask: dict, answer: str) -> bool | None:
+        """Add the folder to ~/.parley/roots and remount. True if parleyd was restarted, False if
+        granted without a restart (a development parleyd), None if nothing was granted."""
+        folder = grant_folder(ask, answer)
         try:
             roots.add(self.app.s.home, folder)
         except roots.RootError as exc:
             self.app.notify(str(exc), severity="error")
-            return False
+            return None
         self.restarting = True
         self.draw_top()
         try:

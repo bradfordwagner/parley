@@ -30,8 +30,19 @@ def host_home() -> Path:
     return Path(os.environ.get("PARLEY_HOST_HOME") or Path.home()).resolve()
 
 
-def validate(folder: str | Path, home: Path | None = None) -> Path:
-    """The folder's real path if it may be granted, else RootError."""
+def _within(child: Path, parent: Path) -> bool:
+    """`child` is `parent` or inside it, ignoring case: macOS folders are case-insensitive,
+    so ~/LIBRARY is ~/Library and realpath does not fix the case."""
+    c, p = str(child).casefold(), str(parent).casefold().rstrip("/")
+    return c == p or c.startswith(p + "/")
+
+
+def validate(folder: str | Path, home: Path | None = None, must_exist: bool = True) -> Path:
+    """The folder's real path if it may be granted, else RootError.
+
+    `must_exist=False` is for parleyd in Compose deciding what to *ask* for: a folder that
+    isn't granted isn't mounted there, so it can't be seen. Granting (on the host) always
+    checks that it exists."""
     home = (home or host_home()).resolve()
     raw = str(folder)
     if not raw.strip():
@@ -42,13 +53,12 @@ def validate(folder: str | Path, home: Path | None = None) -> Path:
     if not path.is_absolute():
         raise RootError(f"{raw} is not an absolute path")
     real = Path(os.path.realpath(path))
-    if not real.is_dir():
+    if must_exist and not real.is_dir():
         raise RootError(f"{raw} does not exist or is not a folder")
-    if real == home or home not in real.parents:
+    if str(real).casefold() == str(home).casefold() or not _within(real, home):
         raise RootError(f"{raw} is not inside your home folder ({home})")
     for name in SENSITIVE:
-        blocked = home / name
-        if real == blocked or blocked in real.parents:
+        if _within(real, home / name):
             raise RootError(f"{raw} is inside ~/{name}, which threads may never read")
     return real
 
