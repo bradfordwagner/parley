@@ -70,7 +70,7 @@ Everything except the GPU workloads ships as one Docker Compose project. On the 
 
 **Shipping it:** one command, `scripts/install-host.sh` (safe to re-run; `--uninstall` reverses it). In order, it:
 1. checks the Homebrew requirements and that Docker answers (Docker Desktop or Colima; with Colima it reminds you to `brew services start colima` so Docker is up at login), and refuses to run while a development parley (`scripts/dev.sh run`) holds the port;
-2. with `PARLEY_CA_CERT` set (a TLS-inspecting proxy), writes `~/.parley/certs/` and makes every later download trust that CA (see "Behind a TLS-inspecting proxy" below);
+2. with `PARLEY_CA_CERT` set (a TLS-inspecting proxy), writes `~/.parley/certs/` and makes every later download trust that CA (see "Behind a TLS-inspecting proxy" below); with `PARLEY_BASTION` set, model downloads go through an SSH tunnel instead (see "Through an SSH bastion");
 3. installs parley's own Kokoro (`~/.parley/kokoro`) and the MLX runtime (`~/.parley/mlx`), if missing;
 4. proposes the summary and thread models for this Mac's memory (asks to confirm; `--yes` accepts), keeps a choice you already made, and downloads them with `parley models use`;
 5. installs the `parley` command with `uv tool install --editable` (`~/.local/bin/parley`);
@@ -81,6 +81,8 @@ Everything except the GPU workloads ships as one Docker Compose project. On the 
 10. runs `parley start`.
 
 **Behind a TLS-inspecting proxy:** a proxy that re-signs HTTPS with its own CA breaks every download unless each tool trusts that CA. `PARLEY_CA_CERT` names a PEM file holding it, or `keychain` for the certificates in the macOS System and login keychains (where device management usually installs them); the installer keeps it in `~/.parley/env`. `host/parley-ca` (sourced by the installer, `scripts/dev.sh` and `parley-service`) writes `~/.parley/certs/parley-ca.crt` (the CA) and `~/.parley/certs/ca-bundle.pem` (the system roots from `/etc/ssl/cert.pem` plus the CA), then exports `SSL_CERT_FILE` (uv, Python's `ssl`, httpx, `huggingface_hub`), `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO` and `PIP_CERT` pointing at the bundle, and `HF_HUB_DISABLE_XET=1` because Hugging Face's Xet transfer (`hf_xet`) trusts only the keychain. parley's Python reads the same files (`models.ca_env`) for `parley models use` downloads and for Compose, which passes the CA to the image build as the `PARLEY_CA_PEM` build arg: the `Dockerfile` adds it to Debian's store before `pip`, `apt` and `uv` run, and sets `SSL_CERT_FILE` so parleyd's gateway calls trust it too. A build arg, not a named build context, because Colima ships without the buildx plugin and the classic builder has no named contexts. The Docker engine pulls base images itself, so it needs the CA as well; the installer prints how for Colima and Docker Desktop when a pull fails on a certificate. Nothing else changes: with `PARLEY_CA_CERT` unset the folder is emptied and no variable is set.
+
+**Through an SSH bastion:** some networks block Hugging Face outright, or their proxy drops Python's TLS handshake, so no CA helps. `PARLEY_BASTION` names an ssh destination (`user@host` or a `~/.ssh/config` alias); model downloads (`parley models use`, which the installer runs, and `parley bench --download`) then go through `ssh -D` to it (`src/parley/bastion.py`). The tunnel is a SOCKS proxy on `127.0.0.1`, opened once per command (ssh may ask to sign in) and closed at exit through its control socket; the Hugging Face client gets `socks5h://` in `HTTPS_PROXY` (names resolve on the bastion), `HF_HUB_DISABLE_XET=1` because `hf_xet` would bypass the proxy, and `socksio` is added to the MLX environment when missing. The bastion needs only SSH with TCP forwarding; TLS still runs end to end from the Mac. While it is open, the SOCKS port is open to any process on this Mac (ssh offers no authentication on it), and a parley killed by a signal leaves `ssh` running until the bastion drops it; both last only as long as a download. It is install-time only: the model servers run with `HF_HUB_OFFLINE=1` and nothing at runtime uses it. `scripts/dev.sh mlx-install` without `--runtime-only` downloads directly; use `parley models use` instead behind a bastion.
 
 **Login:** up to five agents, all `RunAtLoad`. `com.parley.kokoro`, `com.parley.mlx-summary`, `com.parley.mlx-thread` (only when the thread model has its own server) and `com.parley.player` are `KeepAlive` services started through `parley-service` (the same script `scripts/dev.sh run` uses). `com.parley.daemon` runs once: it waits up to 5 minutes for Docker, then `docker compose up -d`. It exists because Compose's `restart: unless-stopped` does not restart containers that `parley stop` stopped, even after a reboot. The agents get `PATH` with Homebrew (`/opt/homebrew/bin`) so the player finds `mpv`, `jq` and `curl`.
 
@@ -480,6 +482,7 @@ Hooks live in user-level settings so every repo gets them; everything else is co
 | `PARLEY_THREAD_DAYS` | `30` | Thread retention |
 | `PARLEY_REPO` | set by `install-host.sh` | The parley checkout; `parley start` and the login agent run Compose from it |
 | `PARLEY_CA_CERT` | empty | A TLS-inspecting proxy's CA: a PEM file, or `keychain`. Downloads and the image build trust it (see "Behind a TLS-inspecting proxy"); re-run the installer after changing it |
+| `PARLEY_BASTION` | empty (direct) | SSH destination that model downloads tunnel through (`ssh -D`), for networks that block Hugging Face. Install time only (see "Through an SSH bastion") |
 | `PARLEY_HOOK_PATH` | `host/parley-hook` in the checkout | Hook path `scripts/dev.sh hooks` writes; the installer sets it to `~/.parley/bin/parley-hook` |
 
 **Repo layout**
@@ -499,6 +502,7 @@ parley/
     strip.py                 # markdown/code/path stripper
     llm.py                   # OpenAI-style chat client for the MLX servers
     models.py                # hardware detection, tiers, thread window hint
+    bastion.py               # PARLEY_BASTION: model downloads through an ssh -D tunnel (install time only)
     bench_thread.py          # parley bench --thread: fixture repo and questions
     summarize.py             # prompt, guardrails, fallback
     tts.py                   # Kokoro client

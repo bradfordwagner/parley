@@ -52,6 +52,18 @@ colima ssh -- sudo sh -c 'cp "$1" /usr/local/share/ca-certificates/parley-ca.crt
 
 To stop using it, remove the `PARLEY_CA_CERT` line from `~/.parley/env` and run the installer again.
 
+### Through an SSH bastion
+
+If your network blocks Hugging Face, or its proxy drops the model download (errors such as `UNEXPECTED_EOF_WHILE_READING`), download the models through an SSH host that can reach the internet:
+
+```sh
+PARLEY_BASTION=me@bastion.example.com scripts/install-host.sh
+```
+
+Any `ssh` destination works, including an alias from `~/.ssh/config` (with its `ProxyJump`, keys and so on). parley opens an `ssh -D` tunnel for the download and closes it afterwards; ssh may ask you to sign in. The bastion needs nothing installed, only SSH with TCP forwarding allowed. The setting is kept in `~/.parley/env`, so `parley models use` uses the tunnel too. It combines with `PARLEY_CA_CERT`, which still covers the other downloads. Check the bastion first with `ssh me@bastion.example.com true`.
+
+To stop using it, remove the `PARLEY_BASTION` line from `~/.parley/env` (an empty `PARLEY_BASTION=` in your shell does not override the file).
+
 Then finish a turn in any new Claude Code session: you hear one line, in a local voice, written by a local model.
 
 | Command | What it does |

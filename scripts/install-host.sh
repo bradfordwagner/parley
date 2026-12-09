@@ -86,6 +86,9 @@ if [ -n "${PARLEY_CA_CERT:-}" ]; then
 else
   echo "system roots only (set PARLEY_CA_CERT behind a TLS-inspecting proxy)"
 fi
+if [ -n "${PARLEY_BASTION:-}" ]; then
+  echo "models download through an SSH tunnel to ${PARLEY_BASTION} (ssh may ask you to sign in)"
+fi
 
 say "Kokoro voice"
 if [ -x "$parley_home/kokoro/.venv/bin/python" ]; then echo "already installed"; else "$repo/scripts/dev.sh" kokoro-install; fi
@@ -135,8 +138,9 @@ from pathlib import Path
 from parley import models
 home = Path(os.environ.get("PARLEY_HOME") or Path.home() / ".parley")
 updates = {"PARLEY_REPO": sys.argv[1]}
-if os.environ.get("PARLEY_CA_CERT"):
-    updates["PARLEY_CA_CERT"] = os.environ["PARLEY_CA_CERT"]  # kept for later runs and the agents
+for key in ("PARLEY_CA_CERT", "PARLEY_BASTION"):
+    if os.environ.get(key):
+        updates[key] = os.environ[key]  # kept for later runs, `parley models use` and the agents
 models.write_env(home, updates)
 PY
 # The env file sourced above may name an older checkout; `parley start` below reads this one.
