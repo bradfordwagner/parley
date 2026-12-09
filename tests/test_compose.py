@@ -40,3 +40,25 @@ def test_custom_parley_home():
 def test_forwarder_is_the_only_published_port():
     out = config({})
     assert out.count("published:") == 1 and "host_ip: 127.0.0.1" in out
+
+
+def test_thread_port_is_forwarded_and_url_goes_through_the_forwarder():
+    out = config({})
+    assert "PARLEY_THREAD_URL: http://forwarder:8892" in out
+    assert "TCP-LISTEN:8892" in out and "TCP:host.docker.internal:8892" in out
+    assert f"PARLEY_HOST_HOME: {HOME}" in out
+
+
+def test_override_adds_read_only_mounts(tmp_path):
+    from parley import roots
+    folder = Path(HOME)  # any real folder works for `config`; validation is tested elsewhere
+    override = tmp_path / "compose.override.yaml"
+    override.write_text(roots.override_yaml([folder / "x$y"]))
+    r = subprocess.run(
+        ["docker", "compose", "-f", str(ROOT / "compose.yaml"), "-f", str(override), "config"],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        pytest.skip(f"docker compose config unavailable: {r.stderr.strip()[:80]}")
+    # `config` prints `$` re-escaped as `$$`; unescaped, Compose would have cut the path at `$y`.
+    assert f"source: {HOME}/x$$y" in r.stdout and "read_only: true" in r.stdout

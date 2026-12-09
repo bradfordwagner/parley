@@ -5,7 +5,9 @@
 #
 # parleyd sits on an internal network with no route out. The forwarder is the only
 # bridge: it publishes the API on the host's 127.0.0.1, and passes exactly the
-# Kokoro and summary-model ports through to the host.
+# Kokoro, summary-model and thread-model ports through to the host. Folders
+# granted to threads are mounted read-only by ~/.parley/compose.override.yaml,
+# which parley generates from ~/.parley/roots and passes with a second -f.
 name: parley
 
 services:
@@ -19,6 +21,11 @@ services:
       PARLEY_PORT: "7777"
       PARLEY_TTS_URL: http://forwarder:${PARLEY_KOKORO_PORT:-8890}
       PARLEY_SUMMARY_URL: http://forwarder:${PARLEY_SUMMARY_PORT:-8891}
+      PARLEY_THREAD_URL: http://forwarder:${PARLEY_THREAD_PORT:-8892}
+      PARLEY_THREAD_MODEL: ${PARLEY_THREAD_MODEL:-}
+      PARLEY_THREAD_DAYS: ${PARLEY_THREAD_DAYS:-30}
+      # The container's HOME is not the host's; roots are checked against the host's.
+      PARLEY_HOST_HOME: ${HOME}
       PARLEY_VOICE: ${PARLEY_VOICE:-af_heart}
       PARLEY_VOICE_SPEED: ${PARLEY_VOICE_SPEED:-1.0}
       PARLEY_LEAD_IN: ${PARLEY_LEAD_IN:-0.35}
@@ -47,6 +54,7 @@ services:
         socat TCP-LISTEN:7777,fork,reuseaddr TCP:parleyd:7777 &
         socat TCP-LISTEN:${PARLEY_KOKORO_PORT:-8890},fork,reuseaddr TCP:host.docker.internal:${PARLEY_KOKORO_PORT:-8890} &
         socat TCP-LISTEN:${PARLEY_SUMMARY_PORT:-8891},fork,reuseaddr TCP:host.docker.internal:${PARLEY_SUMMARY_PORT:-8891} &
+        socat TCP-LISTEN:${PARLEY_THREAD_PORT:-8892},fork,reuseaddr TCP:host.docker.internal:${PARLEY_THREAD_PORT:-8892} &
         wait
 
 networks:

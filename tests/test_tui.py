@@ -24,6 +24,8 @@ from parley.config import Settings
 from parley.daemon import create_app
 from parley.mpv import MPV
 from parley.tui import ParleyTUI, current_word, transcript_markup
+from parley.tui_thread import PermissionModal, ThreadScreen
+from test_threads import FakeModel
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -31,8 +33,8 @@ ROOT = Path(__file__).resolve().parent.parent
 def test_transcript_markup_and_current_word():
     t = [{"word": "api", "start": 0.0, "end": 0.4}, {"word": ":", "start": 0.4, "end": 0.5},
          {"word": "done[x]", "start": 0.5, "end": 1.0}, {"word": ".", "start": 1.0, "end": 1.1}]
-    m = transcript_markup(t, "api: done.", current=2)
-    assert "[@click=app.seek_to(0.500)]" in m and "[reverse]" in m and "done\\[x]" in m
+    m = transcript_markup(t, "api: done.", current=2, key="said")
+    assert "[@click=app.seek_to(0.500,'said')]" in m and "[reverse]" in m and "done\\[x]" in m
     assert current_word(t, 0.7) == 2 and current_word(t, 5) is None and current_word(t, None) is None
     assert transcript_markup([], "plain [text]", None) == "plain \\[text]"
 
@@ -44,11 +46,23 @@ def _free_port():
 
 
 @pytest.fixture
-def stack(tmp_path):
+def stack(tmp_path, monkeypatch):
     port = _free_port()
     home = tmp_path / "home"
-    settings = Settings(home=home, port=port, ttl=90, notify_ttl=600)
-    server = uvicorn.Server(uvicorn.Config(create_app(settings, FakeTTS(), FakeLLM()), host="127.0.0.1", port=port, log_level="warning"))
+    # A host home with one git repo, granted to threads (natively, parleyd reads ~/.parley/roots).
+    host = tmp_path / "hosthome"
+    repo = host / "src" / "api"
+    (repo / ".git").mkdir(parents=True)
+    (repo / "retry.py").write_text("BACKOFF = 0.2\n")
+    (host / "src" / "notes").mkdir()
+    monkeypatch.setenv("PARLEY_HOST_HOME", str(host))
+    home.mkdir()
+    (home / "roots").write_text(f"{repo.resolve()}\n")
+    settings = Settings(home=home, port=port, ttl=90, notify_ttl=600, thread_model="mlx-community/Qwen3.5-9B-MLX-8bit")
+    app = create_app(settings, FakeTTS(), FakeLLM())
+    model = FakeModel()
+    app.state.daemon.thread_model = app.state.daemon.engine.model = model
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
     threading.Thread(target=server.run, daemon=True).start()
     while not server.started:
         time.sleep(0.02)
@@ -62,12 +76,13 @@ def stack(tmp_path):
            "PARLEY_MPV_SOCKET": str(sock), "FAKE_MPV_LOG": str(log), "FAKE_MPV_SECONDS": "3.0"}
     player = subprocess.Popen([str(Path(sys.executable).parent / "parley"), "player"], env=env)
     # Two lines play live first, so there is history to replay.
-    for sid, text in (("a", "## Done\nFixed the pager. Then refactored the helpers too."), ("b", "Second line.")):
-        httpx.post(f"http://127.0.0.1:{port}/enqueue", json={"session": sid, "repo": "api", "kind": "stop", "text": text})
+    for sid, text, cwd in (("a", "## Done\nFixed the pager. Then refactored the helpers too.", repo),
+                           ("b", "Second line.", host / "src" / "notes")):
+        httpx.post(f"http://127.0.0.1:{port}/enqueue", json={"session": sid, "repo": "api", "kind": "stop", "text": text, "cwd": str(cwd)})
     deadline = time.time() + 10
     while time.time() < deadline + 10 and len(httpx.get(f"http://127.0.0.1:{port}/history").json()) < 2:
         time.sleep(0.1)
-    yield settings, sock, log
+    yield settings, sock, log, model
     player.terminate()
     player.wait(timeout=5)
     server.should_exit = True
@@ -80,29 +95,30 @@ async def wait_for(cond, timeout=10.0):
         await asyncio.sleep(0.05)
 
 
-async def test_pick_replay_click_word_and_full_message(stack):
-    settings, sock, log = stack
+async def test_pick_replay_click_word_and_read_the_full_message(stack):
+    settings, sock, log, _ = stack
     app = ParleyTUI(settings, mpv=MPV(sock))
     async with app.run_test(size=(120, 30)) as pilot:
         await wait_for(lambda: len(app.entries) == 2 and app.mpv.connected)
         await pilot.press("j")  # the older line
-        await wait_for(lambda: app.selected and app.selected["text"] == "api: Fixed the pager." and app.timings)
+        await wait_for(lambda: app.selected and app.selected["text"] == "api: Fixed the pager." and app.doc.get("said") and app.doc.get("said").timings)
 
         await pilot.press("enter")  # replay it
-        await wait_for(lambda: app.replaying and "start" in log.read_text().splitlines()[-1])
+        await wait_for(lambda: app.reader.active and "start" in log.read_text().splitlines()[-1])
         assert log.read_text().splitlines()[-1].endswith("api: Fixed the pager.")
-        await wait_for(lambda: app.highlight is not None)
+        await wait_for(lambda: app.doc.get("said").highlight is not None)
+        assert app.doc.get("said").gutter == "p"
 
-        await app.action_seek_to(0.0)  # clicking a word seeks there
+        await app.action_seek_to(0.0, "said")  # clicking a word seeks there
         await wait_for(lambda: (app.mpv.properties.get("time-pos") or 9) < 0.2)
 
-        await wait_for(lambda: not app.replaying, timeout=15)  # clip ends: hold released
+        await wait_for(lambda: not app.reader.active, timeout=15)  # clip ends: hold released
+        assert app.doc.get("said").gutter == "d"  # spoken
         r = httpx.post(f"http://127.0.0.1:{settings.port}/enqueue", json={"session": "c", "repo": "api", "kind": "stop", "text": "Live again."})
         assert r.status_code == 202
 
-        await pilot.press("f")  # full message
-        await wait_for(lambda: app.full and "refactored" in app.text)
-        assert app.text == "Done. Fixed the pager. Then refactored the helpers too."
+        await pilot.press("a")  # the full message, section by section
+        await wait_for(lambda: log.read_text().splitlines()[-1].endswith("Done. Fixed the pager. Then refactored the helpers too."), timeout=15)
         await pilot.press("q")
 
 
@@ -113,23 +129,23 @@ async def test_replay_waits_for_live_line_and_is_not_cancelled_by_it(stack):
     the hold and dropped the queued replay, while words were highlighted from the live
     line's position.
     """
-    settings, sock, log = stack
+    settings, sock, log, _ = stack
     app = ParleyTUI(settings, mpv=MPV(sock))
     async with app.run_test(size=(120, 30)) as pilot:
         await wait_for(lambda: len(app.entries) == 2 and app.mpv.connected)
         await pilot.press("j")
-        await wait_for(lambda: app.selected and app.selected["text"] == "api: Fixed the pager." and app.timings)
+        await wait_for(lambda: app.selected and app.selected["text"] == "api: Fixed the pager." and app.doc.get("said").timings)
         n = len(log.read_text().splitlines())
         httpx.post(f"http://127.0.0.1:{settings.port}/enqueue",
                    json={"session": "live", "repo": "web", "kind": "stop", "text": "A live line arrives."})
         await wait_for(lambda: len(log.read_text().splitlines()) > n)  # the live line has started
         await pilot.press("enter")
-        await wait_for(lambda: app.replaying)
-        assert not app.replay_started and app.highlight is None  # not ours yet
-        await wait_for(lambda: app.replay_started, timeout=15)
+        await wait_for(lambda: app.reader.active)
+        assert not app.reader.started and app.doc.get("said").highlight is None  # not ours yet
+        await wait_for(lambda: app.reader.started, timeout=15)
         starts = [line for line in log.read_text().splitlines() if line.startswith("start")]
         assert starts[-2].endswith("web: A live line arrives.") and starts[-1].endswith("api: Fixed the pager.")
-        await wait_for(lambda: not app.replaying, timeout=15)  # released after the replay itself
+        await wait_for(lambda: not app.reader.active, timeout=15)  # released after the replay itself
         await pilot.press("q")
 
 
@@ -137,18 +153,19 @@ async def test_replay_waits_for_live_line_and_is_not_cancelled_by_it(stack):
 
 
 async def test_click_word_without_replay_starts_it(stack):
-    settings, sock, log = stack
+    settings, sock, log, _ = stack
     app = ParleyTUI(settings, mpv=MPV(sock))
     async with app.run_test(size=(120, 30)) as pilot:
         await wait_for(lambda: len(app.entries) == 2 and app.mpv.connected)
-        await wait_for(lambda: app.selected and app.timings)
-        await app.action_seek_to(0.4)  # used to raise TypeError (awaiting a worker)
-        await wait_for(lambda: app.replay_started, timeout=15)
+        await wait_for(lambda: app.selected and app.doc.get("said") and app.doc.get("said").timings)
+        await app.action_seek_to(0.4, "said")  # used to raise TypeError (awaiting a worker)
+        await wait_for(lambda: app.reader.started, timeout=15)
         await pilot.press("q")
 
 
-async def test_speed_keys_leave_live_lines_alone(stack):
-    settings, sock, log = stack
+async def test_speed_keys_leave_live_lines_alone_and_are_remembered(stack):
+    from parley import tui_settings
+    settings, sock, log, _ = stack
     app = ParleyTUI(settings, mpv=MPV(sock))
     async with app.run_test(size=(120, 30)) as pilot:
         await wait_for(lambda: app.mpv.connected)
@@ -156,20 +173,115 @@ async def test_speed_keys_leave_live_lines_alone(stack):
         await app.action_speed(1)
         await asyncio.sleep(0.2)
         assert float(await app.mpv.get("speed")) == 1.0
+        assert tui_settings.load(settings.home)["playback_speed"] == 1.5
         await pilot.press("q")
 
 
 async def test_enter_on_another_line_stops_the_current_replay(stack):
-    settings, sock, log = stack
+    settings, sock, log, _ = stack
     app = ParleyTUI(settings, mpv=MPV(sock))
     async with app.run_test(size=(120, 30)) as pilot:
         await wait_for(lambda: len(app.entries) == 2 and app.mpv.connected)
         await pilot.press("enter")  # newest line
-        await wait_for(lambda: app.replay_started)
+        await wait_for(lambda: app.reader.started)
         await pilot.press("j")
         await pilot.press("enter")  # the other line, while the first still plays
-        await wait_for(lambda: app.replay_started and app.replay_url.endswith(f"/history/{app.entries[1]['id']}/audio"))
+        other = f"/history/{app.entries[1]['id']}/audio"
+        await wait_for(lambda: app.reader.started and app.reader.clips and app.reader.clips[0]["audio_url"] == other, timeout=15)
         lines = log.read_text().splitlines()
         assert lines[-1].endswith("api: Fixed the pager.")
         assert lines[-2].startswith("end")  # the first replay was stopped, not left playing
+        await pilot.press("q")
+
+
+# --- M8: the parley pane and threads ---------------------------------------------------------
+
+
+async def test_tab_moves_between_list_and_pane_and_vim_keys_fold(stack):
+    settings, sock, log, _ = stack
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    async with app.run_test(size=(120, 30)) as pilot:
+        await wait_for(lambda: len(app.entries) == 2)
+        await pilot.press("j")
+        await wait_for(lambda: app.doc.get("s1") is not None)
+        await pilot.press("tab")
+        assert app.focused is app.doc and app.doc.cursor == "said"
+        await pilot.press("j")
+        assert app.doc.cursor == "s1"
+        await pilot.press("h")
+        assert app.doc.get("s1").folded
+        await pilot.press("right")
+        assert not app.doc.get("s1").folded
+        await pilot.press("s")  # the section's spoken summary, shown and read
+        await wait_for(lambda: app.doc.get("s1").show_said and app.doc.get("s1").said)
+        await pilot.press("tab")
+        assert app.focused is app.query_one("#list")
+        await pilot.press("q")
+
+
+async def test_thread_from_a_line_answers_reads_its_summary_and_resumes(stack):
+    settings, sock, log, model = stack
+    model.scripts += [
+        [{"reasoning": "check retry.py"}, {"call": ("read_file", {"path": "retry.py"})}],
+        [{"content": "## Backoff\n\nIt starts at 0.2 s (retry.py:1)."}],
+    ]
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    async with app.run_test(size=(120, 40)) as pilot:
+        await wait_for(lambda: len(app.entries) == 2 and app.mpv.connected)
+        await pilot.press("j")
+        await wait_for(lambda: app.selected and app.selected["text"] == "api: Fixed the pager.")
+        await pilot.press("t")
+        await wait_for(lambda: isinstance(app.screen, ThreadScreen) and app.screen.thread)
+        screen = app.screen
+        assert screen.held
+        await pilot.press(*"what backoff?")
+        await pilot.press("enter")
+        await wait_for(lambda: any(b.kind == "said" for b in screen.doc.blocks), timeout=15)
+        kinds = [b.kind for b in screen.doc.blocks]
+        assert kinds[:3] == ["user", "thinking", "tool"] and "section" in kinds
+        tool = next(b for b in screen.doc.blocks if b.kind == "tool")
+        assert "BACKOFF = 0.2" in tool.data["result"]
+        await wait_for(lambda: app.reader.started, timeout=15)  # the summary is read aloud
+        assert next(b for b in screen.doc.blocks if b.kind == "said").gutter == "p"
+        await pilot.press("escape")
+        await wait_for(lambda: app.on_history())
+        await wait_for(lambda: any(e.get("threads") == 1 for e in app.entries))
+        await pilot.press("t")  # the line has a thread now: offer it
+        await wait_for(lambda: len(app.screen_stack) == 2)
+        assert "PickerModal" in type(app.screen).__name__
+        await pilot.press("escape")
+        await pilot.press("q")
+
+
+async def test_thread_on_an_ungranted_folder_asks_loudly(stack):
+    settings, sock, log, model = stack
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    async with app.run_test(size=(120, 40)) as pilot:
+        await wait_for(lambda: len(app.entries) == 2 and app.mpv.connected)
+        await wait_for(lambda: app.selected and app.selected["text"] == "api: Second line.")  # ran in src/notes
+        await pilot.press("t")
+        await wait_for(lambda: isinstance(app.screen, PermissionModal), timeout=15)
+        await wait_for(lambda: any("requesting permission to read the notes folder" in x for x in log.read_text().splitlines()), timeout=15)
+        await pilot.press("o")  # this thread only, without repo tools
+        await wait_for(lambda: isinstance(app.screen, ThreadScreen) and app.screen.thread)
+        assert [x["name"] for x in app.screen.thread["context"]] == ["parley thread prompt", "heard + full message"]
+        await pilot.press("escape")
+        await pilot.press("q")
+
+
+async def test_settings_panel_saves_to_the_parley_folder(stack):
+    from parley import tui_settings
+    settings, sock, log, _ = stack
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.press("comma")
+        await wait_for(lambda: "SettingsModal" in type(app.screen).__name__)
+        await pilot.press("l")  # playback speed up one step
+        for _ in range(6):
+            await pilot.press("j")  # to tool steps per turn
+        await pilot.press("h")
+        await pilot.press("escape")
+        await wait_for(lambda: app.on_history())
+        saved = tui_settings.load(settings.home)
+        assert saved["playback_speed"] == 1.25 and saved["tool_steps"] == 7
         await pilot.press("q")

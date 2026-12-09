@@ -73,3 +73,19 @@ def test_bench_without_samples_exits_cleanly(tmp_path, monkeypatch, capsys):
     with pytest.raises(SystemExit) as exc:
         cli.main(["bench", str(tmp_path)])  # a local folder counts as downloaded
     assert "sample" in str(exc.value).lower()
+
+
+def test_thread_window_from_config_capped_by_memory(tmp_path):
+    from parley import models
+
+    snap = tmp_path / "models" / "hub" / "models--org--m" / "snapshots" / "abc"
+    snap.mkdir(parents=True)
+    (snap / "config.json").write_text('{"text_config": {"max_position_embeddings": 262144}}')
+    assert models.model_context(tmp_path, "org/m") == 262144
+    assert models.thread_window(tmp_path, "org/m", memory_gb=64) == 32_768
+    assert models.thread_window(tmp_path, "org/m", memory_gb=16) == 16_384
+    small = tmp_path / "local"
+    small.mkdir()
+    (small / "config.json").write_text('{"max_position_embeddings": 8192}')
+    assert models.thread_window(tmp_path, str(small), memory_gb=64) == 8192
+    assert models.thread_window(tmp_path, "org/missing", memory_gb=64) == 32_768

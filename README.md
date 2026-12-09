@@ -32,7 +32,7 @@ cd parley
 scripts/install-host.sh
 ```
 
-The installer checks the requirements above and that Docker is running (Colima or Docker Desktop), installs parley's own Kokoro voice (about 1.3 GB) and the MLX summary model (about 3 GB, the right size for your Mac's memory, asked once), adds the Claude Code hooks (your other hooks are kept), installs the `parley` command, and sets everything to start at login. Then it starts parley. Re-run it any time to update; `scripts/install-host.sh --uninstall` removes it (keeping `~/.parley`).
+The installer checks the requirements above and that Docker is running (Colima or Docker Desktop), installs parley's own Kokoro voice (about 1.3 GB), the MLX summary model (about 3 GB) and, with 24 GB or more, the thread model for deep-dive threads (about 6 to 10 GB; each sized for your Mac's memory and asked once), adds the Claude Code hooks (your other hooks are kept), installs the `parley` command, and sets everything to start at login. Then it starts parley. Re-run it any time to update; `scripts/install-host.sh --uninstall` removes it (keeping `~/.parley`).
 
 With Colima, run `brew services start colima` once so Docker is up at login.
 
@@ -40,16 +40,17 @@ Then finish a turn in any new Claude Code session: you hear one line, in a local
 
 | Command | What it does |
 | --- | --- |
-| `parley status` | One row per piece: Kokoro, the summary model, parleyd, the forwarder, the player |
+| `parley status` | One row per piece: Kokoro, the summary and thread models, parleyd, the forwarder, the player |
 | `parley mute` / `parley unmute` | Quiet; everything stays running and warm |
 | `parley stop` / `parley start` | Stop everything to free memory (until the next login), and back |
-| `parley restart [piece]` | One of `kokoro`, `mlx-summary`, `daemon`, `player`, or everything |
-| `parley tui` | Replay what was said: pick a line, play it, click a word to jump there, `f` for the full message |
+| `parley restart [piece]` | One of `kokoro`, `mlx-summary`, `mlx-thread`, `daemon`, `player`, or everything |
+| `parley tui` | Replay what was said: the spoken line above the full message in sections, click a word to jump there; `t` opens a deep-dive thread with a local model |
 | `parley say` | Speak a test line |
 | `parley flush` | Drop every waiting line |
 | `parley models` / `parley bench` | See and time the models this Mac can run |
+| `parley roots` / `parley roots add FOLDER` / `parley roots rm FOLDER` | The folders deep-dive threads may read, read-only (kept in `~/.parley/roots`) |
 
-Logs are in `~/.parley/logs` (Kokoro, the summary model, the player) and `docker compose logs` (parleyd).
+Logs are in `~/.parley/logs` (Kokoro, the summary and thread models, the player) and `docker compose logs` (parleyd).
 
 ## Development
 
@@ -87,6 +88,18 @@ Run everything from the checkout in one terminal instead of the installed agents
 Each line is written by the summary model (one sentence, under 20 words, starting with the repo name); if the model is down or slow, it's the reply's first sentence, trimmed. Kokoro speaks it; when Kokoro is down, the macOS system voice does. Logs: `~/.parley/logs/`.
 
 `scripts/install-host.sh` re-points the hooks at the installed copy; `scripts/dev.sh unhooks` removes them.
+
+### Deep-dive threads
+
+In `parley tui`, press `t` on a played line to ask a local model about it. The model reads the repo (read-only) and the session transcript; nothing goes back into Claude Code or off the Mac. The first time a thread needs a folder, parley asks out loud ("parley is requesting permission to read the api folder") and the grant is saved in `~/.parley/roots`. Put your own standing instructions for threads in `~/.parley/thread.md`, or `.parley/thread.md` in a repo.
+
+```sh
+parley roots add ~/src/api
+parley bench --thread
+scripts/dev.sh egress-check
+```
+
+`parley bench --thread` times thread models on tool-using questions; `egress-check` shows that parleyd and the model servers have no route off the Mac, and prints a packet-capture command to watch while you use a thread.
 
 ### Where Kokoro runs
 

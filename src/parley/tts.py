@@ -67,7 +67,7 @@ class Kokoro:
     async def close(self) -> None:
         await self._client.aclose()
 
-    async def speak(self, text: str) -> Speech:
+    async def speak(self, text: str, speed: float | None = None) -> Speech:
         """Synthesize text; raises TTSError if Kokoro is down, slow or returns junk."""
         if self.down:
             raise TTSError("kokoro marked down", skipped=True)
@@ -78,7 +78,7 @@ class Kokoro:
                     "model": "kokoro",
                     "input": self._with_lead_in(text),
                     "voice": self.voice,
-                    "speed": self.speed,
+                    "speed": self.speed if speed is None else speed,
                     "response_format": "mp3",
                     "stream": False,
                 },

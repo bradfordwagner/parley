@@ -3,6 +3,8 @@
 Pieces and how each runs (see docs/design.md, "parley CLI"):
     kokoro        launchd agent com.parley.kokoro       (native, GPU)
     mlx-summary   launchd agent com.parley.mlx-summary  (native, GPU)
+    mlx-thread    launchd agent com.parley.mlx-thread   (native, GPU; absent when threads are off
+                  or share the summary server)
     daemon        parleyd + forwarder in Docker Compose
     player        launchd agent com.parley.player       (host audio)
 
@@ -24,11 +26,12 @@ from pathlib import Path
 
 import httpx
 
-from . import models
+from . import models, roots
 from .config import Settings
 
 LAUNCH_AGENTS = Path.home() / "Library" / "LaunchAgents"
-START_ORDER = ["kokoro", "mlx-summary", "daemon", "player"]
+START_ORDER = ["kokoro", "mlx-summary", "mlx-thread", "daemon", "player"]
+NATIVE_MODELS = ("kokoro", "mlx-summary", "mlx-thread")
 COMPONENTS = START_ORDER
 
 
@@ -36,6 +39,16 @@ def load_env(s: Settings) -> None:
     """Bring ~/.parley/env into this process (for compose and launchctl); exported values win."""
     for k, v in models.read_env(s.home).items():
         os.environ.setdefault(k, v)
+
+
+def thread_server() -> str:
+    """Why the thread server runs or not: "own", "off" or "shared" (16 GB tier: one server)."""
+    model = (os.environ.get("PARLEY_THREAD_MODEL") or "").strip()
+    if model in ("", "off"):
+        return "off"
+    if model == (os.environ.get("PARLEY_MODEL") or models.DEFAULT_SUMMARY):
+        return "shared"
+    return "own"
 
 
 def repo_dir() -> Path:
@@ -104,7 +117,11 @@ def agent_stop(name: str, timeout: float = 20) -> None:
 
 def compose(*args: str, check: bool = True, quiet: bool = False) -> subprocess.CompletedProcess:
     repo = repo_dir()
-    cmd = ["docker", "compose", "-f", str(repo / "compose.yaml"), "--project-directory", str(repo), *args]
+    files = ["-f", str(repo / "compose.yaml")]
+    override = roots.override_path(Settings.from_env().home)
+    if override.exists():
+        files += ["-f", str(override)]  # read-only mounts for folders granted to threads
+    cmd = ["docker", "compose", *files, "--project-directory", str(repo), *args]
     return subprocess.run(cmd, check=check, text=True, capture_output=quiet)
 
 
@@ -145,6 +162,7 @@ def _ports(s: Settings) -> dict[str, int]:
     return {
         "kokoro": int(os.environ.get("PARLEY_KOKORO_PORT") or 8890),
         "mlx-summary": int(os.environ.get("PARLEY_SUMMARY_PORT") or 8891),
+        "mlx-thread": int(os.environ.get("PARLEY_THREAD_PORT") or 8892),
         "daemon": s.port,
     }
 
@@ -153,8 +171,8 @@ def healthy(name: str, s: Settings) -> bool:
     p = _ports(s)
     if name == "kokoro":
         r = _get(f"http://127.0.0.1:{p['kokoro']}/health")
-    elif name == "mlx-summary":
-        r = _get(f"http://127.0.0.1:{p['mlx-summary']}/v1/models")
+    elif name in ("mlx-summary", "mlx-thread"):
+        r = _get(f"http://127.0.0.1:{p[name]}/v1/models")
     elif name == "daemon":
         r = _get(f"http://127.0.0.1:{p['daemon']}/health")
     else:  # player: running is healthy
@@ -175,7 +193,11 @@ def rows(s: Settings) -> list[Row]:
     p = _ports(s)
     c = containers()
     out = []
-    for name in ("kokoro", "mlx-summary"):
+    for name in NATIVE_MODELS:
+        if name == "mlx-thread" and thread_server() != "own":
+            why = "threads off" if thread_server() == "off" else "threads use the summary server"
+            out.append(Row(name, "not used", False, True, why))
+            continue
         pid = agent_pid(name)
         ok = healthy(name, s)
         how = "launchd" if agent_installed(name) else "not installed"
@@ -209,7 +231,8 @@ def print_status(s: Settings) -> bool:
         print(f"{row.name:12s} {row.runs_as:14s} {state:9s} {row.detail}")
     h = health_json(s)
     if h:
-        print(f"\nsummary model: {models.in_use(s.home)}   voice: {s.voice}   "
+        thread = os.environ.get("PARLEY_THREAD_MODEL") or "off"
+        print(f"\nsummary model: {models.in_use(s.home)}   thread model: {thread}   voice: {s.voice}   "
               f"muted: {'yes' if h.get('muted') else 'no'}   queued: {h.get('queued', 0)}")
     return all_ok
 
@@ -250,6 +273,8 @@ def start(names: list[str], s: Settings) -> None:
                 compose("up", "-d", "--build", "--quiet-pull", quiet=True)
             except subprocess.CalledProcessError as exc:
                 sys.exit(f"parley: docker compose up failed:\n{(exc.stderr or exc.stdout or '').strip()}")
+        elif name == "mlx-thread" and thread_server() != "own":
+            print(f"skip {name}: " + ("threads are off" if thread_server() == "off" else "threads use the summary server"))
         elif not agent_installed(name):
             print(f"skip {name}: not installed (scripts/install-host.sh)")
         elif healthy(name, s) and agent_pid(name) is None:
@@ -257,7 +282,8 @@ def start(names: list[str], s: Settings) -> None:
         else:
             print(f"starting {name} ...")
             agent_start(name)
-    waiting = [n for n in names if n != "player" and (n == "daemon" or agent_installed(n))]
+    waiting = [n for n in names if n != "player" and (n == "daemon" or agent_installed(n))
+               and not (n == "mlx-thread" and thread_server() != "own")]
     late = _wait_healthy(waiting, s)
     print()
     print_status(s)
@@ -335,3 +361,54 @@ def cmd_say(args, s):
         sys.exit("parley say: give some text")
     _post(s, "/enqueue", {"session": "parley-say", "repo": "parley", "kind": "stop", "text": text})
     print("queued")
+
+
+# --- folders granted to threads --------------------------------------------------------------
+
+
+def apply_roots(s: Settings, quiet: bool = False) -> bool:
+    """Regenerate the mount override; recreate parleyd if it runs in Compose, so its mounts match.
+
+    True if parleyd was recreated (a development parleyd reads ~/.parley/roots itself)."""
+    roots.write_override(s.home)
+    if docker_up() and containers().get("parleyd") == "running":
+        if not quiet:
+            print("recreating parleyd so its read-only mounts match ...")
+        r = compose("up", "-d", "parleyd", quiet=True, check=False)
+        if r.returncode != 0:
+            # The old container (and its old mounts) is still running: say so, don't report a remount.
+            raise RuntimeError(f"docker compose up failed: {(r.stderr or r.stdout or '').strip()[:300]}")
+        return True
+    return False
+
+
+def cmd_roots(args, s: Settings) -> None:
+    action = getattr(args, "action", None) or "list"
+    if action == "list":
+        try:
+            granted = roots.load(s.home)
+        except roots.RootError as exc:
+            sys.exit(f"parley: {exc}")
+        if not granted:
+            print("no folders granted; threads have no repo tools until you grant one")
+        for f in granted:
+            print(f)
+        return
+    folder = Path(args.folder).expanduser().absolute()
+    if action == "add":
+        try:
+            real, changed = roots.add(s.home, folder)
+        except roots.RootError as exc:
+            sys.exit(f"parley roots add: {exc}")
+        if not changed:
+            print(f"already granted: {real}")
+            return
+        print(f"granted (read-only): {real}")
+    else:
+        if not roots.remove(s.home, folder):
+            sys.exit(f"parley roots rm: {folder} is not in {roots.path(s.home)}")
+        print(f"revoked: {folder}")
+    try:
+        apply_roots(s)
+    except RuntimeError as exc:
+        sys.exit(f"parley roots: {exc}")

@@ -10,6 +10,7 @@
 #   scripts/dev.sh kokoro-bench [DEVICE...]   time Kokoro per device (default: mps cpu) to pick PARLEY_KOKORO_DEVICE
 #   scripts/dev.sh say TEXT  queue a line as if a session had finished (needs `run`)
 #   scripts/dev.sh burst [N] queue N sessions finishing at once (default 3; over 4 waiting become one roll-up)
+#   scripts/dev.sh egress-check   prove parley's pieces have no route off the Mac (M8 Done-when)
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
@@ -52,6 +53,9 @@ mlx_version="0.32.2"   # mlx-lm release, pinned; bump deliberately
 summary_model="${PARLEY_MODEL:-mlx-community/Qwen3.5-4B-MLX-4bit}"
 summary_port="${PARLEY_SUMMARY_PORT:-8891}"
 summary_health="http://127.0.0.1:$summary_port/v1/models"
+thread_model="${PARLEY_THREAD_MODEL:-off}"
+thread_port="${PARLEY_THREAD_PORT:-8892}"
+thread_health="http://127.0.0.1:$thread_port/v1/models"
 export HF_HOME="$parley_home/models"
 
 # Run the summary model server in the foreground: the same script the launchd agent uses.
@@ -221,6 +225,16 @@ case "${1:-}" in
     else
       echo "MLX not installed (scripts/dev.sh mlx-install); lines use plain trim"
     fi
+    if [ "$thread_model" = "off" ] || [ "$thread_model" = "$summary_model" ]; then
+      echo "Thread model: $([ "$thread_model" = off ] && echo "off" || echo "shares the summary server")"
+    elif curl -s -f -m 1 "$thread_health" >/dev/null; then
+      echo "Thread model already running on port $thread_port; using it"
+    elif [ -x "$mlx_dir/bin/mlx_lm.server" ]; then
+      mkdir -p "$parley_home/logs"
+      (PARLEY_THREAD_MODEL="$thread_model" PARLEY_THREAD_PORT="$thread_port" exec "$repo/host/parley-service" mlx-thread) \
+        >>"$parley_home/logs/mlx-thread.log" 2>&1 &
+      echo "Thread model $thread_model starting on port $thread_port (log: $parley_home/logs/mlx-thread.log)"
+    fi
     if curl -s -f -m 1 "$kokoro_health" >/dev/null; then
       echo "Kokoro already running on port $kokoro_port; using it"
     elif [ -x "$kokoro_dir/.venv/bin/python" ]; then
@@ -259,6 +273,42 @@ case "${1:-}" in
     failed=0
     for p in "${pids[@]}"; do wait "$p" || failed=1; done
     if [ "$failed" = 0 ]; then echo "queued $n sessions"; else echo "parleyd is not running (scripts/dev.sh run)" >&2; exit 1; fi
+    ;;
+  egress-check)
+    # 1. parleyd's container: the internet and the host's other ports must be unreachable;
+    #    only the forwarder's allowlisted ports answer.
+    need docker
+    probe='import socket,sys
+def ok(h,p):
+    s=socket.socket(); s.settimeout(3)
+    try: s.connect((h,p)); return True
+    except OSError: return False
+    finally: s.close()
+for h,p in [("1.1.1.1",443),("huggingface.co",443),("host.docker.internal",22)]:
+    print(("REACHABLE " if ok(h,p) else "blocked   ")+f"{h}:{p}")
+for p in (8890,8891,8892):
+    print(("open      " if ok("forwarder",p) else "closed    ")+f"forwarder:{p}")'
+    echo "From inside parleyd:"
+    out="$(docker compose -f "$repo/compose.yaml" --project-directory "$repo" exec -T parleyd python -c "$probe")"
+    echo "$out"
+    bad=0
+    echo "$out" | grep -q '^REACHABLE' && bad=1
+    # 2. The native pieces: listening on 127.0.0.1 only, and no connections to anything else.
+    echo
+    echo "Native model and voice servers (listeners, then any non-local connections):"
+    for port in "$kokoro_port" "$summary_port" "$thread_port"; do
+      pid="$(lsof -nP -t -iTCP:"$port" -sTCP:LISTEN 2>/dev/null | head -1 || true)"
+      [ -n "$pid" ] || { echo "  port $port: nothing listening"; continue; }
+      lsof -nP -a -p "$pid" -iTCP -sTCP:LISTEN | awk 'NR>1 {print "  pid '"$pid"' listens on " $9}'
+      remote="$(lsof -nP -a -p "$pid" -i 2>/dev/null | awk 'NR>1 && $9 ~ /->/ && $9 !~ /->127\.0\.0\.1:/ && $9 !~ /->\[::1\]:/ {print "  pid '"$pid"' CONNECTED " $9}')"
+      [ -z "$remote" ] || { echo "$remote"; bad=1; }
+      lsof -nP -a -p "$pid" -iTCP -sTCP:LISTEN | awk 'NR>1 && $9 !~ /^127\.0\.0\.1:/ && $9 !~ /^\[::1\]:/ {exit 1}' || { echo "  pid $pid listens beyond loopback"; bad=1; }
+    done
+    echo
+    echo "For a packet capture while you use a thread (needs sudo; Ctrl-C to stop), run:"
+    echo "  sudo tcpdump -nn -i pktap,all -k NP 'not (host 127.0.0.1 or host ::1)' | grep -Ei 'python|mlx|socat|com.docker|vpnkit|colima'"
+    echo "No lines from parley's processes means nothing left the Mac."
+    [ "$bad" = 0 ] && echo "egress-check: OK, no route out" || { echo "egress-check: FAILED (see above)" >&2; exit 1; }
     ;;
   say)
     shift

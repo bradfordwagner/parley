@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+
 import pytest
 
 from parley import control
@@ -51,6 +53,7 @@ class Fake:
         elif args[0] == "stop":
             self.containers = {"parleyd": "exited", "forwarder": "exited"}
             self.healthy.discard("daemon")
+        return subprocess.CompletedProcess(["docker", "compose", *args], 0, "", "")
 
 
 def install(s, *names):
@@ -159,3 +162,78 @@ def test_control_commands_use_port_from_env_file(tmp_path, monkeypatch):
     monkeypatch.setattr(control, "cmd_status", lambda args, s: seen.setdefault("port", s.port))
     cli.main(["status"])
     assert seen["port"] == 7788
+
+
+# --- M8: thread server and granted folders -------------------------------------------------
+
+
+@pytest.mark.parametrize("thread, summary, want", [
+    ("", "", "off"), ("off", "", "off"),
+    ("mlx-community/Qwen3.5-4B-MLX-4bit", "", "shared"),  # 16 GB tier: same model as the default summary
+    ("m/x", "m/x", "shared"),
+    ("mlx-community/Qwen3.5-9B-MLX-8bit", "mlx-community/Qwen3.5-4B-MLX-4bit", "own"),
+])
+def test_thread_server_mode(monkeypatch, thread, summary, want):
+    monkeypatch.setenv("PARLEY_THREAD_MODEL", thread)
+    monkeypatch.setenv("PARLEY_MODEL", summary)
+    assert control.thread_server() == want
+
+
+def test_thread_server_starts_after_summary_when_it_has_its_own_model(s, monkeypatch):
+    monkeypatch.setenv("PARLEY_THREAD_MODEL", "mlx-community/Qwen3.5-9B-MLX-8bit")
+    install(s, "kokoro", "mlx-summary", "mlx-thread", "player")
+    f = Fake(monkeypatch)
+    control.start(list(control.COMPONENTS), s)
+    assert f.calls == [("start", "kokoro"), ("start", "mlx-summary"), ("start", "mlx-thread"),
+                       ("compose", "up"), ("start", "player")]
+
+
+def test_thread_server_skipped_and_healthy_when_off(s, monkeypatch, capsys):
+    monkeypatch.setenv("PARLEY_THREAD_MODEL", "off")
+    install(s, "kokoro", "mlx-summary", "mlx-thread", "player")
+    f = Fake(monkeypatch)
+    control.start(["mlx-thread"], s)
+    assert f.calls == [] and "threads are off" in capsys.readouterr().out
+    row = next(r for r in control.rows(s) if r.name == "mlx-thread")
+    assert row.healthy and row.detail == "threads off"  # off doesn't fail `parley status`
+
+
+def test_compose_adds_the_mount_override_when_present(s, monkeypatch, tmp_path):
+    seen = []
+    monkeypatch.setattr(control.subprocess, "run", lambda cmd, **kw: seen.append(cmd))
+    monkeypatch.setenv("PARLEY_HOME", str(s.home))
+    control.compose("ps")
+    assert str(control.roots.override_path(s.home)) not in seen[-1]
+    s.home.mkdir(parents=True)
+    control.roots.override_path(s.home).write_text("services: {}\n")
+    control.compose("ps")
+    assert seen[-1][2:6] == ["-f", str(tmp_path / "compose.yaml"), "-f", str(control.roots.override_path(s.home))]
+
+
+def test_roots_add_writes_mounts_and_recreates_parleyd(s, monkeypatch, tmp_path, capsys):
+    home = tmp_path / "hosthome"
+    (home / "src" / "api").mkdir(parents=True)
+    monkeypatch.setenv("PARLEY_HOST_HOME", str(home))
+    f = Fake(monkeypatch, containers={"parleyd": "running"})
+    control.cmd_roots(type("A", (), {"action": "add", "folder": str(home / "src" / "api")})(), s)
+    assert ("compose", "up") in f.calls
+    assert str((home / "src" / "api").resolve()) in control.roots.override_path(s.home).read_text()
+    f.calls.clear()
+    control.cmd_roots(type("A", (), {"action": "add", "folder": str(home / "src" / "api")})(), s)
+    assert f.calls == [] and "already granted" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="inside your home"):
+        control.cmd_roots(type("A", (), {"action": "add", "folder": str(tmp_path)})(), s)
+    control.cmd_roots(type("A", (), {"action": "rm", "folder": str(home / "src" / "api")})(), s)
+    assert "src/api" not in control.roots.override_path(s.home).read_text()
+
+
+def test_roots_add_says_so_when_parleyd_could_not_be_recreated(s, monkeypatch, tmp_path):
+    home = tmp_path / "hosthome"
+    (home / "src" / "api").mkdir(parents=True)
+    monkeypatch.setenv("PARLEY_HOST_HOME", str(home))
+    Fake(monkeypatch, containers={"parleyd": "running"})
+    monkeypatch.setattr(control, "compose", lambda *a, **kw: subprocess.CompletedProcess(a, 1, "", "port in use"))
+    with pytest.raises(RuntimeError, match="port in use"):
+        control.apply_roots(s, quiet=True)
+    with pytest.raises(SystemExit, match="port in use"):
+        control.cmd_roots(type("A", (), {"action": "add", "folder": str(home / "src" / "api")})(), s)

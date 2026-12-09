@@ -1,6 +1,6 @@
 """The `parley` command.
 
-    parley start|stop [PIECE]                      everything, or one of: kokoro, mlx-summary, daemon, player
+    parley start|stop [PIECE]                      everything, or one of: kokoro, mlx-summary, mlx-thread, daemon, player
     parley restart [PIECE]
     parley status                                  one row per piece; exits non-zero if anything is down
     parley mute | unmute | flush | say TEXT
@@ -8,12 +8,16 @@
     parley models                                  this Mac, the recommended tier, models in use and on disk
     parley models use --summary REPO [--thread REPO|off]   download if needed, save to ~/.parley/env
     parley bench [REPO ...]                        time summary models on the sample messages, recommend one
+    parley bench --thread [REPO ...]               time thread models on tool-using questions about a fixture repo
+
+    parley roots [list] | add FOLDER | rm FOLDER    folders threads may read (read-only)
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import os
 import re
 import socket
@@ -131,6 +135,82 @@ async def _run_samples(url: str, samples: list[tuple[str, str]], timeout: float)
     return warm, rows
 
 
+@contextlib.contextmanager
+def _mlx_server(home: Path, repo: str):
+    """A temporary mlx_lm.server for `repo` on a spare port: yields (url, start time), or (None, t0)."""
+    server = _mlx(home) / "bin" / "mlx_lm.server"
+    port = _free_port()
+    env = {**os.environ, "HF_HOME": str(models.models_dir(home)), "HF_HUB_OFFLINE": "1"}
+    t0 = time.perf_counter()
+    proc = subprocess.Popen(
+        [str(server), "--model", repo, "--host", "127.0.0.1", "--port", str(port)],
+        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        url = f"http://127.0.0.1:{port}"
+        deadline = t0 + START_TIMEOUT_S
+        while True:
+            if proc.poll() is not None:
+                print(f"{repo:45s} did not start (is it an MLX model, downloaded?)")
+                url = None
+                break
+            if time.perf_counter() > deadline:
+                print(f"{repo:45s} did not answer within {START_TIMEOUT_S:.0f} s")
+                url = None
+                break
+            try:
+                if httpx.get(f"{url}/v1/models", timeout=0.5).status_code == 200:
+                    break
+            except httpx.HTTPError:
+                pass
+            time.sleep(0.2)
+        yield url, t0
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+THREAD_CANDIDATES = ["mlx-community/Qwen3.5-9B-MLX-4bit", "mlx-community/Qwen3.5-9B-MLX-8bit"]
+
+
+def cmd_bench_thread(args: argparse.Namespace, s: Settings) -> None:
+    from . import bench_thread
+
+    on_disk = models.downloaded(s.home)
+    in_use = os.environ.get("PARLEY_THREAD_MODEL") or models.read_env(s.home).get("PARLEY_THREAD_MODEL", "")
+    candidates = args.models or [m for m in THREAD_CANDIDATES if m in on_disk] or ([in_use] if in_use not in ("", "off") else [])
+    candidates = [r for r in candidates if r in on_disk or Path(r).expanduser().is_dir()]
+    if not candidates:
+        sys.exit("parley bench --thread: no downloaded thread models (parley models use --thread REPO)")
+    n = len(bench_thread.QUESTIONS)
+    print(f"Asking {n} questions about a small fixture repo per model, through the real tool loop.")
+    print("start = server up (the model itself loads during the first question); first = time to the first")
+    print("thinking or answer token; tools = tool calls that parsed / made.\n")
+    print(f"{'model':45s} {'start':>6s} {'first':>6s} {'median':>7s} {'tok/s':>6s} {'tools':>7s} {'answered':>8s}")
+    results = []
+    for repo in candidates:
+        _check_model_name(repo)
+        with _mlx_server(s.home, repo) as (url, t0):
+            if url is None:
+                continue
+            load = time.perf_counter() - t0
+            rows = bench_thread.bench(url, args.verbose)
+        made = sum(r["calls"] for r in rows)
+        ok = sum(r["parsed"] for r in rows)
+        answered = sum(r["answered"] for r in rows)
+        r = {"repo": repo, "answered": answered, "median": statistics.median(x["s"] for x in rows)}
+        results.append(r)
+        print(f"{repo:45s} {load:5.1f}s {statistics.median(x['first'] for x in rows):5.1f}s {r['median']:6.1f}s "
+              f"{statistics.median(x['tok_s'] for x in rows):6.1f} {ok:>3d}/{made:<3d} {answered:>4d}/{n:<3d}")
+    if results:
+        best = max(results, key=lambda r: (r["answered"], -r["median"]))
+        print(f"\nMost questions answered, then fastest: {best['repo']}")
+        print(f"Use it with: parley models use --thread {best['repo']}")
+
+
 def _bench_one(home: Path, repo: str, budget: float, verbose: bool) -> dict | None:
     server = _mlx(home) / "bin" / "mlx_lm.server"
     port = _free_port()
@@ -181,6 +261,9 @@ def _bench_one(home: Path, repo: str, budget: float, verbose: bool) -> dict | No
 def cmd_bench(args: argparse.Namespace, s: Settings) -> None:
     if not (_mlx(s.home) / "bin" / "mlx_lm.server").exists():
         sys.exit("parley: MLX is not installed (scripts/dev.sh mlx-install)")
+    if getattr(args, "thread", False):
+        cmd_bench_thread(args, s)
+        return
     on_disk = models.downloaded(s.home)
     candidates = args.models or [m for m in models.SUMMARY_CANDIDATES if m in on_disk] or [models.in_use(s.home)]
     for repo in candidates:
@@ -226,12 +309,13 @@ def main(argv: list[str] | None = None) -> None:
     msub = pm.add_subparsers(dest="action")
     pu = msub.add_parser("use", help="pick models; downloads if needed and saves to ~/.parley/env")
     pu.add_argument("--summary", help="summary model: Hugging Face repo id or local folder")
-    pu.add_argument("--thread", help="thread model (used from M8), or 'off'")
+    pu.add_argument("--thread", help="thread model, or 'off'")
 
     pb = sub.add_parser("bench", help="time summary models on sample messages and recommend one")
     pb.add_argument("models", nargs="*", help="repo ids to compare (default: downloaded candidates)")
     pb.add_argument("--download", action="store_true", help="download candidates that aren't on disk")
     pb.add_argument("-v", "--verbose", action="store_true", help="print every line each model wrote")
+    pb.add_argument("--thread", action="store_true", help="time thread models on tool-using questions instead")
 
     for name, fn, help_ in (
         ("start", control.cmd_start, "start everything (or one piece) and wait until healthy"),
@@ -252,6 +336,12 @@ def main(argv: list[str] | None = None) -> None:
     pt.set_defaults(fn=lambda args, s: __import__("parley.tui", fromlist=["main"]).main(s))
     pp = sub.add_parser("player", help="run the player loop (the launchd agent runs this)")
     pp.set_defaults(fn=lambda args, s: __import__("parley.player", fromlist=["main"]).main(s))
+    pr = sub.add_parser("roots", help="folders deep-dive threads may read (read-only)")
+    rsub = pr.add_subparsers(dest="action")
+    rsub.add_parser("list", help="show the granted folders")
+    for name, help_ in (("add", "grant a folder (validated; recreates parleyd)"), ("rm", "revoke a folder")):
+        rsub.add_parser(name, help=help_).add_argument("folder")
+    pr.set_defaults(fn=control.cmd_roots)
     ps = sub.add_parser("say", help="queue a line through the normal path (for testing)")
     ps.add_argument("text", nargs="+")
     ps.set_defaults(fn=control.cmd_say)

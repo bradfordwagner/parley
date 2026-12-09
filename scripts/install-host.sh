@@ -13,7 +13,7 @@ set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 parley_home="${PARLEY_HOME:-$HOME/.parley}"
-agents=(daemon kokoro mlx-summary player)
+agents=(daemon kokoro mlx-summary mlx-thread player)
 launch_agents="$HOME/Library/LaunchAgents"
 yes=""
 
@@ -86,7 +86,17 @@ else
     case "$answer" in "" | y | Y | yes) ;; n | N | no) die "stopped; run scripts/install-host.sh again and enter a repo id at this prompt";; *) model="$answer" ;; esac
   fi
 fi
-uv run --quiet parley models use --summary "$model"
+thread="$(uv run --quiet python -c 'from pathlib import Path; from parley import models; import os; print(models.read_env(Path(os.environ.get("PARLEY_HOME") or Path.home() / ".parley")).get("PARLEY_THREAD_MODEL", ""))')"
+if [ -n "$thread" ]; then
+  echo "keeping your thread model: $thread"
+else
+  thread="$(uv run --quiet python -c 'from parley import models; print(models.recommend(models.detect().memory_gb).thread)')"
+  if [ -z "$yes" ] && [ -t 0 ]; then
+    read -r -p "Use $thread for deep-dive threads? [Y/n, off, or another repo id] " answer
+    case "$answer" in "" | y | Y | yes) ;; n | N | no) thread="off" ;; *) thread="$answer" ;; esac
+  fi
+fi
+uv run --quiet parley models use --summary "$model" --thread "$thread"
 
 say "parley command"
 uv tool install --quiet --force --editable "$repo"
@@ -109,6 +119,13 @@ PARLEY_HOOK_PATH="$parley_home/bin/parley-hook" "$repo/scripts/dev.sh" hooks
 say "Login agents"
 path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 mkdir -p "$launch_agents"
+# The thread server gets its own agent only when it has its own model (not off, not
+# shared with the summary server on the 16 GB tier).
+if [ "$thread" = "off" ] || [ "$thread" = "$model" ]; then
+  launchctl bootout "gui/$(id -u)/com.parley.mlx-thread" 2>/dev/null || true
+  rm -f "$launch_agents/com.parley.mlx-thread.plist"
+  agents=(daemon kokoro mlx-summary player)
+fi
 for a in "${agents[@]}"; do
   src="$repo/host/com.parley.$a.plist"
   dst="$parley_home/launchd/com.parley.$a.plist"
@@ -119,6 +136,7 @@ for a in "${agents[@]}"; do
   ln -sf "$dst" "$launch_agents/com.parley.$a.plist"
 done
 echo "installed: ${agents[*]} (start at login; logs in $parley_home/logs)"
+uv run --quiet python -c 'import os; from pathlib import Path; from parley import roots; print("thread folder mounts:", roots.write_override(Path(os.environ.get("PARLEY_HOME") or Path.home() / ".parley")))'
 
 say "Starting parley"
 if command -v parley >/dev/null; then parley start; else "$HOME/.local/bin/parley" start; fi

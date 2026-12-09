@@ -28,7 +28,9 @@ CREATE TABLE IF NOT EXISTS history (
     text        TEXT NOT NULL,      -- the sentence that was spoken
     original    TEXT NOT NULL,      -- the message it came from (capped)
     audio       TEXT,               -- clip file name in audio/, or NULL
-    timings     TEXT                -- JSON [{"word","start","end"}], or NULL
+    timings     TEXT,               -- JSON [{"word","start","end"}], or NULL
+    cwd         TEXT NOT NULL DEFAULT '',            -- the session's folder (threads find the repo)
+    transcript_path TEXT NOT NULL DEFAULT ''         -- the session transcript (thread seed)
 );
 CREATE INDEX IF NOT EXISTS history_played_at ON history (played_at DESC);
 CREATE INDEX IF NOT EXISTS history_repo ON history (repo, played_at DESC);
@@ -48,6 +50,8 @@ class Entry:
     original: str
     audio: str | None
     timings: list[dict] | None
+    cwd: str = ""
+    transcript_path: str = ""
 
     def summary(self) -> dict:
         """The list view: everything except the (long) original message and timings."""
@@ -66,7 +70,15 @@ class History:
         self.db = sqlite3.connect(data_dir / "history.db", check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        self._migrate()
         self.db.commit()
+
+    def _migrate(self) -> None:
+        """Add columns that newer versions record; older rows get empty values."""
+        have = {r["name"] for r in self.db.execute("PRAGMA table_info(history)")}
+        for col in ("cwd", "transcript_path"):  # M8
+            if col not in have:
+                self.db.execute(f"ALTER TABLE history ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
 
     def close(self) -> None:
         self.db.close()
@@ -74,6 +86,7 @@ class History:
     def record(
         self, *, id: str, repo: str, session: str, kind: str, via: str, voice: str,
         text: str, original: str, audio: Path | None, played_at: float | None = None,
+        cwd: str = "", transcript_path: str = "",
     ) -> Entry:
         timings = None
         if audio is not None:
@@ -86,11 +99,14 @@ class History:
             id=id, played_at=played_at or time.time(), repo=repo, session=session, kind=kind,
             via=via, voice=voice, text=text, original=(original or "")[:MAX_ORIGINAL_CHARS],
             audio=audio.name if audio is not None else None, timings=timings,
+            cwd=cwd or "", transcript_path=transcript_path or "",
         )
         self.db.execute(
-            "INSERT OR REPLACE INTO history VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO history (id, played_at, repo, session, kind, via, voice, text, original,"
+            " audio, timings, cwd, transcript_path) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (entry.id, entry.played_at, entry.repo, entry.session, entry.kind, entry.via, entry.voice,
-             entry.text, entry.original, entry.audio, json.dumps(timings) if timings is not None else None),
+             entry.text, entry.original, entry.audio, json.dumps(timings) if timings is not None else None,
+             entry.cwd, entry.transcript_path),
         )
         self.db.commit()
         return entry

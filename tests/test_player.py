@@ -82,3 +82,14 @@ async def test_paused_replay_is_not_a_failure(tmp_path, monkeypatch):
     p.ensure_mpv = ok
     assert await p.play("http://127.0.0.1:1/history/x/audio") is True
     await p.http.aclose()
+
+
+def test_live_speed_follows_tui_settings(tmp_path):
+    from parley import tui_settings
+    from parley.player import live_speed
+
+    assert live_speed(tmp_path) == 1.0
+    tui_settings.save(tmp_path, {**tui_settings.load(tmp_path), "playback_speed": 1.5})
+    assert live_speed(tmp_path) == 1.0  # "normal" by default
+    tui_settings.save(tmp_path, {**tui_settings.load(tmp_path), "live_speed": "playback"})
+    assert live_speed(tmp_path) == 1.5

@@ -596,6 +596,16 @@ async def test_played_lines_are_recorded(tmp_path):
         assert (await c.get(f"/history/{a['id']}/audio")).content == b"ID3fake-mp3:api: First line."
 
 
+async def test_history_keeps_the_sessions_folder_and_transcript(tmp_path):
+    app = kokoro_app(tmp_path, FakeTTS())
+    async with client(app) as c:
+        await c.post("/enqueue", json={**body("a", text="Done."), "cwd": "/w/api", "transcript_path": "/t/a.jsonl"})
+        item = (await c.get("/next?wait=1")).json()
+        await c.post(f"/played/{item['id']}", json={"status": "ok"})
+        entry = (await c.get(f"/history/{item['id']}")).json()
+        assert entry["cwd"] == "/w/api" and entry["transcript_path"] == "/t/a.jsonl"
+
+
 async def test_failed_lines_are_not_recorded(tmp_path):
     app = kokoro_app(tmp_path, FakeTTS())
     async with client(app) as c:
@@ -734,3 +744,20 @@ def test_synth_timeout_grows_with_text():
 
     assert synth_timeout("short line") == TIMEOUT_S
     assert synth_timeout("x" * 4000) == 80
+
+
+def test_parleyd_refuses_to_start_with_a_bad_granted_folder(tmp_path, monkeypatch):
+    from parley import daemon
+    from parley.config import Settings
+
+    home = tmp_path / "hosthome"
+    (home / ".ssh").mkdir(parents=True)
+    (home / "src").mkdir()
+    monkeypatch.setenv("PARLEY_HOST_HOME", str(home))
+    s = Settings(home=tmp_path / "parley", port=7777, ttl=90, notify_ttl=600)
+    s.home.mkdir()
+    (s.home / "roots").write_text(f"{home / 'src'}\n")
+    assert daemon.check_roots(s) == [(home / "src").resolve()]
+    (s.home / "roots").write_text(f"{home / 'src'}\n{home / '.ssh'}\n")
+    with pytest.raises(SystemExit, match="refusing to start"):
+        daemon.check_roots(s)
