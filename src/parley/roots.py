@@ -135,6 +135,7 @@ def inside(candidate: str | Path, folders: list[Path]) -> Path | None:
     """The real path of `candidate` if it lands inside a granted folder (symlinks followed), else None."""
     real = Path(os.path.realpath(Path(str(candidate)).expanduser()))
     for root in folders:
+        root = Path(os.path.realpath(root))  # compare real paths on both sides (/var vs /private/var)
         if real == root or root in real.parents:
             return real
     return None

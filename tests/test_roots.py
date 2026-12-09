@@ -127,3 +127,10 @@ def test_container_reads_granted_folders_from_the_override_env(home, ph, monkeyp
     monkeypatch.setenv("PARLEY_GRANTED_ROOTS", "not json")
     with pytest.raises(roots.RootError, match="JSON"):
         roots.granted(ph, home)
+
+
+def test_inside_resolves_the_granted_folder_too(home, tmp_path):
+    real = home / "src" / "api"
+    (tmp_path / "alias").symlink_to(home / "src")
+    # Granted under one spelling, asked under another (macOS /var is /private/var).
+    assert roots.inside(real / "pkg", [tmp_path / "alias" / "api"]) == (real / "pkg").resolve()

@@ -235,6 +235,7 @@ def build_context(
     cwd: str = "", transcript_path: str = "", user_rules: str = "",
 ) -> list[Layer]:
     """The context layers for a new thread (or a re-seed), in order."""
+    granted = [Path(os.path.realpath(g)) for g in granted]
     layers = [Layer("parley thread prompt", "built in, v1", PROMPT)]
     if user_rules.strip():
         layers.append(Layer("your thread rules", "~/.parley/thread.md", user_rules.strip()))
@@ -793,7 +794,7 @@ class Engine:
         self.locks: dict[str, asyncio.Lock] = {}
 
     def tools_for(self, thread: Thread) -> Tools:
-        granted = self.granted_fn()
+        granted = [Path(os.path.realpath(g)) for g in self.granted_fn()]
         root = None
         if thread.cwd:
             inside = roots.inside(thread.cwd, granted)

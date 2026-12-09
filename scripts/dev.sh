@@ -10,6 +10,7 @@
 #   scripts/dev.sh kokoro-bench [DEVICE...]   time Kokoro per device (default: mps cpu) to pick PARLEY_KOKORO_DEVICE
 #   scripts/dev.sh say TEXT  queue a line as if a session had finished (needs `run`)
 #   scripts/dev.sh burst [N] queue N sessions finishing at once (default 3; over 4 waiting become one roll-up)
+#   scripts/dev.sh egress-check   prove parley's pieces have no route off the Mac (M8 Done-when)
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
@@ -272,6 +273,42 @@ case "${1:-}" in
     failed=0
     for p in "${pids[@]}"; do wait "$p" || failed=1; done
     if [ "$failed" = 0 ]; then echo "queued $n sessions"; else echo "parleyd is not running (scripts/dev.sh run)" >&2; exit 1; fi
+    ;;
+  egress-check)
+    # 1. parleyd's container: the internet and the host's other ports must be unreachable;
+    #    only the forwarder's allowlisted ports answer.
+    need docker
+    probe='import socket,sys
+def ok(h,p):
+    s=socket.socket(); s.settimeout(3)
+    try: s.connect((h,p)); return True
+    except OSError: return False
+    finally: s.close()
+for h,p in [("1.1.1.1",443),("huggingface.co",443),("host.docker.internal",22)]:
+    print(("REACHABLE " if ok(h,p) else "blocked   ")+f"{h}:{p}")
+for p in (8890,8891,8892):
+    print(("open      " if ok("forwarder",p) else "closed    ")+f"forwarder:{p}")'
+    echo "From inside parleyd:"
+    out="$(docker compose -f "$repo/compose.yaml" --project-directory "$repo" exec -T parleyd python -c "$probe")"
+    echo "$out"
+    bad=0
+    echo "$out" | grep -q '^REACHABLE' && bad=1
+    # 2. The native pieces: listening on 127.0.0.1 only, and no connections to anything else.
+    echo
+    echo "Native model and voice servers (listeners, then any non-local connections):"
+    for port in "$kokoro_port" "$summary_port" "$thread_port"; do
+      pid="$(lsof -nP -t -iTCP:"$port" -sTCP:LISTEN 2>/dev/null | head -1 || true)"
+      [ -n "$pid" ] || { echo "  port $port: nothing listening"; continue; }
+      lsof -nP -a -p "$pid" -iTCP -sTCP:LISTEN | awk 'NR>1 {print "  pid '"$pid"' listens on " $9}'
+      remote="$(lsof -nP -a -p "$pid" -i 2>/dev/null | awk 'NR>1 && $9 ~ /->/ && $9 !~ /->127\.0\.0\.1:/ && $9 !~ /->\[::1\]:/ {print "  pid '"$pid"' CONNECTED " $9}')"
+      [ -z "$remote" ] || { echo "$remote"; bad=1; }
+      lsof -nP -a -p "$pid" -iTCP -sTCP:LISTEN | awk 'NR>1 && $9 !~ /^127\.0\.0\.1:/ && $9 !~ /^\[::1\]:/ {exit 1}' || { echo "  pid $pid listens beyond loopback"; bad=1; }
+    done
+    echo
+    echo "For a packet capture while you use a thread (needs sudo; Ctrl-C to stop), run:"
+    echo "  sudo tcpdump -nn -i pktap,all -k NP 'not (host 127.0.0.1 or host ::1)' | grep -Ei 'python|mlx|socat|com.docker|vpnkit|colima'"
+    echo "No lines from parley's processes means nothing left the Mac."
+    [ "$bad" = 0 ] && echo "egress-check: OK, no route out" || { echo "egress-check: FAILED (see above)" >&2; exit 1; }
     ;;
   say)
     shift

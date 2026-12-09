@@ -391,7 +391,8 @@ Memory decides which models fit; memory bandwidth decides how fast they run. Tok
 
 - `parley models`: shows the chip, memory, the recommended tier, the models in use and the ones downloaded.
 - `parley models use --summary <repo|path> --thread <repo|path|off>`: downloads if needed and writes `~/.parley/env` (sourced by `scripts/dev.sh` now, the launchd agents from M6); restart parley to apply. Only Hugging Face repo ids and local folders are accepted.
-- `parley bench [REPO ...]`: for each downloaded candidate (or the repos named; `--download` fetches missing ones), starts a temporary MLX server on a spare port, runs the sample messages through the real summarizer and reports load time, median and worst latency per line, how many lines the model wrote that passed the guardrails, and the longest line. Recommends the smallest model whose median fits `PARLEY_SUMMARY_TIMEOUT`, whose worst is within 1.5× of it, and whose every line is usable. `-v` prints each line. Thread models are benchmarked with M8.
+- `parley bench [REPO ...]`: for each downloaded candidate (or the repos named; `--download` fetches missing ones), starts a temporary MLX server on a spare port, runs the sample messages through the real summarizer and reports load time, median and worst latency per line, how many lines the model wrote that passed the guardrails, and the longest line. Recommends the smallest model whose median fits `PARLEY_SUMMARY_TIMEOUT`, whose worst is within 1.5× of it, and whose every line is usable. `-v` prints each line.
+- `parley bench --thread [REPO ...]`: asks five questions about a small fixture git repo through the real thread engine (context layers, read-only tools, tool loop) and reports time to the first token, median time per answer, tokens per second, tool calls that parsed, and answers that contained the expected fact. Recommends the model that answered most, then the fastest. On an M1 Max, `Qwen3.5-9B-MLX-8bit` answered 5 of 5 with 11 of 11 tool calls parsed, 11.4 s median per answer at about 22 tokens per second.
 
 **Install flow:** `install-host.sh` reads the chip and memory (`sysctl`), proposes the tier and asks you to confirm or pick another, downloads the models, and offers to run `parley bench`. Your own choice always wins: `PARLEY_MODEL` and `PARLEY_THREAD_MODEL` take any MLX model as a Hugging Face repo id or local path.
 
@@ -468,7 +469,8 @@ parley/
     queue.py                 # spool: ordering, TTL, coalescing, roll-up
     strip.py                 # markdown/code/path stripper
     llm.py                   # OpenAI-style chat client for the MLX servers
-    models.py                # hardware detection, tiers, bench
+    models.py                # hardware detection, tiers, thread window hint
+    bench_thread.py          # parley bench --thread: fixture repo and questions
     summarize.py             # prompt, guardrails, fallback
     tts.py                   # Kokoro client
     history.py               # SQLite history + timings
@@ -493,7 +495,7 @@ parley/
     com.parley.mlx-summary.plist  # launchd agent: MLX summary server
     com.parley.mlx-thread.plist   # launchd agent: MLX thread server
   scripts/install-host.sh    # installer: requirements, Kokoro, MLX + model, parley command, hooks, agents, start; --uninstall
-  scripts/dev.sh             # until M6: hooks, MLX and Kokoro install, Kokoro benchmark, run everything in a terminal
+  scripts/dev.sh             # hooks, MLX and Kokoro install, Kokoro benchmark, run everything in a terminal, egress-check
   tests/                     # unit tests + golden transcripts (synthetic or scrubbed, never real work);
                              # test_golden.py needs the real model (pytest -m model), skipped in CI
                              # fake_mpv.py speaks mpv's IPC for the player and TUI tests
@@ -531,7 +533,7 @@ Work through the milestones in order; each one ends in something you can hear or
 - [x] **M5: Kokoro voice.** TTS client with word timings, `say` fallback. *Done when:* stopping Kokoro switches to `say` with no lost jobs.
 - [x] **M6: Install + control.** `compose.yaml`, `install-host.sh`, launchd plist, `parley` CLI (start, stop, restart, status, mute, flush, say). *Done when:* a fresh login starts everything, `parley mute` silences it, `parley stop` brings every piece down and `parley status` shows it, and `parley start` brings it all back healthy.
 - [x] **M7: History and replay TUI.** History records, timings, endpoints, `mpv` control, `parley tui`. *Done when:* you can pick yesterday's line, scrub it, click a word to jump there, and open the full message.
-- [ ] **M8: Deep-dive threads.** Seed builder, read-only tool loop, thread store, egress lockdown, TUI thread pane. *Done when:* pressing `t` on a played line opens a thread that answers from the repo and transcript, and a packet capture shows no traffic leaving the Mac.
+- [x] **M8: Deep-dive threads.** Seed builder, read-only tool loop, thread store, egress lockdown, TUI thread pane. *Done when:* pressing `t` on a played line opens a thread that answers from the repo and transcript, and a packet capture shows no traffic leaving the Mac.
 
 ## Open questions
 

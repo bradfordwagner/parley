@@ -471,3 +471,29 @@ def test_thread_reply_sections_summaries_and_speak(tmp_path, world):
             assert (await c.get(f"/threads/{t['id']}/turns/1/sections")).status_code == 404  # a user turn
 
     asyncio.run(go())
+
+
+def test_thread_bench_runs_its_questions_through_the_tool_loop(tmp_path, monkeypatch):
+    from parley import bench_thread
+
+    repo = bench_thread.fixture_repo(tmp_path)
+    answers = iter(["0.2 s", "4 attempts", "5 s", "added full jitter", "retry.py: CAP = 5.0"])
+
+    class Scripted(FakeModel):
+        def __init__(self, url):
+            super().__init__()
+
+        async def stream(self, messages, *, tools, thinking, max_tokens):
+            if messages[-1]["role"] == "user":
+                self.scripts = [[{"call": ("read_file", {"path": "retry.py"})}]]
+            else:
+                self.scripts = [[{"content": next(answers)}]]
+            async for d in super().stream(messages, tools=tools, thinking=thinking, max_tokens=max_tokens):
+                yield d
+
+    monkeypatch.setattr(bench_thread, "ThreadModel", Scripted)
+    data = tmp_path / "data"
+    data.mkdir()
+    rows = asyncio.run(bench_thread.run_questions("http://x", data, repo))
+    assert len(rows) == len(bench_thread.QUESTIONS)
+    assert all(r["answered"] and r["calls"] == 1 and r["parsed"] == 1 for r in rows)
