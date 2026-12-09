@@ -1,0 +1,42 @@
+# A sealed local LiteLLM for testing parley's AI-gateway threads: `scripts/litellm-local.sh up`.
+#
+# LiteLLM sits on an internal network with no route out, the same way parleyd does. Its only
+# connections are two single-target relays built from parley's own image (parley.gateway_relay):
+#   front  127.0.0.1:4000 on the Mac  ->  litellm:4000   (parley's gateway-relay reaches it here)
+#   mlx    litellm -> mlx:8892        ->  the Mac's MLX thread server
+# So nothing it is sent can leave the machine, even though LiteLLM itself would phone home
+# (telemetry, the model price map) if it could. `scripts/litellm-local.sh check` proves it.
+name: parley-litellm
+
+services:
+  litellm:
+    image: ghcr.io/berriai/litellm:main-v1.74.0-stable
+    command: ["--config", "/app/parley-config.yaml", "--port", "4000"]
+    volumes:
+      - ./config.yaml:/app/parley-config.yaml:ro
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-parley-local}
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+      LITELLM_TELEMETRY: "False"
+      DISABLE_SCHEMA_UPDATE: "True"
+    networks: [sealed]
+
+  front:
+    image: parley/parleyd:local
+    pull_policy: never
+    command: ["/app/.venv/bin/python", "-m", "parley.gateway_relay", "--tcp", "4000", "litellm:4000"]
+    ports: ["127.0.0.1:4000:4000"]
+    networks: [sealed, egress]
+
+  mlx:
+    image: parley/parleyd:local
+    pull_policy: never
+    command: ["/app/.venv/bin/python", "-m", "parley.gateway_relay", "--tcp", "8892", "host.docker.internal:8892"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks: [sealed, egress]
+
+networks:
+  sealed:
+    internal: true
+  egress: {}

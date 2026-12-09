@@ -20,7 +20,7 @@ class FakeTTS:
     def down(self) -> bool:
         return not self.up
 
-    async def speak(self, text: str) -> Speech:
+    async def speak(self, text: str, speed: float | None = None) -> Speech:
         self.calls.append(text)
         if self.delay:
             await asyncio.sleep(self.delay)

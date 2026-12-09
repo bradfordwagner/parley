@@ -40,7 +40,7 @@ from .config import Settings
 from .history import History
 from .queue import Job, Pick, Spool, now_ms, rollup_line
 from .strip import fallback_line, strip
-from .llm import MLXChat
+from .llm import LLMError, MLXChat
 from .summarize import summarize, summarize_reply
 from . import sections as sections_mod
 from . import threads as threads_mod
@@ -51,6 +51,7 @@ DOWN_NOTE = f"{DOWN_FOR_S:.0f} s"
 LONG_POLL_S = 25.0
 HOLD_S = 30.0  # a hold lapses unless the TUI renews it, so a crashed TUI can't silence parley
 FULL_CHARS = 4000  # the "full message" replay reads at most this much of the stripped message
+REMOTE_SUMMARY_TIMEOUT_S = 30.0  # a gateway model gets longer than the local 4B's few seconds
 TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024  # read only the end of a transcript; they grow to tens of MB
 
 
@@ -69,6 +70,12 @@ class NewThreadBody(BaseModel):
     cwd: str = ""
     user_rules: str = ""          # ~/.parley/thread.md, read by the TUI on the host
     window_hint: int | None = None  # the host's view of the local model's window (see models.thread_window)
+    model: str = ""               # backend: local | gateway:<model>; empty: the default
+
+
+class ModelBody(BaseModel):
+    model: str                    # local | gateway:<model>
+    window_hint: int | None = None
 
 
 class MessageBody(BaseModel):
@@ -215,6 +222,34 @@ def spoken_line(job: Job) -> str:
     return fallback_line(job.repo, text)
 
 
+class GatewayFirst:
+    """Summaries from the gateway model the developer picked as parley's model, and from the local
+    summary model when the gateway fails (down, slow, key refused). Local never leaks anything."""
+
+    def __init__(self, remote, local: MLXChat | None):
+        self.remote, self.local = remote, local  # local None: no local fallback (busy being the thread model)
+
+    @property
+    def down(self) -> bool:
+        # The retry rules only need to know whether the fallback is worth trying.
+        return self.local is None or self.local.down
+
+    async def chat(self, system: str, user: str, *, max_tokens: int = 60, timeout: float = 4.0,
+                   thinking: bool = False) -> str:
+        # A failed gateway is skipped for a while (kept on its client, which Backends reuses), so a
+        # hung or unreachable gateway doesn't cost every live line its full timeout first.
+        if time.monotonic() >= getattr(self.remote, "down_until", 0.0):
+            try:
+                return await self.remote.chat(system, user, max_tokens=max_tokens,
+                                              timeout=max(timeout, REMOTE_SUMMARY_TIMEOUT_S), thinking=thinking)
+            except LLMError as exc:
+                self.remote.down_until = time.monotonic() + DOWN_FOR_S
+                print(f"parleyd: gateway summary failed, using the local model ({exc})", flush=True)
+        if self.local is None:
+            raise LLMError("gateway unavailable and the local model is busy with threads", skipped=True)
+        return await self.local.chat(system, user, max_tokens=max_tokens, timeout=timeout, thinking=thinking)
+
+
 class Daemon:
     def __init__(self, settings: Settings, tts: Kokoro | None = None, llm: MLXChat | None = None):
         self.settings = settings
@@ -233,15 +268,17 @@ class Daemon:
         self.lock = asyncio.Lock()
         self.stopping = False
         self.muted_file = settings.data / "muted"  # survives restarts
+        self.model_file = settings.data / "model"  # parley's model (local, or gateway:<name>); survives restarts
         self.history = History(settings.data)
         self.history.prune(settings.history_days)
         # Threads. On the 16 GB tier one server does both jobs, so threads talk to the summary URL.
+        # A thread runs on the local model or, opt-in, a model behind an AI gateway (Backends).
         self.threads_shared = bool(settings.thread_model) and settings.thread_model == settings.model
         self.thread_store = threads_mod.Store(settings.data)
         self.thread_store.prune(settings.thread_days)
         self.prune_clips()
-        self.thread_model = threads_mod.ThreadModel(settings.summary_url if self.threads_shared else settings.thread_url)
-        self.engine = threads_mod.Engine(self.thread_store, self.thread_model, self.granted, self.spoken_summary)
+        self.backends = threads_mod.Backends(settings, settings.summary_url if self.threads_shared else settings.thread_url)
+        self.engine = threads_mod.Engine(self.thread_store, self.backends, self.granted, self.thread_summary)
         self._pruned_at = time.monotonic()
         self.held_until = 0.0              # live lines wait while held (replay in the TUI)
         self.replays: list[dict] = []      # replay items waiting for the player
@@ -271,9 +308,49 @@ class Daemon:
             print(f"parleyd: ignoring granted folders: {exc}", flush=True)
             return []
 
+    @property
+    def model_spec(self) -> str:
+        """parley's model: `local`, or `gateway:<name>` once the developer picks one (ctrl+g in the TUI).
+        It makes the live lines and history summaries, and new threads start on it."""
+        try:
+            return self.model_file.read_text().strip() or threads_mod.LOCAL
+        except OSError:
+            return threads_mod.LOCAL
+
+    def summarizer(self):
+        """The client for live lines and history summaries: the picked gateway model (falling back to
+        local), or the local summary model."""
+        spec = self.model_spec
+        if spec.startswith(threads_mod.GATEWAY):
+            try:
+                return GatewayFirst(self.backends.get(spec), self.llm)
+            except KeyError:
+                pass  # the gateway was removed from the config: local again
+        return self.llm
+
+    async def thread_default(self) -> str | None:
+        """The model a new thread starts on: parley's model when that is a gateway model, else the
+        local thread model (or, on a Mac without one, the gateway's default)."""
+        spec = self.model_spec
+        # Only while the gateway still offers it: unreachable or delisted, new threads start locally.
+        if spec.startswith(threads_mod.GATEWAY) and spec in {c["spec"] for c in await self.backends.choices()}:
+            return spec
+        return await self.backends.default()
+
     async def spoken_summary(self, text: str) -> str:
-        """A thread reply's (or section's) spoken line, from the summary model unless it is busy being the thread model."""
-        return await summarize_reply(None if self.threads_shared else self.llm, text)
+        """A history section's spoken line, from parley's model; the local one is skipped while it is
+        busy being the thread model."""
+        llm = self.summarizer()
+        if llm is self.llm:
+            return await summarize_reply(None if self.threads_shared else llm, text)
+        if self.threads_shared:
+            llm = GatewayFirst(llm.remote, None)  # the gateway, but no fallback onto the busy shared server
+        return await summarize_reply(llm, text)  # GatewayFirst gives the gateway its longer timeout itself
+
+    async def thread_summary(self, text: str, model) -> str:
+        """A thread reply's (or section's) spoken line, from the model the thread runs on, so a thread
+        on a stronger gateway model is summarized by that model too."""
+        return await summarize_reply(model, text, timeout=30.0)
 
     @property
     def muted(self) -> bool:
@@ -375,11 +452,12 @@ class Daemon:
         elif not pick.rollup and pick.jobs[0].kind == "stop":
             job = pick.jobs[0]
             source = job.text or last_assistant_text(job.transcript_path)
-            line, via, err = await summarize(self.llm, job.repo, source, self.settings.summary_timeout)
+            llm = self.summarizer()
+            line, via, err = await summarize(llm, job.repo, source, self.settings.summary_timeout)
             if err is not None:
                 # Only a server marked down is worth retrying at take; a slow one (timeout)
                 # would cost the listener another full timeout before this line plays.
-                model_down = self.llm.down
+                model_down = llm.down
                 if not err.skipped:  # log once, not every line while the model stays down
                     print(f"parleyd: summary model unavailable, using plain trim ({err})", flush=True)
             text = line or fallback
@@ -590,7 +668,7 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
             task.cancel()
         await daemon.tts.close()
         await daemon.llm.close()
-        await daemon.thread_model.close()
+        await daemon.backends.close()
         daemon.history.close()
         daemon.thread_store.close()
 
@@ -608,6 +686,7 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
             "tts": "up" if tts_up else "down",
             "model": "up" if model_up else "down",
             "muted": daemon.muted,
+            "parley_model": daemon.model_spec,
         }
 
     @app.post("/enqueue", status_code=202)
@@ -647,6 +726,7 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
     # One synthesis per clip at a time: the TUI asks for timings, the replay and mpv's
     # audio fetch of the same clip together, and they must not write the same file at once.
     synth_locks: dict[str, asyncio.Lock] = {}
+    drafting: set[str] = set()  # threads with a conclusion on the way: one at a time
 
     def _synth_lock(key: str) -> asyncio.Lock:
         return synth_locks.setdefault(key, asyncio.Lock())
@@ -702,8 +782,16 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
     # --- threads -----------------------------------------------------------------------
 
     def _threads_on() -> None:
-        if daemon.settings.thread_model in ("", "off"):
-            raise HTTPException(409, "threads are off (PARLEY_THREAD_MODEL)")
+        if not daemon.settings.threads_on:
+            raise HTTPException(409, "threads are off (PARLEY_THREAD_MODEL, and no PARLEY_GATEWAY_URL)")
+
+    async def _backend_or_409(spec: str) -> threads_mod.ThreadModel:
+        """The client for a backend the picker offers; 409 for anything else."""
+        if spec == threads_mod.LOCAL and daemon.settings.threads_local:
+            return daemon.backends.get(spec)  # no need to ask the gateway (slow or unreachable) for this
+        if spec not in {c["spec"] for c in await daemon.backends.choices()}:
+            raise HTTPException(409, f"no such thread model: {spec}")
+        return daemon.backends.get(spec)
 
     def _thread_or_404(thread_id: str) -> threads_mod.Thread:
         t = daemon.thread_store.get(thread_id)
@@ -725,6 +813,16 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         return {"folder": str(folder), "name": folder.name, "parent": str(folder.parent),
                 "why": "the session ran there; the thread needs it for repo tools"}
 
+    def _model_out(spec: str) -> dict:
+        """How the TUI shows a thread's model: its label, and whether (and where) it is remote."""
+        try:
+            m = daemon.backends.get(spec)
+        except KeyError:
+            return {"label": spec.removeprefix(threads_mod.GATEWAY), "remote": spec.startswith(threads_mod.GATEWAY),
+                    "host": "", "missing": True}
+        return {"label": m.label, "remote": m.remote, "host": daemon.backends.gateway_host if m.remote else "",
+                "missing": False}
+
     def _layers_out(context: list[dict]) -> list[dict]:
         return [{k: c[k] for k in ("name", "source", "tokens")} for c in context]
 
@@ -742,13 +840,71 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         else:
             raise HTTPException(422, "give a history_id, or a cwd for a blank repo thread")
         granted = daemon.granted()
-        window = await daemon.thread_model.window(body.window_hint)
+        spec = body.model or await daemon.thread_default()
+        if not spec:
+            raise HTTPException(503, "no thread model to start on: set PARLEY_GATEWAY_MODEL, or pick a gateway model with ctrl+g on the history screen")
+        model = await _backend_or_409(spec)
+        window = await model.window(body.window_hint if not model.remote else None)
         context = await asyncio.to_thread(
             threads_mod.build_context, granted=granted, window=window, heard=heard, original=original,
             repo=repo, cwd=cwd, transcript_path=transcript, user_rules=body.user_rules)
         t = daemon.thread_store.create(repo=repo or "parley", history_id=body.history_id, heard=heard, cwd=cwd,
-                                       transcript_path=transcript, window=window, context=context)
-        return {**t.summary(), "context": _layers_out(t.context), "permission": _ask_for(cwd, granted)}
+                                       transcript_path=transcript, window=window, context=context, model=spec)
+        return {**t.summary(), **_model_out(t.model), "context": _layers_out(t.context), "permission": _ask_for(cwd, granted)}
+
+    @app.get("/thread-models")
+    async def thread_models() -> dict:
+        """What a thread can run on: the local model and the gateway's models (remote ones say so)."""
+        _threads_on()
+        return {"models": await daemon.backends.choices(), "default": await daemon.thread_default()}
+
+    async def _parley_model_out() -> dict:
+        spec = daemon.model_spec
+        thread = Path(settings.thread_model).name if settings.threads_local else "off"
+        local = {"spec": threads_mod.LOCAL, "remote": False, "host": "", "cost": "free · stays on this Mac",
+                 "label": f"{Path(settings.model).name} lines · {thread} threads"}
+        choices = [local] + [c for c in await daemon.backends.choices() if c["remote"]]
+        out = local if spec == threads_mod.LOCAL else {**_model_out(spec), "spec": spec}
+        return {"model": spec, "label": out["label"], "remote": out["remote"], "host": out["host"],
+                "missing": out.get("missing", False), "models": choices}
+
+    @app.get("/gateway")
+    async def gateway_check() -> dict:
+        """Whether parleyd reaches the gateway through gateway-relay (`parley status`)."""
+        return await daemon.backends.check()
+
+    @app.get("/model")
+    async def parley_model() -> dict:
+        """parley's model: what makes live lines and history summaries, and what new threads start on."""
+        return await _parley_model_out()
+
+    @app.put("/model")
+    async def set_parley_model(body: ModelBody) -> dict:
+        """Pick parley's model. A gateway model sends every session's text there from the next line on."""
+        if body.model != threads_mod.LOCAL:
+            if not settings.gateway_url:
+                raise HTTPException(409, "no AI gateway configured (PARLEY_GATEWAY_URL)")
+            await _backend_or_409(body.model)
+        daemon.model_file.write_text(body.model + "\n")
+        return await _parley_model_out()
+
+    @app.put("/threads/{thread_id}/model")
+    async def thread_set_model(thread_id: str, body: ModelBody) -> dict:
+        """Switch the model that answers this thread's next turn (escalate to the gateway, or back)."""
+        _threads_on()
+        t = _thread_or_404(thread_id)
+        if daemon.engine.locks.get(thread_id, asyncio.Lock()).locked():
+            raise HTTPException(409, "this thread is answering; switch when it is done")
+        model = await _backend_or_409(body.model)
+        window = await model.window(body.window_hint if not model.remote else None)
+        if daemon.engine.locks.get(thread_id, asyncio.Lock()).locked():  # a turn started while we asked
+            raise HTTPException(409, "this thread is answering; switch when it is done")
+        # A seed sized for a bigger window (a gateway's) would overflow the smaller one on every turn.
+        context = threads_mod.refit_context(t.context, window) if window < t.window else None
+        t = daemon.thread_store.set_model(thread_id, body.model, window, context)
+        if t is None:  # deleted while the window was being read
+            raise HTTPException(404, "no such thread")
+        return {**t.summary(), **_model_out(t.model)}
 
     @app.get("/threads")
     async def list_threads(repo: str | None = None, history_id: str | None = None, q: str | None = None,
@@ -758,7 +914,7 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
     @app.get("/threads/{thread_id}")
     async def get_thread(thread_id: str) -> dict:
         t = _thread_or_404(thread_id)
-        return {**t.summary(), "context": _layers_out(t.context),
+        return {**t.summary(), **_model_out(t.model), "context": _layers_out(t.context),
                 "turns": [x.to_dict() for x in daemon.thread_store.turns(thread_id)],
                 "permission": _ask_for(t.cwd, daemon.granted()),
                 "busy": daemon.engine.locks.get(thread_id, asyncio.Lock()).locked()}
@@ -812,10 +968,19 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
     async def thread_conclusion(thread_id: str) -> dict:
         _threads_on()
         t = _thread_or_404(thread_id)
+        if thread_id in drafting:
+            raise HTTPException(409, "a conclusion is already being drafted for this thread")
+        drafting.add(thread_id)
         try:
-            text = await threads_mod.conclusion(daemon.thread_model, t, daemon.thread_store.turns(thread_id))
-        except (OSError, Exception) as exc:  # noqa: BLE001
+            text = await threads_mod.conclusion(daemon.engine.model_for(t), t, daemon.thread_store.turns(thread_id))
+        except LLMError as exc:
+            raise HTTPException(503, str(exc)[:300]) from None
+        except KeyError:  # model_for: the thread's backend was removed from the config
+            raise HTTPException(409, f"this thread's model ({t.model}) isn't configured; pick another with ctrl+g") from None
+        except Exception as exc:  # noqa: BLE001
             raise HTTPException(503, f"the thread model isn't answering ({type(exc).__name__})") from None
+        finally:
+            drafting.discard(thread_id)
         return {"text": text}
 
     # --- sections and spoken clips (history pane and threads) ---------------------------
@@ -864,7 +1029,13 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         sec = _section_or_404(_sections(t.content), n)
         said = dict(t.meta.get("sections_said", {}))
         if str(n) not in said:
-            said[str(n)] = await daemon.spoken_summary(sec.text)
+            try:
+                model = daemon.engine.model_for(_thread_or_404(thread_id))
+            except KeyError:
+                model = None  # its backend is gone: read the first sentence
+            text = await summarize_reply(model, sec.text, timeout=30.0)
+            # Re-read: the background summaries and an `s` press may finish other sections meanwhile.
+            said = {**_reply_or_404(thread_id, turn).meta.get("sections_said", {}), str(n): text}
             daemon.thread_store.update_meta(thread_id, turn, sections_said=said)
         return {"text": said[str(n)]}
 
@@ -892,13 +1063,10 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
             raise HTTPException(404, "no such clip")
         return json.loads(path.read_text())
 
-    @app.post("/speak")
-    async def speak(body: SpeakBody) -> dict:
-        """Queue clips to read aloud, in order: a spoken line, whole sections or section summaries.
-
-        The first clip is made before this returns; the rest are made and queued behind it,
-        unless the TUI releases the hold (Esc) first. Live lines wait meanwhile.
-        """
+    def _speech_plan(body: SpeakBody):
+        """What a reading is made of: (history entry or None, [(clip key, part, section)], words(part, section), voice speed).
+        /speak plays it; /prepare makes the same clips ahead of time, so the keys must match."""
+        entry = None
         if body.history_id:
             entry = _entry_or_404(body.history_id)
             prefix, said, text = f"h-{_safe(entry.id)}", entry.text, entry.original
@@ -914,8 +1082,6 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
             ids = (body.thread_id, body.turn)
         else:
             raise HTTPException(422, "give a history_id, or a thread_id and turn")
-        if not body.parts:
-            raise HTTPException(422, "nothing to speak")
         secs = _sections(text)
         speed = None
         if body.voice_speed is not None and math.isfinite(body.voice_speed):
@@ -936,6 +1102,34 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
             if part.kind == "section":
                 return sec.spoken
             return (await section_summary(*ids, part.n))["text"]
+
+        return entry, plan, words, speed
+
+    @app.post("/prepare")
+    async def prepare(body: SpeakBody) -> dict:
+        """Make section summaries and their clips ahead of time, without playing anything
+        (the thread screen's background summaries). Summaries are kept; a clip that Kokoro
+        can't make is left for /speak to try again."""
+        if not body.parts or any(p.kind != "section_summary" for p in body.parts):
+            raise HTTPException(422, "prepare takes section_summary parts")
+        _, plan, words, speed = _speech_plan(body)
+        out = []
+        for key, part, sec in plan:
+            text = await words(part, sec)
+            clip = bool(text) and await _clip(key, text, speed) is not None
+            out.append({"n": part.n, "text": text, "clip": clip})
+        return {"sections": out}
+
+    @app.post("/speak")
+    async def speak(body: SpeakBody) -> dict:
+        """Queue clips to read aloud, in order: a spoken line, whole sections or section summaries.
+
+        The first clip is made before this returns; the rest are made and queued behind it,
+        unless the TUI releases the hold (Esc) first. Live lines wait meanwhile.
+        """
+        if not body.parts:
+            raise HTTPException(422, "nothing to speak")
+        entry, plan, words, speed = _speech_plan(body)
 
         # A new reading replaces the one before: its clips still being made are not queued,
         # and those already queued are dropped (a permission announcement stays).

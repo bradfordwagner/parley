@@ -1,0 +1,26 @@
+# A LiteLLM gateway for testing parley's gateway support without leaving the Mac.
+# Both models are the local MLX thread model (reached through the `mlx` relay); the second
+# carries a made-up price so the picker's cost column has something to show.
+model_list:
+  - model_name: qwen-local
+    litellm_params:
+      model: openai/default_model
+      api_base: http://mlx:8892/v1
+      api_key: none
+    model_info:
+      max_input_tokens: 262144
+      input_cost_per_token: 0
+      output_cost_per_token: 0
+  - model_name: qwen-pretend-priced
+    litellm_params:
+      model: openai/default_model
+      api_base: http://mlx:8892/v1
+      api_key: none
+    model_info:
+      max_input_tokens: 262144
+      input_cost_per_token: 0.000003
+      output_cost_per_token: 0.000015
+litellm_settings:
+  telemetry: false
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

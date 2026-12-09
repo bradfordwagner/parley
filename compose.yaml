@@ -24,6 +24,12 @@ services:
       PARLEY_THREAD_URL: http://forwarder:${PARLEY_THREAD_PORT:-8892}
       PARLEY_THREAD_MODEL: ${PARLEY_THREAD_MODEL:-}
       PARLEY_THREAD_DAYS: ${PARLEY_THREAD_DAYS:-30}
+      # Opt-in AI gateway for threads. Its URL (and the relay that is parleyd's only route
+      # to it) comes from ~/.parley/compose.override.yaml, generated when it is set.
+      PARLEY_GATEWAY_API_KEY: ${PARLEY_GATEWAY_API_KEY:-}
+      PARLEY_GATEWAY_MODEL: ${PARLEY_GATEWAY_MODEL:-}
+      PARLEY_GATEWAY_MODELS: ${PARLEY_GATEWAY_MODELS:-}
+      PARLEY_GATEWAY_MAX_WINDOW: ${PARLEY_GATEWAY_MAX_WINDOW:-131072}
       # The container's HOME is not the host's; roots are checked against the host's.
       PARLEY_HOST_HOME: ${HOME}
       PARLEY_VOICE: ${PARLEY_VOICE:-af_heart}

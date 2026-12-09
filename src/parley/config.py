@@ -39,6 +39,23 @@ class Settings:
     thread_url: str = ""
     thread_model: str = ""  # "off" disables threads; empty means not chosen yet
     thread_days: float = 30.0
+    # Optional AI gateway (an OpenAI-compatible proxy such as LiteLLM) for threads only.
+    gateway_url: str = ""          # empty: no gateway, nothing leaves the machine
+    gateway_api_key: str = ""
+    gateway_model: str = ""        # where threads start without a local thread model; empty: pick with Ctrl+G
+    gateway_models: tuple[str, ...] = ()  # offered in the model picker; empty: whatever /v1/models lists
+    gateway_proxy: str = ""        # set in Compose: the relay parleyd reaches the gateway through
+    gateway_host: str = ""         # set in Compose when gateway_url points at the relay: the real host
+    gateway_max_window: int = 131_072
+
+    @property
+    def threads_local(self) -> bool:
+        """A local thread model is configured (its own server, or shared with summaries)."""
+        return self.thread_model not in ("", "off")
+
+    @property
+    def threads_on(self) -> bool:
+        return self.threads_local or bool(self.gateway_url)
 
     @property
     def data(self) -> Path:
@@ -73,6 +90,13 @@ class Settings:
             thread_url=(os.environ.get("PARLEY_THREAD_URL") or f"http://{host}:{thread_port}").rstrip("/"),
             thread_model=(os.environ.get("PARLEY_THREAD_MODEL") or "").strip(),
             thread_days=_float("PARLEY_THREAD_DAYS", 30.0),
+            gateway_url=(os.environ.get("PARLEY_GATEWAY_URL") or "").strip().rstrip("/"),
+            gateway_api_key=(os.environ.get("PARLEY_GATEWAY_API_KEY") or "").strip(),
+            gateway_model=(os.environ.get("PARLEY_GATEWAY_MODEL") or "").strip(),
+            gateway_models=tuple(m.strip() for m in (os.environ.get("PARLEY_GATEWAY_MODELS") or "").split(",") if m.strip()),
+            gateway_proxy=(os.environ.get("PARLEY_GATEWAY_PROXY") or "").strip(),
+            gateway_host=(os.environ.get("PARLEY_GATEWAY_HOST") or "").strip(),
+            gateway_max_window=_int("PARLEY_GATEWAY_MAX_WINDOW", 131_072),
         )
 
     @property

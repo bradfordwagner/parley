@@ -122,6 +122,35 @@ async def test_pick_replay_click_word_and_read_the_full_message(stack):
         await pilot.press("q")
 
 
+async def test_history_pane_summarizes_the_shown_lines_sections_ahead(stack):
+    """Background summaries on the history screen: the line you stop on gets each section's
+    summary and MP3, with no key pressed; `off` leaves it to s and S."""
+    from parley import tui_settings
+    settings, sock, log, _ = stack
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    async with app.run_test(size=(120, 30)) as pilot:
+        await wait_for(lambda: len(app.entries) == 2 and app.mpv.connected)
+        await pilot.press("j")
+        await wait_for(lambda: app.selected and app.selected["text"] == "api: Fixed the pager.")
+        await wait_for(lambda: app.doc.get("s1") is not None and app.doc.get("s1").said, timeout=15)
+        hid = app.selected["id"]
+        assert list((settings.home / "data" / "audio").glob(f"h-{hid}-ss1*.mp3"))
+        await pilot.press("q")
+
+    tui_settings.save(settings.home, {**tui_settings.load(settings.home), "background_summaries": "off"})
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    async with app.run_test(size=(120, 30)) as pilot:
+        await wait_for(lambda: len(app.entries) == 2 and app.mpv.connected)
+        # the newer line, never summarized (parleyd keeps history summaries in memory)
+        await wait_for(lambda: app.selected and app.selected["text"] == "api: Second line." and app.doc.get("s1") is not None)
+        await asyncio.sleep(1.5)
+        assert not app.doc.get("s1").said
+        app.doc.focus()
+        await pilot.press("S")  # on request it still runs
+        await wait_for(lambda: app.doc.get("s1").said, timeout=15)
+        await pilot.press("q")
+
+
 async def test_replay_waits_for_live_line_and_is_not_cancelled_by_it(stack):
     """Enter pressed while a live line plays: the live line finishes, then the replay plays.
 
@@ -234,15 +263,29 @@ async def test_thread_from_a_line_answers_reads_its_summary_and_resumes(stack):
         await wait_for(lambda: isinstance(app.screen, ThreadScreen) and app.screen.thread)
         screen = app.screen
         assert screen.held
-        await pilot.press(*"what backoff?")
+        # The message the thread came from opens it: the line heard, then the full message.
+        start = [(b.kind, b.text) for b in screen.doc.blocks if b.turn == 0]
+        assert start[0] == ("said", "api: Fixed the pager.") and ("section", "## Done\nFixed the pager. Then refactored the helpers too.") in start
+        await pilot.press(*"what bakcoff")
+        await pilot.press("alt+backspace")  # Option+Backspace deletes the word on the left
+        assert screen.query_one("#ask").value == "what "
+        await pilot.press(*"backoff?")
         await pilot.press("enter")
-        await wait_for(lambda: any(b.kind == "said" for b in screen.doc.blocks), timeout=15)
-        kinds = [b.kind for b in screen.doc.blocks]
+        await wait_for(lambda: any(b.kind == "said" and b.turn for b in screen.doc.blocks), timeout=15)
+        kinds = [b.kind for b in screen.doc.blocks if b.turn]
         assert kinds[:3] == ["user", "thinking", "tool"] and "section" in kinds
         tool = next(b for b in screen.doc.blocks if b.kind == "tool")
         assert "BACKOFF = 0.2" in tool.data["result"]
         await wait_for(lambda: app.reader.started, timeout=15)  # the summary is read aloud
-        assert next(b for b in screen.doc.blocks if b.kind == "said").gutter == "p"
+        assert next(b for b in screen.doc.blocks if b.kind == "said" and b.turn).gutter == "p"
+        # Background summaries: every section, the starting block's too, gets its summary and clip.
+        await wait_for(lambda: all(b.said for b in screen.doc.blocks if b.kind == "section"), timeout=30)
+        clips = {p.name for p in (settings.home / "data" / "audio").glob("*-ss*.mp3")}
+        assert any(n.startswith("h-") for n in clips) and any(n.startswith("t-") for n in clips), clips
+        # zz centres the block under the cursor and stops following.
+        screen.doc.focus()
+        await pilot.press("g", "z", "z")
+        assert not screen.doc.following
         await pilot.press("escape")
         await wait_for(lambda: app.on_history())
         await wait_for(lambda: any(e.get("threads") == 1 for e in app.entries))
@@ -277,7 +320,7 @@ async def test_settings_panel_saves_to_the_parley_folder(stack):
         await pilot.press("comma")
         await wait_for(lambda: "SettingsModal" in type(app.screen).__name__)
         await pilot.press("l")  # playback speed up one step
-        for _ in range(6):
+        for _ in range(7):
             await pilot.press("j")  # to tool steps per turn
         await pilot.press("h")
         await pilot.press("escape")

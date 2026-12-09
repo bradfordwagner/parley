@@ -2,9 +2,10 @@
 
     ThreadScreen     one thread: header, context line, turns, input box
     ThreadsScreen    every thread (`T`): resume, start a blank one for a repo, delete
-    PickerModal      `t` on a line that already has threads: new, or one of them
+    PickerModal      `t` on a line that already has threads: new, or one of them;
+                     `ctrl+g` in a thread: the model it runs on (local, or the AI gateway's)
     PermissionModal  "parley is requesting permission to read …": y / p / o / n
-    ConclusionModal  `y`: the hand-off note, editable, ctrl+s copies it
+    ConclusionModal  `ctrl+y` (or `y`): the hand-off note, editable, ctrl+s copies it
     ContextModal     `c`: every context layer, its source and size, and its text
     SettingsModal    `,`: ~/.parley/settings.json
 """
@@ -31,7 +32,7 @@ from textual.widgets import Footer, Input, Label, ListItem, ListView, Static, Te
 
 from . import control, models, roots
 from . import tui_settings as ts
-from .tui_doc import Block, Doc
+from .tui_doc import Block, Doc, SummaryBar, pending_sections, prepare_sections
 
 STREAM_TIMEOUT = httpx.Timeout(None, connect=3.0)
 HEALTH_WAIT_S = 90
@@ -163,15 +164,26 @@ class ConclusionModal(ModalScreen[None]):
     ConclusionModal TextArea { height: 1fr; }
     """
 
-    def __init__(self, text: str):
+    def __init__(self, text: str, drafted_by: str = "the thread model"):
         super().__init__()
         self.text = text
+        self.drafted_by = drafted_by
 
     def compose(self) -> ComposeResult:
         with Vertical():
-            yield Static("[b]conclusion[/b] [dim]· edit, then copy · nothing is sent anywhere[/dim]")
+            yield Static("[b]conclusion[/b] [dim]· what was decided · edit, then copy[/dim]")
             yield TextArea(self.text, id="note")
+            yield Static("", id="nfoot")
             yield Static("[b]ctrl+s[/b] copy to clipboard and close   [b]esc[/b] discard")
+
+    def on_mount(self) -> None:
+        self._foot()
+
+    @on(TextArea.Changed, "#note")
+    def _foot(self, event=None) -> None:
+        n = len(self.query_one("#note", TextArea).text)
+        self.query_one("#nfoot", Static).update(
+            f"[dim]{n} chars · drafted by {escape(self.drafted_by)} · copying sends it nowhere[/dim]")
 
     def action_copy(self) -> None:
         text = self.query_one("#note", TextArea).text
@@ -260,6 +272,39 @@ class ContextModal(ModalScreen[str | None]):
 
     def action_close(self) -> None:
         self.dismiss(None)
+
+
+class WordInput(Input):
+    """Input whose Option+Backspace deletes the word to the left, as in every macOS text field.
+    Textual binds alt+backspace (the ESC DEL a Mac terminal sends) to delete the word on the right."""
+
+    BINDINGS = [Binding("alt+backspace,ctrl+backspace", "delete_left_word", "Delete word left", show=False)]
+
+
+def error_detail(exc: Exception) -> str:
+    """parleyd's `detail` for a refused request; '' when there is none (or the body isn't JSON)."""
+    if not isinstance(exc, httpx.HTTPStatusError):
+        return ""
+    try:
+        detail = exc.response.json().get("detail", "")
+    except (ValueError, AttributeError):
+        return ""
+    return detail if isinstance(detail, str) else ""
+
+
+def model_options(choices: list[dict], current: str, what: str) -> list[tuple[str, str]]:
+    """Picker rows for models: LOCAL (free, stays on this Mac) apart from GATEWAY (billed, and sends
+    `what` to the gateway's host), each with the price the gateway reports."""
+    out = []
+    for c in choices:
+        mark = "✓ " if c["spec"] == current else "  "
+        if c["remote"]:
+            row = (f"[b $error]GATEWAY[/] {escape(c['label'])}  [dim]{escape(c.get('cost', ''))}"
+                   f" · sends {what} to {escape(c['host'] or 'the gateway')}[/dim]")
+        else:
+            row = f"[b $success]LOCAL  [/] {escape(c['label'])}  [dim]{escape(c.get('cost') or 'free · stays on this Mac')}[/dim]"
+        out.append((c["spec"], mark + row))
+    return out
 
 
 class PickerModal(ModalScreen[str | None]):
@@ -377,10 +422,14 @@ class ThreadScreen(Screen):
         Binding("ctrl+r", "regenerate", "regenerate"),
         Binding("enter", "read", "read", show=False),
         Binding("s", "summary", "summary", show=False),
+        Binding("S", "prepare_all", "summarize all", show=False),
         Binding("a", "read_all", "read all", show=False),
         Binding("d", "dive", "dive in", show=False),
         Binding("o", "open_step", show=False),
         Binding("y", "conclusion", "conclusion", show=False),
+        # Letters type in the input box, so these two work from anywhere on the screen.
+        Binding("ctrl+y", "conclusion", "conclusion", priority=True),
+        Binding("ctrl+g", "pick_model", "model", priority=True),
         Binding("m", "mute", "mute voice", show=False),
         Binding("c", "context", "context", show=False),
         Binding("R", "reseed", "re-seed", show=False),
@@ -399,6 +448,7 @@ class ThreadScreen(Screen):
     ThreadScreen #tdoc { height: 1fr; padding: 0 1; }
     ThreadScreen #ask { margin: 0 1; }
     ThreadScreen #tbar { height: 1; background: $panel; padding: 0 1; }
+    ThreadScreen #prep { padding: 0 1; }
     """
 
     def __init__(self, *, history: dict | None = None, thread_id: str | None = None, repo_folder: str | None = None):
@@ -408,6 +458,10 @@ class ThreadScreen(Screen):
         self.repo_folder = repo_folder
         self.thread: dict = {}
         self.busy = False
+        self.drafting = 0.0  # monotonic start of the conclusion being drafted, 0 when none
+        self.billed_hint = False  # told once that S summarizes on a gateway
+        self._prep_worker = None  # the running background-summaries worker, if any
+        self._prep_manual = False  # it was started by S, not by a reload
         self.turn_started = 0.0
         self.step_info = ""
         self.context_tokens = 0
@@ -423,7 +477,8 @@ class ThreadScreen(Screen):
         yield Static("", id="thead")
         yield Static("", id="ttop")
         yield Doc(id="tdoc", show_thinking=self.app.settings["show_thinking"])
-        yield Input(placeholder="ask a follow-up, Enter to send", id="ask")
+        yield SummaryBar(id="prep")
+        yield WordInput(placeholder="ask a follow-up, Enter to send", id="ask")
         yield Static("", id="tbar")
         yield Footer()
 
@@ -498,10 +553,34 @@ class ThreadScreen(Screen):
         except (httpx.HTTPError, ValueError):
             self.app.notify("Couldn't load the thread", severity="error")
             return
-        blocks = await self.blocks_for(self.thread["turns"])
+        blocks = await self.start_blocks() + await self.blocks_for(self.thread["turns"])
         await self.doc.set_blocks(blocks)
-        self.doc.scroll_end(animate=False)
+        if self.thread["turns"]:
+            self.doc.scroll_end(animate=False)
+        else:
+            self.doc.scroll_home(animate=False)
         self.draw_top()
+        self.auto_prepare()
+
+    async def start_blocks(self) -> list[Block]:
+        """The message the thread was opened from, as its first block: the line parley said, then the
+        full message in sections, read and summarized like a reply (turn 0, from history)."""
+        hid = self.thread.get("history_id")
+        if not hid:
+            return []
+        try:
+            r = await self.app.http.get(f"/history/{hid}/sections")
+            r.raise_for_status()
+            secs = r.json()["sections"]
+            e = await self.app.http.get(f"/history/{hid}")
+            e.raise_for_status()
+            said = e.json().get("text", "")
+        except (httpx.HTTPError, ValueError, KeyError):
+            return []
+        out = [Block("h-said", "said", said, turn=0, data={"history": hid})]
+        out += [Block(f"h-s{x['n']}", "section", x["text"], x.get("title", ""), x["n"], 0, said=x.get("said", ""),
+                      data={"history": hid}) for x in secs]
+        return out
 
     async def blocks_for(self, turns: list[dict]) -> list[Block]:
         blocks: list[Block] = []
@@ -532,6 +611,65 @@ class ThreadScreen(Screen):
                 if not t.get("tool_calls") and t["content"]:
                     blocks += await self.reply_blocks(t)
         return blocks
+
+    # --- background summaries ---------------------------------------------------------------
+
+    def _pending(self) -> list[Block]:
+        return pending_sections(self.doc)
+
+    async def _remote_sources(self) -> tuple[bool, bool]:
+        """(the thread's replies, the starting block) are summarized on a gateway model."""
+        thread = bool(self.thread.get("remote"))
+        if not getattr(self.app, "parley_model", None):
+            try:
+                r = await self.app.http.get("/model", timeout=30)
+                r.raise_for_status()
+                self.app.parley_model = r.json()
+            except (httpx.HTTPError, ValueError):
+                return thread, True  # unknown: never risk a billed call unasked
+        return thread, bool(self.app.parley_model.get("remote"))
+
+    def auto_prepare(self) -> None:
+        """Start background summaries when the thread opens or a reply lands, if the setting allows.
+        `local only` (the default) never spends gateway tokens unasked: S does that."""
+        mode = self.app.settings.get("background_summaries", "local only")
+        if mode == "off" or not self._pending():
+            return
+        self.run_worker(self._auto(mode), group="prepare-auto", exclusive=True, exit_on_error=False)
+
+    async def _auto(self, mode: str) -> None:
+        thread_remote, start_remote = await self._remote_sources()
+        allow = (lambda b: True) if mode == "always" else \
+            (lambda b: not (start_remote if b.turn == 0 else thread_remote))
+        if any(not allow(b) for b in self._pending()) and not self.billed_hint:
+            self.billed_hint = True
+            self.app.notify("Some sections would be summarized on the gateway (billed): press S in the parley section to do them",
+                            timeout=8)
+        w = self._prep_worker
+        if self._prep_manual and w is not None and w.is_running:
+            return  # an S run the developer asked for (maybe billed) isn't cut short by a reload
+        self.prepare([b.key for b in self._pending() if allow(b)])
+
+    def action_prepare_all(self) -> None:
+        if isinstance(self.app.focused, Input):
+            return
+        pending = self._pending()
+        if not pending:
+            self.app.notify("Every section is summarized")
+            return
+        self.prepare([b.key for b in pending], manual=True)
+
+    def prepare(self, keys: list[str], manual: bool = False) -> None:
+        if keys:
+            self._prep_manual = manual
+            self._prep_worker = self.run_worker(self._prepare(keys), group="prepare", exclusive=True, exit_on_error=False)
+
+    async def _prepare(self, keys: list[str]) -> None:
+        """Summarize the sections ahead, waiting while the thread model answers (same GPU)."""
+        hid = lambda b: b.data.get("history")  # noqa: E731
+        await prepare_sections(self.app, self.doc, self.query_one(SummaryBar), keys,
+                               lambda b: {"history_id": hid(b)} if hid(b) else {"thread_id": self.thread_id, "turn": b.turn},
+                               wait=lambda: self.busy)
 
     def _show_user(self, content: str) -> str:
         if content.startswith("Go deeper on §"):
@@ -568,8 +706,13 @@ class ThreadScreen(Screen):
             badges.append("[#e6c86e]● live held[/]")
         if self.restarting:
             badges.append("[#e6c86e]● parleyd restarting[/]")
+        if t.get("missing"):
+            badges.append("[#e6c86e]● model not configured · ctrl+g[/]")
+        elif t.get("remote"):
+            badges.append(f"[b $error]● remote · {escape(t.get('host') or 'gateway')}[/]")
         self.query_one("#thead", Static).update(
             f"[b]parley[/b] [dim]— thread · {escape(t.get('repo', ''))} · {when(t.get('created_at', time.time()))}[/dim]"
+            f"   [b]{escape(t.get('label') or t.get('model') or '')}[/b]"
             f"   [dim]context {used / 1000:.1f}k/{window // 1000}k[/dim]   " + "  ".join(badges))
         seed = [x for x in layers if x["name"] in ("heard + full message", "transcript", "git")]
         rules = [x for x in layers if x["name"] not in ("parley thread prompt", "heard + full message", "transcript", "git")]
@@ -611,6 +754,11 @@ class ThreadScreen(Screen):
             el = time.monotonic() - self.turn_started
             bar.update(f"[#ff8a4c]◐[/] working {int(el) // 60}:{int(el) % 60:02d} · {self.step_info or 'thinking'}")
             return
+        if self.drafting:
+            el = time.monotonic() - self.drafting
+            spin = "◐◓◑◒"[int(el * 2) % 4]
+            bar.update(f"[#ff8a4c]{spin}[/] drafting the conclusion {int(el) // 60}:{int(el) % 60:02d}")
+            return
         p = self.app.mpv.properties
         b = self.app.reader.playing_block()
         if b is not None:
@@ -620,7 +768,7 @@ class ThreadScreen(Screen):
         elif self.voice_off:
             bar.update("[dim]thread voice muted · live lines playing · m to unmute[/dim]")
         else:
-            bar.update("[dim]tab: input / parley section · a reads the whole reply · , settings[/dim]")
+            bar.update("[dim]tab: input / parley section · a reads the whole reply · ctrl+g model · ctrl+y conclusion · , settings[/dim]")
 
     # --- asking -------------------------------------------------------------------------------
 
@@ -797,7 +945,9 @@ class ThreadScreen(Screen):
     async def read(self, targets: list[str], turn: int, parts: list[dict]) -> None:
         if self.voice_off:
             return
-        await self.app.reader.start(self.doc, {"thread_id": self.thread_id, "turn": turn, "parts": parts}, targets,
+        hid = self.thread.get("history_id")
+        source = {"history_id": hid} if turn == 0 and hid else {"thread_id": self.thread_id, "turn": turn}
+        await self.app.reader.start(self.doc, {**source, "parts": parts}, targets,
                                     voice_speed=float(self.app.settings["voice_speed"]))
         self.doc.following = True
 
@@ -834,7 +984,9 @@ class ThreadScreen(Screen):
         if b is None or b.kind != "section":
             return
         try:
-            r = await self.app.http.post(f"/threads/{self.thread_id}/turns/{b.turn}/sections/{b.n}/summary", timeout=30)
+            url = (f"/history/{b.data['history']}/sections/{b.n}/summary" if b.data.get("history")
+                   else f"/threads/{self.thread_id}/turns/{b.turn}/sections/{b.n}/summary")
+            r = await self.app.http.post(url, timeout=90)  # a gateway gets 30 s, then the local fallback
             r.raise_for_status()
             b.said, b.show_said = r.json()["text"], True
         except (httpx.HTTPError, ValueError, KeyError):
@@ -848,7 +1000,8 @@ class ThreadScreen(Screen):
         if b is None or b.kind != "section" or self.busy:
             return
         quote = "\n".join("> " + x for x in b.text.splitlines())
-        self.send(f"Go deeper on §{b.n} of your last answer:\n{quote}")
+        what = "the message I heard" if b.data.get("history") else "your last answer"
+        self.send(f"Go deeper on §{b.n} of {what}:\n{quote}")
 
     def action_open_step(self) -> None:
         b = self.doc.current()
@@ -859,15 +1012,57 @@ class ThreadScreen(Screen):
 
     @work(group="panel")
     async def action_conclusion(self) -> None:
-        self.app.notify("drafting a conclusion…")
+        if self.drafting:
+            self.app.notify("A conclusion is already being drafted", severity="warning")
+            return
+        self.drafting = time.monotonic()
         try:
-            r = await self.app.http.post(f"/threads/{self.thread_id}/conclusion", timeout=180)
+            r = await self.app.http.post(f"/threads/{self.thread_id}/conclusion", timeout=240)
             r.raise_for_status()
             text = r.json()["text"]
-        except (httpx.HTTPError, ValueError, KeyError):
-            self.app.notify("The thread model isn't answering", severity="warning")
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
+            why = error_detail(exc) or ("parleyd didn't answer in time" if isinstance(exc, httpx.TimeoutException)
+                                        else "the thread model isn't answering")
+            self.app.notify(f"No conclusion: {why}", severity="warning", timeout=12)
             return
-        await self.app.push_screen_wait(ConclusionModal(text))
+        finally:
+            self.drafting = 0.0
+        t = self.thread
+        by = (t.get("label") or "the thread model") + (f" on {t['host']}" if t.get("remote") and t.get("host") else "")
+        await self.app.push_screen_wait(ConclusionModal(text, by))
+
+    @work(group="panel")
+    async def action_pick_model(self) -> None:
+        """Switch the model the next turn runs on: escalate to the AI gateway, or come back."""
+        if self.busy:
+            self.app.notify("Switch models when this answer is done", severity="warning")
+            return
+        try:
+            r = await self.app.http.get("/thread-models", timeout=10)
+            r.raise_for_status()
+            choices = r.json()["models"]
+        except (httpx.HTTPError, ValueError, KeyError):
+            self.app.notify("parleyd couldn't list the thread models", severity="warning")
+            return
+        current = self.thread.get("model", "")
+        options = model_options(choices, current, "this thread")
+        if len(options) < 2:
+            self.app.notify("Only one thread model is configured (set PARLEY_GATEWAY_URL to add a gateway)")
+            return
+        spec = await self.app.push_screen_wait(PickerModal("model for this thread", options))
+        if spec is None or spec == current:
+            return
+        try:
+            r = await self.app.http.put(f"/threads/{self.thread_id}/model",
+                                        json={"model": spec, "window_hint": self._window_hint()}, timeout=30)
+            r.raise_for_status()
+            self.thread.update(r.json())
+        except (httpx.HTTPError, ValueError) as exc:
+            self.app.notify(f"Couldn't switch models {error_detail(exc)}".strip(), severity="warning")
+            return
+        self.draw_top()
+        t = self.thread
+        self.app.notify(f"next turn runs on {t.get('label')}" + (f" via {t.get('host')}" if t.get("remote") else " (local)"))
 
     @work(group="panel")
     async def action_context(self) -> None:
