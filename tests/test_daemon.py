@@ -570,3 +570,167 @@ async def test_no_prefetch_while_muted(tmp_path):
         await asyncio.sleep(0.05)
         assert len(tts.calls) == calls and "Unheard." not in llm.calls
         await c.post(f"/played/{first['id']}", json={"status": "ok"})
+
+
+# --- M7: history, hold, replay ------------------------------------------------------
+
+
+async def play_one(c, sid, text, status="ok"):
+    await c.post("/enqueue", json=body(sid, text=text))
+    item = (await c.get("/next?wait=1")).json()
+    await c.post(f"/played/{item['id']}", json={"status": status})
+    return item
+
+
+async def test_played_lines_are_recorded(tmp_path):
+    app = kokoro_app(tmp_path, FakeTTS())
+    async with client(app) as c:
+        a = await play_one(c, "a", "## Done\nFirst line. With more detail after it.")
+        b = await play_one(c, "b", "Second line.", status="say")
+        hist = (await c.get("/history")).json()
+        assert [h["id"] for h in hist] == [b["id"], a["id"]]  # newest first
+        assert hist[1]["text"] == "api: First line." and hist[1]["has_audio"] and hist[1]["voice"] == "kokoro"
+        assert not hist[0]["has_audio"] and hist[0]["voice"] == "say"
+        entry = (await c.get(f"/history/{a['id']}")).json()
+        assert "With more detail" in entry["original"] and entry["timings"][0]["word"] == "api:"
+        assert (await c.get(f"/history/{a['id']}/audio")).content == b"ID3fake-mp3:api: First line."
+
+
+async def test_failed_lines_are_not_recorded(tmp_path):
+    app = kokoro_app(tmp_path, FakeTTS())
+    async with client(app) as c:
+        await play_one(c, "a", "Lost.", status="failed")
+        assert (await c.get("/history")).json() == []
+
+
+async def test_history_filters_and_search(tmp_path):
+    app = kokoro_app(tmp_path, FakeTTS())
+    async with client(app) as c:
+        await c.post("/enqueue", json=body("a", repo="api", text="Fixed the pager."))
+        i = (await c.get("/next?wait=1")).json(); await c.post(f"/played/{i['id']}", json={"status": "ok"})
+        await c.post("/enqueue", json=body("w", repo="web", text="Renamed the page."))
+        i = (await c.get("/next?wait=1")).json(); await c.post(f"/played/{i['id']}", json={"status": "ok"})
+        assert [h["repo"] for h in (await c.get("/history?repo=web")).json()] == ["web"]
+        assert [h["repo"] for h in (await c.get("/history?q=pager")).json()] == ["api"]
+
+
+async def test_say_line_gets_a_clip_on_demand(tmp_path):
+    tts = FakeTTS()
+    app = kokoro_app(tmp_path, tts)
+    async with client(app) as c:
+        b = await play_one(c, "b", "Spoken with say.", status="say")
+        r = await c.get(f"/history/{b['id']}/audio")
+        assert r.status_code == 200 and r.content == b"ID3fake-mp3:api: Spoken with say."
+        assert (await c.get(f"/history/{b['id']}/timings")).json()["timings"]
+        tts.up = False
+        assert (await c.get(f"/history/{b['id']}/audio")).status_code == 200  # cached now
+
+
+async def test_full_message_synthesized_once(tmp_path):
+    tts = FakeTTS()
+    app = kokoro_app(tmp_path, tts)
+    async with client(app) as c:
+        a = await play_one(c, "a", "## Done\nFirst sentence. Second sentence with `code` in it.\n\n```\nx=1\n```")
+        full = (await c.post(f"/history/{a['id']}/full")).json()
+        assert full["text"] == "Done. First sentence. Second sentence with code in it."
+        again = (await c.post(f"/history/{a['id']}/full")).json()
+        assert again == full and tts.calls.count(full["text"]) == 1
+        assert (await c.get(full["audio_url"])).content == b"ID3fake-mp3:" + full["text"].encode()
+
+
+async def test_hold_pauses_live_lines_and_replay_goes_first(tmp_path):
+    app = kokoro_app(tmp_path, FakeTTS())
+    async with client(app) as c:
+        a = await play_one(c, "a", "Earlier line.")
+        await c.post("/hold")
+        await c.post("/enqueue", json=body("b", text="Live line."))
+        assert (await c.get("/next?wait=0.2")).status_code == 204  # held: live line waits
+        await c.post(f"/replay/{a['id']}")
+        r = (await c.get("/next?wait=1")).json()
+        assert r["kind"] == "replay" and r["history_id"] == a["id"] and r["audio_url"] == f"/history/{a['id']}/audio"
+        assert (await c.post(f"/played/{r['id']}", json={"status": "ok"})).status_code == 200
+        assert len((await c.get("/history")).json()) == 1  # replays aren't recorded again
+        await c.post("/release")
+        assert (await c.get("/next?wait=1")).json()["text"] == "api: Live line."
+
+
+async def test_hold_lapses_without_renewal(tmp_path, monkeypatch):
+    import parley.daemon as d
+
+    monkeypatch.setattr(d, "HOLD_S", 0.1)
+    app = kokoro_app(tmp_path, FakeTTS())
+    async with client(app) as c:
+        await c.post("/hold")
+        await c.post("/enqueue", json=body("b", text="Not stuck."))
+        await asyncio.sleep(0.15)
+        assert (await c.get("/next?wait=1")).json()["text"] == "api: Not stuck."
+
+
+async def test_replay_full_message(tmp_path):
+    app = kokoro_app(tmp_path, FakeTTS())
+    async with client(app) as c:
+        a = await play_one(c, "a", "One. Two.")
+        await c.post(f"/replay/{a['id']}?full=true")
+        r = (await c.get("/next?wait=1")).json()
+        assert r["audio_url"] == f"/history/{a['id']}/full/audio" and r["text"] == "One. Two."
+
+
+async def test_history_pruned_with_clips(tmp_path):
+    import time as t
+
+    from parley.history import History
+
+    h = History(tmp_path)
+    clip = tmp_path / "audio" / "old.mp3"
+    clip.write_bytes(b"x"); clip.with_suffix(".json").write_text('{"timings": []}')
+    (tmp_path / "audio" / "old.full.mp3").write_bytes(b"x")
+    h.record(id="old", repo="api", session="s", kind="stop", via="trim", voice="kokoro", text="t", original="o",
+             audio=clip, played_at=t.time() - 8 * 86400)
+    h.record(id="new", repo="api", session="s", kind="stop", via="trim", voice="say", text="t", original="o", audio=None)
+    assert h.prune(7) == 1
+    assert [e.id for e in h.list()] == ["new"]
+    assert list((tmp_path / "audio").iterdir()) == []
+
+
+# --- lead-in silence -----------------------------------------------------------------
+
+
+async def test_kokoro_gets_a_lead_in_pause_and_text_tags_are_removed():
+    import base64
+
+    from parley.tts import Kokoro
+
+    sent = {}
+
+    def handler(request):
+        sent.update(json.loads(request.read()))
+        return httpx.Response(200, json={"audio": base64.b64encode(b"mp3").decode(),
+                                         "timestamps": [{"word": "api", "start_time": 0.35, "end_time": 0.6}]})
+
+    k = Kokoro("http://kokoro", lead_in=0.35)
+    k._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    speech = await k.speak("api: [pause:9s]Done.")
+    assert sent["input"] == "[pause:0.35s]api: Done."
+    assert speech.timings[0]["start"] == 0.35  # Kokoro's timings already include the pause
+    k.lead_in = 0
+    await k.speak("api: Done.")
+    assert sent["input"] == "api: Done."
+    await k.close()
+
+
+async def test_concurrent_full_requests_synthesize_once(tmp_path):
+    tts = FakeTTS(delay=0.1)
+    app = kokoro_app(tmp_path, tts)
+    async with client(app) as c:
+        a = await play_one(c, "a", "One. Two.")
+        n = len(tts.calls)
+        r1, r2 = await asyncio.gather(c.post(f"/history/{a['id']}/full"), c.post(f"/replay/{a['id']}?full=true"))
+        assert r1.status_code == 200 and r2.status_code == 200
+        assert len(tts.calls) == n + 1
+
+
+def test_synth_timeout_grows_with_text():
+    from parley.tts import TIMEOUT_S, synth_timeout
+
+    assert synth_timeout("short line") == TIMEOUT_S
+    assert synth_timeout("x" * 4000) == 80

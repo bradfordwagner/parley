@@ -239,7 +239,7 @@ case "${1:-}" in
       sleep 0.1
     done
     [ -n "$up" ] || { echo "parleyd did not answer on $health" >&2; exit 1; }
-    "$repo/host/parley-player" &
+    PARLEY_BIN="$repo/.venv/bin/parley" "$repo/host/parley-player" &
     echo "parley running: finish a Claude Code turn to hear it. Ctrl-C to stop."
     wait
     ;;

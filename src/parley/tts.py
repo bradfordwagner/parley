@@ -8,6 +8,7 @@ timestamps). When Kokoro is unreachable the client says so quickly and stays
 from __future__ import annotations
 
 import base64
+import re
 import time
 from dataclasses import dataclass
 
@@ -16,12 +17,18 @@ import httpx
 TIMEOUT_S = 15.0       # synthesis of one sentence; MPS warm-up can take a few seconds
 CONNECT_TIMEOUT_S = 1.0
 DOWN_FOR_S = 15.0      # after a failure, skip Kokoro for this long, then try again
+_PAUSE_TAG = re.compile(r"\[pause:[^\]]*\]", re.IGNORECASE)
 
 
 @dataclass
 class Speech:
     audio: bytes                      # mp3
     timings: list[dict]               # [{"word", "start", "end"}], seconds
+
+
+def synth_timeout(text: str) -> float:
+    """15 s covers one sentence; a full message (up to 4,000 characters) needs longer."""
+    return max(TIMEOUT_S, len(text) / 50)
 
 
 class TTSError(Exception):
@@ -31,10 +38,13 @@ class TTSError(Exception):
 
 
 class Kokoro:
-    def __init__(self, url: str, voice: str = "af_heart", speed: float = 1.0):
+    def __init__(self, url: str, voice: str = "af_heart", speed: float = 1.0, lead_in: float = 0.35):
         self.url = url.rstrip("/")
         self.voice = voice
         self.speed = speed
+        # Silence before the first word (Kokoro pause tag): Kokoro starts speech at the very
+        # first sample, and the opening "<repo>:" came out swallowed. Its timings include it.
+        self.lead_in = max(0.0, lead_in)
         self._down_until = 0.0
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(TIMEOUT_S, connect=CONNECT_TIMEOUT_S))
 
@@ -50,6 +60,10 @@ class Kokoro:
         except httpx.HTTPError:
             return False
 
+    def _with_lead_in(self, text: str) -> str:
+        text = " ".join(_PAUSE_TAG.sub(" ", text).split())  # only parley adds pauses
+        return f"[pause:{self.lead_in:.2f}s]{text}" if self.lead_in > 0 else text
+
     async def close(self) -> None:
         await self._client.aclose()
 
@@ -62,12 +76,13 @@ class Kokoro:
                 f"{self.url}/dev/captioned_speech",
                 json={
                     "model": "kokoro",
-                    "input": text,
+                    "input": self._with_lead_in(text),
                     "voice": self.voice,
                     "speed": self.speed,
                     "response_format": "mp3",
                     "stream": False,
                 },
+                timeout=httpx.Timeout(synth_timeout(text), connect=CONNECT_TIMEOUT_S),
             )
             r.raise_for_status()
             data = r.json()

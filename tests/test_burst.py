@@ -8,6 +8,8 @@ with `say` replaced by a stub that logs start/end times and takes 0.3 s.
 from __future__ import annotations
 
 import os
+import sys
+import tempfile
 import shutil
 import socket
 import subprocess
@@ -56,16 +58,19 @@ def test_three_sessions_spoken_in_turn(tmp_path, kokoro_up):
         f'perl -MTime::HiRes=time -e \'printf "end %.3f\\n", time\' >> {log}\n'
     )
     (stub / "say").chmod(0o755)
-    # mpv stub: logs the clip's content (the fake TTS writes "ID3fake-mp3:<sentence>").
-    (stub / "mpv").write_text(
-        "#!/bin/sh\n"
-        "for a; do f=$a; done\n"
-        f'perl -MTime::HiRes=time -e \'printf "start %.3f %s\\n", time, $ARGV[0]\' "$(cut -c13- "$f")" >> {log}\n'
-        "sleep 0.3\n"
-        f'perl -MTime::HiRes=time -e \'printf "end %.3f\\n", time\' >> {log}\n'
-    )
+    # The fake mpv (tests/fake_mpv.py) speaks mpv's IPC and logs each clip's content.
+    (stub / "mpv").write_text(f'#!/bin/sh\nexec python3 "{ROOT / "tests/fake_mpv.py"}" "$@"\n')
     (stub / "mpv").chmod(0o755)
-    env = {**os.environ, "PATH": f"{stub}:{os.environ['PATH']}", "PARLEY_PORT": str(port)}
+    sock = Path(tempfile.mkdtemp(prefix="pm", dir="/tmp")) / "mpv.sock"  # unix socket paths must be short
+    env = {
+        **os.environ,
+        "PATH": f"{stub}:{os.environ['PATH']}",
+        "PARLEY_PORT": str(port),
+        "PARLEY_HOME": str(tmp_path / "home"),
+        "PARLEY_MPV_SOCKET": str(sock),
+        "PARLEY_BIN": str(Path(sys.executable).parent / "parley"),
+        "FAKE_MPV_LOG": str(log),
+    }
 
     player = subprocess.Popen([str(ROOT / "host/parley-player")], env=env)
     try:

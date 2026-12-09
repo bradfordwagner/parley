@@ -1,0 +1,141 @@
+"""Played-line history in SQLite (~/.parley/data/history.db), for the replay TUI.
+
+One row per line the player finished (status ok or say): when, which repo and
+session, the spoken sentence, the original message, the clip and its word timings.
+Clips live next to the spool as audio/<id>.mp3 (+ .json timings); the row points
+at them. Rows and their clips are pruned together after PARLEY_HISTORY_DAYS.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+MAX_ORIGINAL_CHARS = 20_000
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS history (
+    id          TEXT PRIMARY KEY,   -- the item id (job id, or rollup-<id>)
+    played_at   REAL NOT NULL,      -- unix seconds
+    repo        TEXT NOT NULL,
+    session     TEXT NOT NULL,
+    kind        TEXT NOT NULL,      -- stop | notify | rollup
+    via         TEXT NOT NULL,      -- model | trim
+    voice       TEXT NOT NULL,      -- kokoro | say
+    text        TEXT NOT NULL,      -- the sentence that was spoken
+    original    TEXT NOT NULL,      -- the message it came from (capped)
+    audio       TEXT,               -- clip file name in audio/, or NULL
+    timings     TEXT                -- JSON [{"word","start","end"}], or NULL
+);
+CREATE INDEX IF NOT EXISTS history_played_at ON history (played_at DESC);
+CREATE INDEX IF NOT EXISTS history_repo ON history (repo, played_at DESC);
+"""
+
+
+@dataclass
+class Entry:
+    id: str
+    played_at: float
+    repo: str
+    session: str
+    kind: str
+    via: str
+    voice: str
+    text: str
+    original: str
+    audio: str | None
+    timings: list[dict] | None
+
+    def summary(self) -> dict:
+        """The list view: everything except the (long) original message and timings."""
+        d = asdict(self)
+        d.pop("original")
+        d.pop("timings")
+        d["has_audio"] = self.audio is not None
+        return d
+
+
+class History:
+    def __init__(self, data_dir: Path):
+        self.data_dir = data_dir
+        self.audio_dir = data_dir / "audio"
+        self.audio_dir.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(data_dir / "history.db", check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(SCHEMA)
+        self.db.commit()
+
+    def close(self) -> None:
+        self.db.close()
+
+    def record(
+        self, *, id: str, repo: str, session: str, kind: str, via: str, voice: str,
+        text: str, original: str, audio: Path | None, played_at: float | None = None,
+    ) -> Entry:
+        timings = None
+        if audio is not None:
+            meta = audio.with_suffix(".json")
+            try:
+                timings = json.loads(meta.read_text()).get("timings")
+            except (OSError, ValueError):
+                timings = None
+        entry = Entry(
+            id=id, played_at=played_at or time.time(), repo=repo, session=session, kind=kind,
+            via=via, voice=voice, text=text, original=(original or "")[:MAX_ORIGINAL_CHARS],
+            audio=audio.name if audio is not None else None, timings=timings,
+        )
+        self.db.execute(
+            "INSERT OR REPLACE INTO history VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (entry.id, entry.played_at, entry.repo, entry.session, entry.kind, entry.via, entry.voice,
+             entry.text, entry.original, entry.audio, json.dumps(timings) if timings is not None else None),
+        )
+        self.db.commit()
+        return entry
+
+    def set_audio(self, id: str, audio: Path, timings: list[dict]) -> None:
+        self.db.execute("UPDATE history SET audio=?, timings=? WHERE id=?", (audio.name, json.dumps(timings), id))
+        self.db.commit()
+
+    def _entry(self, row: sqlite3.Row) -> Entry:
+        d = dict(row)
+        d["timings"] = json.loads(d["timings"]) if d["timings"] else None
+        return Entry(**d)
+
+    def get(self, id: str) -> Entry | None:
+        row = self.db.execute("SELECT * FROM history WHERE id=?", (id,)).fetchone()
+        return self._entry(row) if row else None
+
+    def list(self, repo: str | None = None, query: str | None = None, limit: int = 100) -> list[Entry]:
+        sql, args = "SELECT * FROM history WHERE 1=1", []
+        if repo:
+            sql += " AND repo = ?"
+            args.append(repo)
+        if query:
+            sql += " AND (text LIKE ? OR original LIKE ?)"
+            args += [f"%{query}%", f"%{query}%"]
+        sql += " ORDER BY played_at DESC LIMIT ?"
+        args.append(max(1, min(limit, 1000)))
+        return [self._entry(r) for r in self.db.execute(sql, args)]
+
+    def audio_path(self, entry: Entry) -> Path | None:
+        if entry.audio is None:
+            return None
+        p = self.audio_dir / entry.audio
+        return p if p.exists() else None
+
+    def prune(self, days: float, now: float | None = None) -> int:
+        """Delete rows older than `days`, with their clips (and any full-message clips)."""
+        cutoff = (now or time.time()) - days * 86400
+        old = self.db.execute("SELECT id, audio FROM history WHERE played_at < ?", (cutoff,)).fetchall()
+        for row in old:
+            for name in (row["audio"], f"{row['id']}.full.mp3"):
+                if name:
+                    p = self.audio_dir / name
+                    p.unlink(missing_ok=True)
+                    p.with_suffix(".json").unlink(missing_ok=True)
+        self.db.execute("DELETE FROM history WHERE played_at < ?", (cutoff,))
+        self.db.commit()
+        return len(old)
