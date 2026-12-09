@@ -60,8 +60,12 @@ case "${1:-}" in
     [ "$model" != "off" ] || { echo "parley-service: PARLEY_THREAD_MODEL is off; threads are disabled" >&2; exit 1; }
     echo "parley-service: thread model $model on 127.0.0.1:$port"
     # Offline, as for the summary server. Thinking is switched on per request by parleyd.
+    # One prompt at a time and a capped prompt cache: threads send up to a 32k-token window,
+    # and batched prefills plus ten cached windows ran Metal out of memory (the server then
+    # keeps answering /v1/models while every completion fails with "generation thread died").
     HF_HOME="$parley_home/models" HF_HUB_OFFLINE=1 \
-      exec "$server" --model "$model" --host 127.0.0.1 --port "$port" --log-level WARNING
+      exec "$server" --model "$model" --host 127.0.0.1 --port "$port" --log-level WARNING \
+        --prompt-concurrency 1 --decode-concurrency 2 --prompt-cache-bytes 4G
     ;;
   player)
     exec "$(dirname "$0")/parley-player"
@@ -75,9 +79,16 @@ case "${1:-}" in
     docker info >/dev/null 2>&1 || { echo "parley-service: Docker did not come up; run: parley start" >&2; exit 1; }
     echo "parley-service: starting parleyd and the forwarder"
     files=(-f "$repo/compose.yaml")
-    # Read-only mounts for folders granted to threads (generated from ~/.parley/roots).
+    # The override (granted-folder mounts, and the gateway relay when PARLEY_GATEWAY_URL is set) is
+    # rebuilt from ~/.parley/roots and ~/.parley/env, so a gateway removed from the env file is gone
+    # after a reboot too. It uses parley's own uv-tool Python; if that fails, the last override stays.
+    py="${PARLEY_TOOL_PYTHON:-$HOME/.local/share/uv/tools/parley/bin/python}"
+    if [ -x "$py" ]; then
+      PARLEY_HOME="$parley_home" "$py" -c 'import os; from pathlib import Path; from parley import roots; roots.write_override(Path(os.environ["PARLEY_HOME"]))' \
+        || echo "parley-service: could not rebuild compose.override.yaml; using the last one" >&2
+    fi
     [ -f "$parley_home/compose.override.yaml" ] && files+=(-f "$parley_home/compose.override.yaml")
-    exec docker compose "${files[@]}" --project-directory "$repo" up -d
+    exec docker compose "${files[@]}" --project-directory "$repo" up -d --remove-orphans
     ;;
   *)
     sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2

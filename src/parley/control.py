@@ -209,9 +209,28 @@ def rows(s: Settings) -> list[Row]:
         state = c.get(svc, "absent")
         ok = state == "running" and (svc != "parleyd" or healthy("daemon", s))
         out.append(Row(svc, "docker", state == "running", ok, state if svc != "parleyd" else f"127.0.0.1:{p['daemon']}, {state}"))
+    gw = (os.environ.get("PARLEY_GATEWAY_URL") or "").strip().rstrip("/")
+    if gw:
+        state = c.get("gateway-relay", "absent")
+        out.append(Row("gateway-relay", "docker", state == "running", state == "running", f"{state}, route to the gateway"))
+        out.append(gateway_row(s))
     pid = agent_pid("player")
     out.append(Row("player", "launchd" if agent_installed("player") else "not installed", bool(pid), bool(pid), f"pid {pid}" if pid else ""))
     return out
+
+
+def gateway_row(s: Settings) -> Row:
+    """The opt-in AI gateway as parleyd reaches it, through gateway-relay. The host never calls the
+    gateway itself: that route is the only one out (CLAUDE.md, "Nothing leaves the machine")."""
+    r = _get(f"http://127.0.0.1:{s.port}/gateway", timeout=10.0)
+    try:
+        g = r.json() if r is not None and r.status_code == 200 else None
+    except ValueError:
+        g = None
+    if not isinstance(g, dict):
+        return Row("gateway", "remote", False, False, "unknown: parleyd isn't answering")
+    ok = bool(g.get("ok"))
+    return Row("gateway", "remote", ok, ok, f"{g.get('detail', '')} (via gateway-relay)")
 
 
 def health_json(s: Settings) -> dict:
@@ -270,7 +289,12 @@ def start(names: list[str], s: Settings) -> None:
         if name == "daemon":
             print("starting parleyd and the forwarder ...")
             try:
-                compose("up", "-d", "--build", "--quiet-pull", quiet=True)
+                # Picks up a changed PARLEY_GATEWAY_URL (the relay and parleyd's route to it).
+                roots.write_override(s.home)
+            except (ValueError, roots.RootError) as exc:
+                sys.exit(f"parley: {exc}")
+            try:
+                compose("up", "-d", "--build", "--quiet-pull", "--remove-orphans", quiet=True)
             except subprocess.CalledProcessError as exc:
                 sys.exit(f"parley: docker compose up failed:\n{(exc.stderr or exc.stdout or '').strip()}")
         elif name == "mlx-thread" and thread_server() != "own":
@@ -374,7 +398,8 @@ def apply_roots(s: Settings, quiet: bool = False) -> bool:
     if docker_up() and containers().get("parleyd") == "running":
         if not quiet:
             print("recreating parleyd so its read-only mounts match ...")
-        r = compose("up", "-d", "parleyd", quiet=True, check=False)
+        # Every service, not just parleyd: a changed PARLEY_GATEWAY_URL adds, changes or removes gateway-relay.
+        r = compose("up", "-d", "--remove-orphans", quiet=True, check=False)
         if r.returncode != 0:
             # The old container (and its old mounts) is still running: say so, don't report a remount.
             raise RuntimeError(f"docker compose up failed: {(r.stderr or r.stdout or '').strip()[:300]}")
@@ -410,5 +435,5 @@ def cmd_roots(args, s: Settings) -> None:
         print(f"revoked: {folder}")
     try:
         apply_roots(s)
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError, roots.RootError) as exc:  # ValueError: a malformed PARLEY_GATEWAY_URL
         sys.exit(f"parley roots: {exc}")

@@ -17,6 +17,11 @@ mount the folder, so the turn is asked again afterwards).
 
 Every turn, thinking, tool call and result is saved as it happens. A turn streams
 as events (`Event`), which parleyd sends to the TUI as NDJSON.
+
+Each thread names its backend (`Backends`): `local`, the MLX thread server, or
+`gateway:<model>`, a model behind an opt-in OpenAI-compatible AI gateway such as
+LiteLLM. A thread can switch between them; its spoken summaries come from the
+same model that answers.
 """
 
 from __future__ import annotations
@@ -36,6 +41,7 @@ from typing import AsyncIterator
 import httpx
 
 from . import roots
+from .llm import LLMError
 
 CHARS_PER_TOKEN = 4  # rough, for budgets; Qwen's tokenizer averages a little under this on English
 DEFAULT_WINDOW = 32_768
@@ -280,14 +286,29 @@ def build_context(
         log = git_text(root, "log", "-5", "--stat", "--no-color", "--no-ext-diff")
         diff = git_text(root, "diff", "--no-color", "--no-ext-diff", "--no-textconv")
         seed.append(Layer("git", f"log -5 · diff · {root}", f"$ git log -5 --stat\n{log}\n$ git diff\n{diff}"))
-    # Fit the seed: cut the largest layer first, so a huge diff can't push out the message.
+    _fit_seed(seed, budget)
+    return layers + seed
+
+
+SEED_NAMES = ("heard + full message", "transcript", "git")
+
+
+def _fit_seed(seed: list[Layer], budget: int) -> None:
+    """Cut the largest layer first, so a huge diff can't push out the message."""
     while sum(x.tokens for x in seed) > budget and seed:
         big = max(seed, key=lambda x: x.tokens)
         over = sum(x.tokens for x in seed) - budget
         big.text = cut(big.text, max(200, big.tokens - over - 20), " to fit the seed")
         if big.tokens <= 220:
             break
-    return layers + seed
+
+
+def refit_context(context: list[dict], window: int) -> list[dict]:
+    """A thread's stored context, its seed cut again to fit a smaller window (a switch from a
+    large gateway window back to the local model): the system prompt can't be trimmed per turn."""
+    layers = [Layer(c["name"], c["source"], c["text"]) for c in context]
+    _fit_seed([x for x in layers if x.name in SEED_NAMES], int(window * SEED_SHARE))
+    return [x.to_dict() for x in layers]
 
 
 # --- tools -------------------------------------------------------------------------------
@@ -462,7 +483,8 @@ CREATE TABLE IF NOT EXISTS threads (
     transcript_path TEXT NOT NULL DEFAULT '',
     title           TEXT NOT NULL DEFAULT '',
     window          INTEGER NOT NULL,
-    context         TEXT NOT NULL          -- JSON [Layer], the snapshot the thread started with
+    context         TEXT NOT NULL,         -- JSON [Layer], the snapshot the thread started with
+    model           TEXT NOT NULL DEFAULT 'local'  -- backend: local | gateway:<model>
 );
 CREATE INDEX IF NOT EXISTS threads_updated ON threads (updated_at DESC);
 CREATE INDEX IF NOT EXISTS threads_history ON threads (history_id);
@@ -511,6 +533,7 @@ class Thread:
     title: str
     window: int
     context: list[dict]
+    model: str = "local"
 
     def summary(self) -> dict:
         d = asdict(self)
@@ -523,20 +546,24 @@ class Store:
         self.db = sqlite3.connect(data_dir / "history.db", check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(threads)")}
+        if "model" not in cols:  # threads from before M9 ran on the local model
+            self.db.execute("ALTER TABLE threads ADD COLUMN model TEXT NOT NULL DEFAULT 'local'")
         self.db.commit()
 
     def close(self) -> None:
         self.db.close()
 
     def create(self, *, repo: str, history_id: str, heard: str, cwd: str, transcript_path: str,
-               window: int, context: list[Layer]) -> Thread:
+               window: int, context: list[Layer], model: str = "local") -> Thread:
         now = time.time()
         t = Thread(uuid.uuid4().hex[:12], now, now, repo, history_id, heard, cwd, transcript_path, "",
-                   window, [x.to_dict() for x in context])
+                   window, [x.to_dict() for x in context], model)
         self.db.execute(
-            "INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO threads (id, created_at, updated_at, repo, history_id, heard, cwd, transcript_path,"
+            " title, window, context, model) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (t.id, t.created_at, t.updated_at, t.repo, t.history_id, t.heard, t.cwd, t.transcript_path,
-             t.title, t.window, json.dumps(t.context)),
+             t.title, t.window, json.dumps(t.context), t.model),
         )
         self.db.commit()
         return t
@@ -610,6 +637,17 @@ class Store:
         self.db.execute("UPDATE thread_turns SET meta=? WHERE thread_id=? AND n=?", (json.dumps(merged), thread_id, n))
         self.db.commit()
         return merged
+
+    def set_model(self, thread_id: str, model: str, window: int, context: list[dict] | None = None) -> Thread | None:
+        """Switch the backend that answers the next turn; the window (and, when given, the context
+        refitted to it) follows the new model."""
+        if context is not None:
+            self.db.execute("UPDATE threads SET model=?, window=?, context=? WHERE id=?",
+                            (model, window, json.dumps(context), thread_id))
+        else:
+            self.db.execute("UPDATE threads SET model=?, window=? WHERE id=?", (model, window, thread_id))
+        self.db.commit()
+        return self.get(thread_id)
 
     def truncate_after(self, thread_id: str, n: int) -> None:
         """Drop turns after `n` (regenerate drops the last answer)."""
@@ -694,22 +732,58 @@ class Event:
         return json.dumps({"type": self.type, **self.data})
 
 
-class ThreadModel:
-    """Streaming OpenAI-style chat with tools, for the thread server (or any compatible endpoint)."""
+LOCAL = "local"
+GATEWAY = "gateway:"
+# A closed think block, or one cut off by max_tokens (no closing tag): never speak reasoning.
+_THINK = re.compile(r"<think>.*?(?:</think>|$)", re.DOTALL)
+REMOTE_REASONING_ROOM = 2048
 
-    def __init__(self, url: str):
+
+class ThreadModel:
+    """Streaming OpenAI-style chat with tools: the MLX thread server, or a model behind an AI gateway.
+
+    Local (`remote=False`): `model` is "default_model" (whatever the server loaded) and thinking is
+    switched with Qwen's `chat_template_kwargs`. Remote: the gateway's model name, a bearer key and
+    an optional proxy (Compose's gateway relay); the thinking switch is sent until the gateway
+    refuses it for that model."""
+
+    def __init__(self, url: str, *, model: str = "default_model", api_key: str = "", proxy: str = "",
+                 remote: bool = False, label: str = "", max_window: int = 0, transport=None, host_header: str = ""):
         self.url = url.rstrip("/")
-        self._client = httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=CONNECT_TIMEOUT_S))
+        self.model = model
+        self.remote = remote
+        self.label = label or ("local" if not remote else model)
+        self.max_window = max_window
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        if host_header:
+            # Through the http relay the URL names gateway-relay; a name-based proxy in front of
+            # the gateway needs the real host.
+            headers["Host"] = host_header
+        headers = headers or None
+        self._client = httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=CONNECT_TIMEOUT_S),
+                                         headers=headers, proxy=None if transport else (proxy or None),
+                                         transport=transport)
         self._window: int | None = None
+        self.thinking_switch = True  # send chat_template_kwargs until a gateway refuses it
 
     async def close(self) -> None:
         await self._client.aclose()
 
     async def ping(self) -> bool:
         try:
-            return (await self._client.get(f"{self.url}/v1/models", timeout=1.0)).status_code == 200
+            return (await self._client.get(f"{self.url}/v1/models", timeout=3.0 if self.remote else 1.0)).status_code == 200
         except httpx.HTTPError:
             return False
+
+    async def list_models(self) -> list[str]:
+        """Model names the endpoint serves (a gateway's configured models). Raises httpx.HTTPError."""
+        r = await self._client.get(f"{self.url}/v1/models", timeout=5.0)
+        r.raise_for_status()
+        return [m["id"] for m in r.json().get("data", []) if isinstance(m, dict) and m.get("id")]
+
+    def _mine(self, name) -> bool:
+        # A gateway lists every model it serves; only this one's numbers count. MLX serves one.
+        return not self.remote or name == self.model
 
     async def window(self, hint: int | None = None) -> int:
         """The context window: the endpoint's own report, else the host's hint, else 32k."""
@@ -721,7 +795,8 @@ class ThreadModel:
             if r.status_code == 200:
                 for m in r.json().get("data", []):
                     info = m.get("model_info") or {}
-                    found = info.get("max_input_tokens") or info.get("max_tokens")
+                    if self._mine(m.get("model_name")):
+                        found = info.get("max_input_tokens") or info.get("max_tokens")
                     if found:
                         break
         except (httpx.HTTPError, ValueError, AttributeError):
@@ -730,7 +805,8 @@ class ThreadModel:
             try:
                 r = await self._client.get(f"{self.url}/v1/models", timeout=2.0)
                 for m in r.json().get("data", []) if r.status_code == 200 else []:
-                    found = m.get("context_length") or m.get("max_model_len") or m.get("context_window")
+                    if self._mine(m.get("id")):
+                        found = m.get("context_length") or m.get("max_model_len") or m.get("context_window")
                     if found:
                         break
             except (httpx.HTTPError, ValueError, AttributeError):
@@ -738,64 +814,251 @@ class ThreadModel:
         if found:
             try:
                 self._window = int(found)
+                if self.max_window:
+                    # A 1M window would make every tool result and seed share huge (and costly).
+                    self._window = min(self._window, self.max_window)
                 return self._window
             except (TypeError, ValueError):
                 pass
         return int(hint) if hint else DEFAULT_WINDOW
 
+    def _body(self, messages: list[dict], *, thinking: bool, max_tokens: int, stream: bool) -> dict:
+        body = {"model": self.model, "messages": messages, "max_tokens": max_tokens, "stream": stream}
+        if stream:
+            body["stream_options"] = {"include_usage": True}
+        if self.thinking_switch:
+            # Qwen3.5's chat template reads this; mlx_lm.server passes it through, and so does
+            # LiteLLM to an OpenAI-compatible backend. A gateway that refuses it turns it off.
+            body["chat_template_kwargs"] = {"enable_thinking": thinking}
+        return body
+
+    def _refused_switch(self, status: int, text: str) -> bool:
+        """The gateway refused chat_template_kwargs: stop sending it to this model, and retry."""
+        if self.remote and self.thinking_switch and status in (400, 422) and \
+                ("chat_template_kwargs" in text or "UnsupportedParams" in text):
+            self.thinking_switch = False
+            return True
+        return False
+
+    async def chat(self, system: str, user: str, *, max_tokens: int = 60, timeout: float = 20.0,
+                   thinking: bool = False) -> str:
+        """One plain completion (spoken summaries, the conclusion). Raises LLMError, also for an empty reply."""
+        if self.remote and not thinking:
+            # Not every gateway model can switch thinking off, and a reasoning model spends its
+            # max_tokens thinking first: leave room for that, or the answer comes back empty.
+            max_tokens += REMOTE_REASONING_ROOM
+        msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        try:
+            for _ in range(2):
+                body = self._body(msgs, thinking=thinking, max_tokens=max_tokens, stream=False)
+                body["temperature"] = 0.0
+                r = await self._client.post(f"{self.url}/v1/chat/completions", json=body,
+                                            timeout=httpx.Timeout(timeout, connect=CONNECT_TIMEOUT_S))
+                if not self._refused_switch(r.status_code, r.text):
+                    break
+            if r.status_code != 200:
+                raise httpx.HTTPStatusError(f"model server returned {r.status_code}: {r.text[:300]}", request=r.request, response=r)
+            text = r.json()["choices"][0]["message"]["content"]
+            if not isinstance(text, str):
+                raise ValueError("no text in reply")
+        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
+            raise LLMError(f"{type(exc).__name__}: {exc}") from exc
+        text = _THINK.sub("", text)
+        if "</think>" in text:  # thinking templates that open the block themselves send only the close
+            text = text.rsplit("</think>", 1)[1]
+        text = text.strip()
+        if not text:
+            raise LLMError("the model returned no text (out of tokens while reasoning?)")
+        return text
+
     async def stream(self, messages: list[dict], *, tools: list | None, thinking: bool, max_tokens: int) -> AsyncIterator[dict]:
         """Yields {"reasoning": str} / {"content": str} deltas, then {"tool_calls": [...], "finish": str, "usage": {}}."""
-        body = {
-            "model": "default_model",
-            "messages": messages,
-            "max_tokens": max_tokens,
-            "stream": True,
-            "stream_options": {"include_usage": True},
-            "chat_template_kwargs": {"enable_thinking": thinking},
-        }
-        if tools:
-            body["tools"] = tools
         calls: dict[int, dict] = {}
         finish, usage = "", {}
-        async with self._client.stream("POST", f"{self.url}/v1/chat/completions", json=body) as r:
-            if r.status_code != 200:
-                text = (await r.aread()).decode(errors="replace")[:300]
-                raise httpx.HTTPStatusError(f"model server returned {r.status_code}: {text}", request=r.request, response=r)
-            async for line in r.aiter_lines():
-                if not line.startswith("data: ") or line.strip() == "data: [DONE]":
-                    continue
-                try:
-                    chunk = json.loads(line[6:])
-                except ValueError:
-                    continue
-                if chunk.get("usage"):
-                    usage = chunk["usage"]
-                for choice in chunk.get("choices") or []:
-                    delta = choice.get("delta") or {}
-                    rz = delta.get("reasoning") or delta.get("reasoning_content")
-                    if rz:
-                        yield {"reasoning": rz}
-                    if delta.get("content"):
-                        yield {"content": delta["content"]}
-                    for tc in delta.get("tool_calls") or []:
-                        slot = calls.setdefault(tc.get("index", len(calls)), {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
-                        if tc.get("id"):
-                            slot["id"] = tc["id"]
-                        fn = tc.get("function") or {}
-                        if fn.get("name"):
-                            slot["function"]["name"] += fn["name"]
-                        if fn.get("arguments"):
-                            args = fn["arguments"]
-                            slot["function"]["arguments"] += args if isinstance(args, str) else json.dumps(args)
-                    if choice.get("finish_reason"):
-                        finish = choice["finish_reason"]
+        for attempt in range(2):
+            body = self._body(messages, thinking=thinking, max_tokens=max_tokens, stream=True)
+            if tools:
+                body["tools"] = tools
+            async with self._client.stream("POST", f"{self.url}/v1/chat/completions", json=body) as r:
+                if r.status_code != 200:
+                    text = (await r.aread()).decode(errors="replace")
+                    if attempt == 0 and self._refused_switch(r.status_code, text):
+                        continue
+                    raise httpx.HTTPStatusError(f"model server returned {r.status_code}: {text[:300]}", request=r.request, response=r)
+                async for d in self._deltas(r, calls):
+                    if "usage" in d:
+                        usage = d["usage"]
+                    elif "finish" in d:
+                        finish = d["finish"]
+                    else:
+                        yield d
+                break
         out = [calls[k] for k in sorted(calls)]
         for i, c in enumerate(out):
             c["id"] = c["id"] or f"call_{i}"
         yield {"tool_calls": out, "finish": finish, "usage": usage}
 
+    @staticmethod
+    async def _deltas(r: httpx.Response, calls: dict[int, dict]) -> AsyncIterator[dict]:
+        """Content and reasoning deltas from one SSE response; tool-call fragments go into `calls`.
+        Also yields {"usage": ...} and {"finish": ...} for the caller to keep."""
+        async for line in r.aiter_lines():
+            if not line.startswith("data: ") or line.strip() == "data: [DONE]":
+                continue
+            try:
+                chunk = json.loads(line[6:])
+            except ValueError:
+                continue
+            if chunk.get("usage"):
+                yield {"usage": chunk["usage"]}
+            for choice in chunk.get("choices") or []:
+                delta = choice.get("delta") or {}
+                rz = delta.get("reasoning") or delta.get("reasoning_content")
+                if rz:
+                    yield {"reasoning": rz}
+                if delta.get("content"):
+                    yield {"content": delta["content"]}
+                for tc in delta.get("tool_calls") or []:
+                    slot = calls.setdefault(tc.get("index", len(calls)), {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                    if tc.get("id"):
+                        slot["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        slot["function"]["name"] += fn["name"]
+                    if fn.get("arguments"):
+                        args = fn["arguments"]
+                        slot["function"]["arguments"] += args if isinstance(args, str) else json.dumps(args)
+                if choice.get("finish_reason"):
+                    yield {"finish": choice["finish_reason"]}
+
 
 # --- the engine ----------------------------------------------------------------------------
+
+
+class Backends:
+    """The models a thread can run on: `local` (the MLX thread server) and, when PARLEY_GATEWAY_URL
+    is set, `gateway:<model>` for each model the gateway serves. One client per backend, reused."""
+
+    def __init__(self, settings, local_url: str):
+        self.s = settings
+        self.local_url = local_url
+        self._models: dict[str, ThreadModel] = {}
+        self._gateway: ThreadModel | None = None
+        self._prices: dict[str, tuple[float, float]] | None = None
+        self.transport = None  # tests: an httpx transport standing in for the servers
+
+    @property
+    def gateway_host(self) -> str:
+        # In Compose an http (or on-the-Mac) gateway's URL points at the relay; the override passes
+        # the real host so the picker and badges name where the text actually goes.
+        from urllib.parse import urlsplit
+        if getattr(self.s, "gateway_host", ""):
+            return self.s.gateway_host
+        return (urlsplit(self.s.gateway_url).hostname or "") if self.s.gateway_url else ""
+
+    def _gw(self, model: str = "") -> ThreadModel:
+        host_header = ""
+        if getattr(self.s, "gateway_host", ""):
+            from urllib.parse import urlsplit
+            port = urlsplit(self.s.gateway_url).port
+            host = f"[{self.s.gateway_host}]" if ":" in self.s.gateway_host else self.s.gateway_host
+            host_header = host if port in (None, 80) else f"{host}:{port}"
+        return ThreadModel(self.s.gateway_url, model=model, api_key=self.s.gateway_api_key,
+                           proxy=self.s.gateway_proxy, remote=True, label=model,
+                           max_window=self.s.gateway_max_window, transport=self.transport,
+                           host_header=host_header)
+
+    def get(self, spec: str) -> ThreadModel:
+        """The client for a backend spec. KeyError if the spec names a backend that isn't configured."""
+        if spec in self._models:
+            return self._models[spec]
+        if spec == LOCAL and self.s.threads_local:
+            m = ThreadModel(self.local_url, label=Path(self.s.thread_model).name or LOCAL, transport=self.transport)
+        elif spec.startswith(GATEWAY) and self.s.gateway_url and spec[len(GATEWAY):]:
+            m = self._gw(spec[len(GATEWAY):])
+        else:
+            raise KeyError(spec)
+        self._models[spec] = m
+        return m
+
+    async def gateway_models(self) -> list[str]:
+        """The gateway's models: PARLEY_GATEWAY_MODELS if set, else what it lists. [] when unreachable."""
+        if not self.s.gateway_url:
+            return []
+        if self.s.gateway_models:
+            return list(self.s.gateway_models)
+        if self._gateway is None:
+            self._gateway = self._gw()
+        try:
+            return await self._gateway.list_models()
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+            return [self.s.gateway_model] if self.s.gateway_model else []
+
+    async def check(self) -> dict:
+        """The gateway as parleyd reaches it (through gateway-relay): for `parley status`."""
+        if not self.s.gateway_url:
+            return {"configured": False, "ok": False, "detail": "not configured"}
+        if self._gateway is None:
+            self._gateway = self._gw()
+        host = self.gateway_host
+        try:
+            n = len(await self._gateway.list_models())
+        except httpx.HTTPStatusError as exc:
+            code = exc.response.status_code
+            why = "key refused (PARLEY_GATEWAY_API_KEY)" if code in (401, 403) else f"HTTP {code}"
+            return {"configured": True, "ok": False, "detail": f"{host}: {why}"}
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            return {"configured": True, "ok": False, "detail": f"{host}: {type(exc).__name__}"}
+        return {"configured": True, "ok": True, "detail": f"{host}: {n} models"}
+
+    async def prices(self) -> dict[str, tuple[float, float]]:
+        """Per-model prices the gateway reports, in dollars per million input and output tokens.
+        LiteLLM's /model/info carries input_cost_per_token and output_cost_per_token; a gateway
+        without that endpoint, or a model without prices, is simply left out."""
+        if not self.s.gateway_url:
+            return {}
+        if self._prices is None:
+            if self._gateway is None:
+                self._gateway = self._gw()
+            found: dict[str, tuple[float, float]] = {}
+            try:
+                r = await self._gateway._client.get(f"{self._gateway.url}/model/info", timeout=5.0)
+                if r.status_code >= 500 or r.status_code in (401, 403, 429):
+                    return {}  # transient or a key problem: not cached, try again next time
+                for m in r.json().get("data", []) if r.status_code == 200 else []:
+                    info = m.get("model_info") or {}
+                    i, o = info.get("input_cost_per_token"), info.get("output_cost_per_token")
+                    if m.get("model_name") and isinstance(i, (int, float)) and isinstance(o, (int, float)):
+                        found.setdefault(m["model_name"], (i * 1e6, o * 1e6))
+            except (httpx.HTTPError, ValueError, AttributeError):
+                return {}  # not cached: try again next time the picker opens
+            self._prices = found
+        return self._prices
+
+    async def choices(self) -> list[dict]:
+        """Local first, then the gateway's models. `cost` is what the picker shows next to each one."""
+        out = []
+        if self.s.threads_local:
+            out.append({"spec": LOCAL, "label": self.get(LOCAL).label, "remote": False, "host": "",
+                        "cost": "free · stays on this Mac"})
+        names = await self.gateway_models()
+        prices = await self.prices() if names else {}
+        for name in names:
+            p = prices.get(name)
+            cost = f"${p[0]:.2f} in / ${p[1]:.2f} out per 1M tokens" if p else "price not listed by the gateway"
+            out.append({"spec": GATEWAY + name, "label": name, "remote": True, "host": self.gateway_host, "cost": cost})
+        return out
+
+    async def default(self) -> str | None:
+        """New threads run locally when a local thread model exists; otherwise on the gateway."""
+        if self.s.threads_local:
+            return LOCAL
+        # Never a gateway model the developer didn't name: nothing goes out unchosen.
+        return GATEWAY + self.s.gateway_model if self.s.gateway_model else None
+
+    async def close(self) -> None:
+        for m in [*self._models.values(), *([self._gateway] if self._gateway else [])]:
+            await m.close()
 
 
 @dataclass
@@ -809,13 +1072,17 @@ class Pending:
 class Engine:
     """Runs turns. One turn at a time per thread; a permission request pauses the turn."""
 
-    def __init__(self, store: Store, model: ThreadModel, granted_fn, speak_summary=None):
+    def __init__(self, store: Store, model, granted_fn, speak_summary=None):
         self.store = store
+        # A Backends (each thread runs on its own backend), or one model for every thread (tests, bench).
         self.model = model
         self.granted_fn = granted_fn          # () -> list[Path], read fresh each turn
-        self.speak_summary = speak_summary    # async (reply) -> str | None: the 4B model's spoken line
+        self.speak_summary = speak_summary    # async (reply, model) -> str | None: the reply's spoken line
         self.pending: dict[str, Pending] = {}
         self.locks: dict[str, asyncio.Lock] = {}
+
+    def model_for(self, thread: Thread):
+        return self.model.get(thread.model) if isinstance(self.model, Backends) else self.model
 
     def tools_for(self, thread: Thread) -> Tools:
         granted = [Path(os.path.realpath(g)) for g in self.granted_fn()]
@@ -862,6 +1129,11 @@ class Engine:
         else:
             yield Event("error", {"message": "empty message"})
             return
+        try:
+            model = self.model_for(thread)
+        except KeyError:
+            yield Event("error", {"message": f"this thread's model ({thread.model}) isn't configured; pick another with ctrl+g"})
+            return
         tools = self.tools_for(thread)
         started = time.monotonic()
         steps = 0
@@ -876,7 +1148,7 @@ class Engine:
             reasoning, content, result = "", "", {}
             thinking = True
             try:
-                async for d in self.model.stream(msgs, tools=use_tools, thinking=True,
+                async for d in model.stream(msgs, tools=use_tools, thinking=True,
                                                  max_tokens=settings.thinking_budget + settings.reply_tokens):
                     if "reasoning" in d:
                         reasoning += d["reasoning"]
@@ -894,7 +1166,7 @@ class Engine:
                     # Over the thinking budget: ask again without thinking, keeping what it thought as a note.
                     yield Event("status", {"message": "thinking budget reached; answering now"})
                     content, result = "", {}
-                    async for d in self.model.stream(msgs, tools=use_tools, thinking=False, max_tokens=settings.reply_tokens):
+                    async for d in model.stream(msgs, tools=use_tools, thinking=False, max_tokens=settings.reply_tokens):
                         if "content" in d:
                             content += d["content"]
                             yield Event("text", {"delta": d["content"]})
@@ -948,15 +1220,17 @@ class Engine:
                 if steps >= settings.tool_steps:
                     capped = True
                 continue
-            reply = self.store.add(thread_id, Turn(0, "assistant", content.strip(), reasoning, meta={"capped": capped}))
+            label = getattr(model, "label", "")
+            reply = self.store.add(thread_id, Turn(0, "assistant", content.strip(), reasoning,
+                                                   meta={"capped": capped, "model": label}))
             said = None
             if self.speak_summary is not None and reply.content:
-                said = await self.speak_summary(reply.content)
+                said = await self.speak_summary(reply.content, model)
             if said:
                 self.store.update_meta(thread_id, reply.n, said=said)
                 yield Event("summary", {"turn": reply.n, "text": said})
             usage = result.get("usage") or {}
-            yield Event("done", {"turn": reply.n, "capped": capped, "steps": steps,
+            yield Event("done", {"turn": reply.n, "capped": capped, "steps": steps, "model": label,
                                  "seconds": round(time.monotonic() - started, 1),
                                  "context_tokens": usage.get("prompt_tokens") or sum(tokens(json.dumps(m)) for m in msgs),
                                  "window": thread.window})
@@ -964,17 +1238,45 @@ class Engine:
 
 
 CONCLUSION_PROMPT = (
-    "Write a short hand-off note (under 90 words) for the developer to paste into their main coding "
-    "session. State what this thread found, with file:line references, and any open point. "
-    "No greeting, no headings, no markdown lists."
+    "Write a short hand-off note (under 100 words) for the developer to paste into their main coding "
+    "session. First state what was decided in this conversation, each decision with its file:line "
+    "evidence. A decision is anything the developer stated or agreed to (\"let's keep X\", \"go with Y\", "
+    "\"yes, do that\"). Take decisions only from what was said here; never invent one. If nothing was decided, start with \"No decision yet.\" and give the key findings "
+    "instead. End with anything still open, if there is something. Plain sentences: no greeting, "
+    "no headings, no markdown lists."
 )
 
 
+CONCLUSION_BUDGET = 6000  # tokens of dialogue; the whole thread window ran the 9B out of GPU memory
+DEAD_MLX = "generation thread died"
+
+
+def conclusion_dialogue(turns: list[Turn], budget_tokens: int = CONCLUSION_BUDGET) -> str:
+    """What was said in the thread, newest kept: the developer's and the model's own words only.
+    Tool results and repo snapshots stay out; the replies already cite the file:line they found."""
+    said = [f"{'Developer' if t.role == 'user' else 'Assistant'}: {t.content.strip()}"
+            for t in turns if t.role in ("user", "assistant") and (t.content or "").strip()]
+    out: list[str] = []
+    used = 0
+    for line in reversed(said):
+        n = tokens(line)
+        if used + n > budget_tokens:
+            if not out:  # one reply bigger than the budget: keep its end
+                out.append("…" + line[-budget_tokens * 3:])
+            break
+        out.append(line)
+        used += n
+    return "\n\n".join(reversed(out))
+
+
 async def conclusion(model: ThreadModel, thread: Thread, turns: list[Turn]) -> str:
-    """One turn, no tools, no thinking: the hand-off note `y` copies to the clipboard."""
-    msgs = messages_for(thread, turns, max(2000, thread.window - 600))
-    msgs.append({"role": "user", "content": CONCLUSION_PROMPT})
-    out = ""
-    async for d in model.stream(msgs, tools=None, thinking=False, max_tokens=400):
-        out += d.get("content", "")
-    return out.strip()
+    """One short completion, no tools, no thinking: the hand-off note `ctrl+y` copies to the clipboard."""
+    dialogue = conclusion_dialogue(turns)
+    if not dialogue:
+        raise LLMError("nothing has been said in this thread yet")
+    try:
+        return await model.chat(CONCLUSION_PROMPT, f"The conversation:\n\n{dialogue}", max_tokens=400, timeout=180.0)
+    except LLMError as exc:
+        if DEAD_MLX in str(exc):
+            raise LLMError("the MLX thread server crashed (out of GPU memory?); run: parley restart mlx-thread") from exc
+        raise

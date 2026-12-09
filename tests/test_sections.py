@@ -138,3 +138,28 @@ def test_thread_clips_and_section_clips_are_pruned(tmp_path):
     os.utime(old, (time.time() - 40 * 86400,) * 2)
     assert d.prune_clips() == 1 and not old.exists() and keep.exists()
     json.dumps({})
+
+
+def test_prepare_makes_summaries_and_clips_without_playing(tmp_path):
+    """Background summaries: /prepare writes each section's summary and its MP3; nothing is queued,
+    nothing is held, and a later /speak of the same summary reuses the clip."""
+    app = app_with_entry(tmp_path)
+    d = app.state.daemon
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+            r = (await c.post("/prepare", json={"history_id": "h1", "parts": [
+                {"kind": "section_summary", "n": 1}, {"kind": "section_summary", "n": 3}]})).json()
+            assert [x["n"] for x in r["sections"]] == [1, 3] and all(x["text"] and x["clip"] for x in r["sections"])
+            assert d.replays == [] and not d.held
+            said = (await c.get("/history/h1/sections")).json()["sections"]
+            assert said[0]["said"] == r["sections"][0]["text"] and said[1]["said"] == ""
+            clips = sorted(p.name for p in d._audio_path("x").parent.glob("h-h1-ss*.mp3"))
+            assert clips == ["h-h1-ss1.mp3", "h-h1-ss3.mp3"]
+            spoken = (await c.post("/speak", json={"history_id": "h1", "parts": [{"kind": "section_summary", "n": 3}]})).json()
+            assert spoken["clips"][0]["audio_url"] == "/clips/h-h1-ss3"
+            bad = await c.post("/prepare", json={"history_id": "h1", "parts": [{"kind": "section", "n": 1}]})
+            assert bad.status_code == 422
+            assert (await c.post("/prepare", json={"history_id": "h1", "parts": [{"kind": "section_summary", "n": 9}]})).status_code == 404
+
+    asyncio.run(go())

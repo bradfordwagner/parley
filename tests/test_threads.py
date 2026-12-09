@@ -212,6 +212,8 @@ class FakeModel:
     def __init__(self, *scripts):
         self.scripts = list(scripts)
         self.calls = []
+        self.chats = []  # replies for chat(): the conclusion; empty means no summaries
+        self.chat_calls = []
 
     async def stream(self, messages, *, tools, thinking, max_tokens):
         self.calls.append({"messages": messages, "tools": tools, "thinking": thinking, "max_tokens": max_tokens})
@@ -225,6 +227,16 @@ class FakeModel:
                 yield d
         yield {"tool_calls": calls, "finish": "tool_calls" if calls else "stop", "usage": {"prompt_tokens": 1234}}
 
+    label = "fake-9b"
+    remote = False
+
+    async def chat(self, system, user, **kw):
+        from parley.llm import LLMError
+        self.chat_calls.append({"system": system, "user": user, **kw})
+        if self.chats:
+            return self.chats.pop(0)
+        raise LLMError("fake model: no summaries")  # the spoken line falls back to the first sentence
+
     async def window(self, hint=None):
         return hint or 32_768
 
@@ -236,7 +248,7 @@ async def run(engine, tid, text, settings=None, **kw):
     return [e async for e in engine.turn(tid, text, settings or TurnSettings(), **kw)]
 
 
-async def said(text):
+async def said(text, model=None):
     return "Spoken: " + text[:20]
 
 
@@ -395,8 +407,7 @@ def thread_app(tmp_path, world, model, thread_model="mlx-community/Qwen3.5-9B-ML
     app = create_app(Settings(home=tmp_path / "parley", port=0, ttl=90, notify_ttl=600, thread_model=thread_model),
                      FakeTTS(), FakeLLM())
     d = app.state.daemon
-    d.thread_model = model
-    d.engine.model = model
+    d.engine.model = model  # one model for every thread, whatever its backend
     d.engine.granted_fn = d.granted = lambda: world["granted"]
     d.history.record(id="h1", repo="api", session="s", kind="stop", via="model", voice="kokoro", text="api: Added a retry.",
                      original="Added a retry wrapper.", audio=None, cwd=str(world["repo"]), transcript_path=world["transcript"])
@@ -431,8 +442,10 @@ def test_thread_endpoints_end_to_end(tmp_path, world):
             assert ctx["layers"][1]["text"] == "Be terse."
             reseed = (await c.post(f"/threads/{t['id']}/reseed", json={})).json()
             assert reseed["tokens"] > 0
-            model.scripts.append([{"content": "Retry added in one commit; nothing open."}])
+            model.chats.append("Retry added in one commit; nothing open.")
             assert "nothing open" in (await c.post(f"/threads/{t['id']}/conclusion")).json()["text"]
+            sent = model.chat_calls[-1]["user"]
+            assert "Developer: which commit?" in sent and "Be terse." not in sent  # dialogue only
             assert (await c.delete(f"/threads/{t['id']}")).json() == {"deleted": True}
             assert (await c.get(f"/threads/{t['id']}")).status_code == 404
 
@@ -500,7 +513,7 @@ def test_shared_tier_talks_to_the_summary_server_and_reads_first_sentence(tmp_pa
     s = Settings(home=tmp_path, port=0, ttl=90, notify_ttl=600, summary_url="http://127.0.0.1:8891",
                  thread_url="http://127.0.0.1:8892", thread_model="mlx-community/Qwen3.5-4B-MLX-4bit")
     d = create_app(s, FakeTTS(), FakeLLM()).state.daemon
-    assert d.threads_shared and d.thread_model.url == "http://127.0.0.1:8891"
+    assert d.threads_shared and d.backends.get("local").url == "http://127.0.0.1:8891"
     assert asyncio.run(d.spoken_summary("## Result\n\nIt caps at five seconds. More detail.")) == "It caps at five seconds."
 
 
@@ -521,6 +534,31 @@ def test_thread_reply_sections_summaries_and_speak(tmp_path, world):
             assert r["clips"][0]["key"].startswith(f"t-{t['id']}-{turn}-") and r["clips"][0]["key"].endswith("-said")
             assert r["clips"][1]["key"].endswith("-ss2")
             assert (await c.get(f"/threads/{t['id']}/turns/1/sections")).status_code == 404  # a user turn
+
+    asyncio.run(go())
+
+
+def test_section_summaries_made_together_are_all_kept(tmp_path, world):
+    """The background summaries and an `s` press can summarize two sections of one reply at once:
+    neither may overwrite the other's stored summary."""
+    reply = "## One\n\nFirst part. " + "Detail. " * 30 + "\n\n## Two\n\nSecond part. " + "More. " * 30
+
+    class Slow(FakeModel):
+        async def chat(self, system, user, **kw):
+            await asyncio.sleep(0.05 if "First part" in user else 0.01)
+            return "One." if "First part" in user else "Two."
+
+    app = thread_app(tmp_path, world, Slow([{"content": reply}]))
+
+    async def go():
+        async with http(app) as c:
+            t = (await c.post("/threads", json={"history_id": "h1"})).json()
+            events = [json.loads(x) for x in (await c.post(f"/threads/{t['id']}/messages", json={"text": "q"})).text.splitlines()]
+            turn = events[-1]["turn"]
+            base = f"/threads/{t['id']}/turns/{turn}/sections"
+            await asyncio.gather(c.post(f"{base}/1/summary"),
+                                 c.post("/prepare", json={"thread_id": t["id"], "turn": turn, "parts": [{"kind": "section_summary", "n": 2}]}))
+            assert [x["said"] for x in (await c.get(base)).json()["sections"]] == ["One.", "Two."]
 
     asyncio.run(go())
 
@@ -549,3 +587,44 @@ def test_thread_bench_runs_its_questions_through_the_tool_loop(tmp_path, monkeyp
     rows = asyncio.run(bench_thread.run_questions("http://x", data, repo))
     assert len(rows) == len(bench_thread.QUESTIONS)
     assert all(r["answered"] and r["calls"] == 1 and r["parsed"] == 1 for r in rows)
+
+
+def test_conclusion_dialogue_keeps_what_was_said_newest_first_within_budget():
+    T = threads.Turn
+    turns = [T(0, "context", "repo snapshot " * 500), T(1, "user", "old question " * 400),
+             T(2, "assistant", "", tool_calls=[{"id": "a"}]), T(3, "tool", "file dump " * 4000, tool_call_id="a"),
+             T(4, "assistant", "Found it at retry.py:52."), T(5, "user", "keep the 5 s cap"), T(6, "assistant", "Agreed.")]
+    text = threads.conclusion_dialogue(turns, budget_tokens=200)
+    assert text.endswith("Developer: keep the 5 s cap\n\nAssistant: Agreed.")
+    assert "retry.py:52" in text and "file dump" not in text and "repo snapshot" not in text and "old question" not in text
+    assert threads.conclusion_dialogue([T(0, "user", "x " * 5000)], budget_tokens=50).startswith("…")
+
+
+def test_conclusion_one_at_a_time_and_says_why_it_failed(tmp_path, world):
+    from parley.llm import LLMError
+
+    class Slow(FakeModel):
+        gate: asyncio.Event
+
+        async def chat(self, system, user, **kw):
+            if system != threads.CONCLUSION_PROMPT:
+                return await super().chat(system, user, **kw)
+            await self.gate.wait()
+            raise LLMError("HTTPStatusError: model server returned 404: {\"error\": \"generation thread died\"}")
+
+    async def go():
+        model = Slow([{"content": "Answer."}])
+        model.gate = asyncio.Event()
+        app = thread_app(tmp_path, world, model)
+        async with http(app) as c:
+            t = (await c.post("/threads", json={"history_id": "h1"})).json()
+            await c.post(f"/threads/{t['id']}/messages", json={"text": "hi"})
+            first = asyncio.create_task(c.post(f"/threads/{t['id']}/conclusion"))
+            await asyncio.sleep(0.05)
+            again = await c.post(f"/threads/{t['id']}/conclusion")
+            assert again.status_code == 409
+            model.gate.set()
+            r = await first
+            assert r.status_code == 503 and "parley restart mlx-thread" in r.json()["detail"]
+
+    asyncio.run(go())

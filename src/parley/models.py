@@ -118,6 +118,9 @@ def write_env(home: Path, updates: dict[str, str]) -> Path:
     lines = ["# parley settings, written by `parley models use`; edit freely"]
     # Shell-quoted: scripts/dev.sh sources this file.
     lines += [f"export {k}={shlex.quote(v)}" for k, v in sorted(env.items())]
+    # May hold PARLEY_GATEWAY_API_KEY: owner-only before the key is written, not after.
+    p.touch(mode=0o600, exist_ok=True)
+    p.chmod(0o600)
     p.write_text("\n".join(lines) + "\n")
     return p
 

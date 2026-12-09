@@ -12,20 +12,22 @@ and the view scrolls with it unless you move away (`f` follows again).
 
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import dataclass, field
 
 import httpx
 from textual.binding import Binding
-from textual.containers import VerticalScroll
+from textual.containers import Horizontal, VerticalScroll
 from textual.markup import escape
-from textual.widgets import Static
+from textual.widgets import Label, ProgressBar, Static
 
 from .mpv import MPVError
 
 HOLD_RENEW_S = 10.0
 SYNTH_TIMEOUT_S = 120.0
 GAP_GIVE_UP_S = 90.0  # longer than Kokoro takes for one 4,000-character section
+ZZ_SECONDS = 1.0  # the second z of `zz` within this long
 
 GUTTER = {"": " ", "t": "[#ff8a4c]▌[/]", "p": "[#8fce8f]┃[/]", "d": "[dim]│[/dim]"}
 
@@ -153,6 +155,7 @@ class Doc(VerticalScroll, can_focus=True):
         Binding("l,right", "fold(False)", "unfold", show=False),
         Binding("g", "jump(0)", "first", show=False),
         Binding("G", "jump(-1)", "last", show=False),
+        Binding("z", "z", "zz centre", show=False),
     ]
     DEFAULT_CSS = """
     Doc { height: 1fr; }
@@ -168,6 +171,7 @@ class Doc(VerticalScroll, can_focus=True):
         self.cursor: str | None = None
         self.show_thinking = show_thinking
         self.following = True
+        self._z_at = 0.0  # when the first z of a `zz` was pressed
 
     # --- content ----------------------------------------------------------------------
 
@@ -235,6 +239,22 @@ class Doc(VerticalScroll, can_focus=True):
         nav = self.nav()
         if nav:
             self.action_move((len(nav) if where < 0 else -len(nav)))
+
+    def action_z(self) -> None:
+        """`zz`, as in vim: centre the block under the cursor in the view."""
+        now = time.monotonic()
+        if now - self._z_at > ZZ_SECONDS:
+            self._z_at = now
+            return
+        self._z_at = 0.0
+        self.centre()
+
+    def centre(self) -> None:
+        v = self.views.get(self.cursor) if self.cursor else None
+        if v is None:
+            return
+        self.following = False  # like moving: the spoken word no longer pulls the view
+        self.scroll_to_widget(v, animate=False, center=True)
 
     def action_fold(self, fold: bool) -> None:
         b = self.current()
@@ -416,3 +436,71 @@ class Reader:
         if not self.started or self.current is None or self.doc is None:
             return None
         return self.doc.get(self.clips[self.current]["target"])
+
+
+# --- background summaries (history pane and threads) ------------------------------------------
+
+
+class SummaryBar(Horizontal):
+    """One line, shown only while sections are being summarized ahead: "summarizing sections 2/5 ▰▰▱"."""
+
+    DEFAULT_CSS = """
+    SummaryBar { height: 1; display: none; }
+    SummaryBar.on { display: block; }
+    SummaryBar Label { width: auto; color: $text-muted; }
+    """
+
+    def compose(self):
+        yield Label("", classes="what")
+        yield ProgressBar(show_eta=False)
+
+    def start(self, total: int) -> None:
+        self.query_one(ProgressBar).update(total=total, progress=0)
+        self.add_class("on")
+
+    def note(self, text: str) -> None:
+        self.query_one(".what", Label).update(text)
+
+    def advance(self) -> None:
+        self.query_one(ProgressBar).advance(1)
+
+    def done(self) -> None:
+        self.remove_class("on")
+
+
+async def prepare_sections(app, doc: "Doc", bar: SummaryBar, keys: list[str], source, wait=lambda: False) -> int:
+    """Summarize each section and make its clip ahead of time (POST /prepare), one at a time, with
+    the bar. `source(block)` gives the reading's source (history_id, or thread_id and turn); `wait()`
+    pauses between sections (a thread turn using the GPU). Returns how many failed; `s` retries one."""
+    bar.start(len(keys))
+    failed = 0
+    try:
+        for i, key in enumerate(keys):
+            bar.note(f"summarizing sections {i}/{len(keys)} ")
+            while wait():
+                await asyncio.sleep(0.5)
+            b = doc.get(key)
+            if b is None or b.said:
+                bar.advance()
+                continue
+            try:
+                r = await app.http.post("/prepare", json={**source(b), "parts": [{"kind": "section_summary", "n": b.n}],
+                                                          "voice_speed": float(app.settings["voice_speed"])}, timeout=120)
+                r.raise_for_status()
+                b.said = r.json()["sections"][0]["text"]
+            except (httpx.HTTPError, ValueError, KeyError, IndexError):
+                failed += 1
+            else:
+                doc.redraw(key)
+            bar.advance()
+        bar.note(f"summarized {len(keys) - failed}/{len(keys)} sections ")
+        if failed:
+            app.notify(f"{failed} section summaries failed; s retries one", severity="warning")
+        await asyncio.sleep(2)
+    finally:
+        bar.done()
+    return failed
+
+
+def pending_sections(doc: "Doc") -> list[Block]:
+    return [b for b in doc.blocks if b.kind == "section" and not b.said]

@@ -4,14 +4,14 @@ parley: spoken summaries for Claude Code sessions, fully local. `docs/design.md`
 
 ## How to work here
 
-- Read `docs/design.md` before writing code. Build milestones in order (M0 → M8, "Build plan" section). Each milestone has a *Done when* check; don't start the next until it passes.
+- Read `docs/design.md` before writing code. Build milestones in order (M0 → M9, "Build plan" section). Each milestone has a *Done when* check; don't start the next until it passes.
 - One milestone per branch and PR. Tick the milestone's checkbox in `docs/design.md` in the same PR.
 - If the code needs to differ from the design (a name, an endpoint, a default), update `docs/design.md` in the same PR so the doc stays true.
 - Open questions live at the end of the design doc. Resolve one by answering it there, not by guessing in code.
 
 ## Hard constraints
 
-- **Nothing leaves the machine.** No cloud APIs, no telemetry, no remote model endpoints. Refuse cloud-hosted model tags.
+- **Nothing leaves the machine.** No cloud APIs, no telemetry, no remote model endpoints. Refuse cloud-hosted model tags. One deliberate, opt-in exception: a user-configured AI gateway (`PARLEY_GATEWAY_URL`, M9), reached only through the `gateway-relay`, and only for what the user switched to a gateway model with `Ctrl+G`: one thread, or parley's model (then live lines, history summaries and new threads go there too). Everything else stays local, and a failed gateway call falls back to something local (the local model, or the first sentence or plain trim), never the other way.
 - **Docker for everything except GPU work.** `parleyd` and the forwarder run in Compose. The MLX model servers and Kokoro run natively on the Mac (Docker on macOS has no GPU). Host-side pieces are limited to `parley-hook`, `parley-player`, `parley-service` (starts the native GPU services, the player, and Compose at login), the launchd agents that run them, the `parley` CLI/TUI, and `mpv`. For development, `scripts/dev.sh run` still runs `parleyd` natively from the checkout.
 - **Never block Claude Code.** The hook POSTs and exits in milliseconds; it never calls a model or plays audio.
 - **Read-only threads.** Thread tools may read repo files, run allowlisted git subcommands and search transcripts. No write, shell or network tools.

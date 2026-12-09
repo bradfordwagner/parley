@@ -7,7 +7,7 @@ When a Claude Code session finishes a turn or needs you, parley speaks one short
 - Summaries: MLX + Qwen 3.5, native on the GPU
 - Voice: Kokoro, native on the GPU
 - Daemon: `parleyd` in Docker
-- No data leaves the machine; no tokens added to Claude Code
+- No data leaves the machine (unless you switch a thread to your own AI gateway); no tokens added to Claude Code
 
 ## Requirements
 
@@ -101,6 +101,26 @@ scripts/dev.sh egress-check
 
 `parley bench --thread` times thread models on tool-using questions; `egress-check` shows that parleyd and the model servers have no route off the Mac, and prints a packet-capture command to watch while you use a thread.
 
+#### AI gateway configuration (opt-in)
+
+parley can use models behind an OpenAI-compatible gateway such as LiteLLM, for one thread or for everything. Setup goes in `~/.parley/env`; then run `parley start`:
+
+```sh
+export PARLEY_GATEWAY_URL='https://llm.example.com'
+export PARLEY_GATEWAY_API_KEY='sk-...'
+```
+
+parley asks the gateway which models it serves (`/v1/models`) and what each costs (LiteLLM's `/model/info`), so there is no model list to maintain. `Ctrl+G` opens the picker: **LOCAL** rows are free and stay on the Mac; **GATEWAY** rows show the gateway's price per million tokens and say what will be sent and to which host. A model without a price says "price not listed by the gateway".
+
+- **On the history screen**, `Ctrl+G` picks parley's model. A gateway model there sends every session's text to the gateway: live lines, history summaries, and new threads start on it. If the gateway fails, that line falls back to the local model. The header says `GATEWAY <model> via <host>` while it is on.
+- **In a thread**, `Ctrl+G` switches just that thread (escalate for a hard question, then come back). The thread header shows the model, with a red `remote` badge while it runs on the gateway. Its replies are summarized by the same model.
+
+parleyd still has no route out of its own: a `gateway-relay` container reaches only the gateway's host and port, and the key file is readable only by you. `parley status` shows whether the gateway is up and accepts the key. Optional settings: `PARLEY_GATEWAY_MODEL` (where threads start on a Mac with no local thread model), `PARLEY_GATEWAY_MODELS` (show only these models when the gateway lists dozens), `PARLEY_GATEWAY_MAX_WINDOW` (cap on the context window, default 131072).
+
+**Trying it without anything leaving the Mac.** `scripts/litellm-local.sh up` starts a LiteLLM in Docker that serves your local MLX thread model under two names (`qwen-local`, free, and `qwen-pretend-priced`, with a made-up price). LiteLLM sits on an internal network with no route out; two single-target relays connect it to the Mac. `scripts/litellm-local.sh check` proves it can't reach the internet, `scripts/litellm-local.sh env` prints the two `~/.parley/env` lines, and `scripts/litellm-local.sh down` removes it.
+
+`Ctrl+Y` in a thread drafts a conclusion of what the thread decided, ready to paste into the main session.
+
 ### Where Kokoro runs
 
 Kokoro runs on the Apple Silicon GPU by default. `PARLEY_KOKORO_DEVICE` picks another device; the names are PyTorch's:
@@ -147,4 +167,4 @@ With the installed parley, add the line to `~/.parley/env` instead (for example 
 
 ## Status
 
-Building: M0–M7 done (installer, login agents, `parley` command, queue, summary model, Kokoro voice, history and replay TUI). Next: deep-dive threads (M8). See [docs/design.md](docs/design.md) for the architecture and build plan.
+Building: M0–M8 done (installer, login agents, `parley` command, queue, summary model, Kokoro voice, history and replay TUI, deep-dive threads). Next: threads UX and the AI gateway (M9). See [docs/design.md](docs/design.md) for the architecture and build plan.

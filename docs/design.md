@@ -8,7 +8,7 @@ Every Claude Code session speaks one short sentence when it finishes a turn or n
 - **No per-turn token cost.** Nothing is added to the Claude Code conversation. Summaries run on a local model (MLX + a small Qwen) outside the session.
 - **Many sessions, one voice.** Several terminals can finish at once; speech is serialized, in arrival order, with stale items dropped.
 - **Never block Claude Code.** The hook POSTs a job and exits immediately; all slow work (summarizing, speech) happens in the daemon.
-- **Fully local.** The MLX model servers and Kokoro run natively on the Mac so both use the GPU; only `parleyd` runs as a Docker container. No audio, transcript or thread content leaves the machine.
+- **Fully local.** The MLX model servers and Kokoro run natively on the Mac so both use the GPU; only `parleyd` runs as a Docker container. No audio, transcript or thread content leaves the machine. The one exception is opt-in: with `PARLEY_GATEWAY_URL` set, what you switch to a gateway model with `Ctrl+G` goes to the gateway: one thread, or parley's model as a whole (live lines, history summaries, new threads). See "AI gateway".
 - **Degrades quietly.** If the summarizer is down, speak a trimmed first sentence; if TTS is down, fall back to macOS `say`; if everything is down, stay silent.
 - **Shippable.** One `docker compose up -d` plus one install script.
 
@@ -55,7 +55,7 @@ Everything except the GPU workloads ships as one Docker Compose project. On the 
 | --- | --- | --- |
 | `parleyd` | Docker image built from this repo | HTTP API (`/enqueue`, `/next`, `/played`, `/health`, control, history and thread endpoints below). Spool, SQLite and audio in `~/.parley/data`, bind-mounted read-write. |
 | MLX summary server | `mlx_lm.server` on the host, launchd | Serves the summary model on port 8891 (`PARLEY_SUMMARY_PORT`). Installed in a uv venv at `~/.parley/mlx` with a pinned `mlx-lm` version. |
-| MLX thread server | `mlx_lm.server` on the host, launchd | Serves the thread model on port 8892 (`PARLEY_THREAD_PORT`). A separate process because one `mlx_lm.server` keeps only one model loaded; asking it for another model unloads the first. |
+| MLX thread server | `mlx_lm.server` on the host, launchd | Serves the thread model on port 8892 (`PARLEY_THREAD_PORT`). A separate process because one `mlx_lm.server` keeps only one model loaded; asking it for another model unloads the first. It runs one prompt at a time with a 4 GB prompt cache (`--prompt-concurrency 1 --decode-concurrency 2 --prompt-cache-bytes 4G`): batched 32k-token prefills and ten cached windows ran Metal out of memory, after which the server still answers `/v1/models` but every completion fails with "generation thread died". |
 | Kokoro | parley's own native Kokoro-FastAPI on the host | Checked out at a pinned release tag in `~/.parley/kokoro`, run by its own launchd agent on port 8890 (`PARLEY_KOKORO_PORT`) on the Apple Silicon GPU by default (`PARLEY_KOKORO_DEVICE=mps`). Measured on an M1 Max with Kokoro-FastAPI v0.10.0, 12 sentences per run: with the GPU otherwise idle, `mps` took 0.35 s per sentence (median) against 0.61 s on `cpu`, but varied more (up to 1.4 s); with other GPU-heavy apps open, `mps` slowed to 1.6–2.6 s while `cpu` stayed near 0.6 s. Both start in about 7 s. `cpu` is the steady choice on a busy GPU; `cuda` and `rocm` are for Linux machines with NVIDIA or AMD GPUs. `scripts/dev.sh kokoro-bench` times the devices on the user's own machine and recommends one. Separate from any other local Kokoro (VoiceMode uses 8880). parleyd uses `/dev/captioned_speech`, which returns the mp3 and word timings together. Installed by `scripts/dev.sh kokoro-install` until M6. |
 | forwarder | `socat` sidecar in Compose, one process per port | The only bridge between parleyd's internal network and the host, in both directions: inbound, it publishes `127.0.0.1:${PARLEY_PORT}` to parleyd (an internal network can't publish ports itself); outbound, it passes only the two MLX ports and the Kokoro port to `host.docker.internal`. parleyd sits on the internal network only. |
 
@@ -80,7 +80,7 @@ Everything except the GPU workloads ships as one Docker Compose project. On the 
 
 **Login:** up to five agents, all `RunAtLoad`. `com.parley.kokoro`, `com.parley.mlx-summary`, `com.parley.mlx-thread` (only when the thread model has its own server) and `com.parley.player` are `KeepAlive` services started through `parley-service` (the same script `scripts/dev.sh run` uses). `com.parley.daemon` runs once: it waits up to 5 minutes for Docker, then `docker compose up -d`. It exists because Compose's `restart: unless-stopped` does not restart containers that `parley stop` stopped, even after a reboot. The agents get `PATH` with Homebrew (`/opt/homebrew/bin`) so the player finds `mpv`, `jq` and `curl`.
 
-**Inside Compose:** parleyd is on an `internal: true` network. The forwarder (`alpine/socat`) sits on that network and a normal one: it publishes `127.0.0.1:${PARLEY_PORT}` to parleyd, and listens on the Kokoro, summary and thread ports to pass them to `host.docker.internal`. parleyd's `PARLEY_TTS_URL`, `PARLEY_SUMMARY_URL` and `PARLEY_THREAD_URL` point at `http://forwarder:<port>`. Verified with Colima: from parleyd, the internet and `host.docker.internal` are unreachable; only the forwarder's ports answer. `~/.parley/data` (read-write), `~/.claude/projects` (read-only) and each folder granted in `~/.parley/roots` (read-only, through the generated `~/.parley/compose.override.yaml`, which `parley start` passes to Compose with a second `-f`) are mounted at the same absolute paths. The image is `python:3.12.13-slim` with dependencies from `uv.lock`; the forwarder is pinned to `alpine/socat:1.8.1.1`.
+**Inside Compose:** parleyd is on an `internal: true` network. The forwarder (`alpine/socat`) sits on that network and a normal one: it publishes `127.0.0.1:${PARLEY_PORT}` to parleyd, and listens on the Kokoro, summary and thread ports to pass them to `host.docker.internal`. parleyd's `PARLEY_TTS_URL`, `PARLEY_SUMMARY_URL` and `PARLEY_THREAD_URL` point at `http://forwarder:<port>`. Verified with Colima: from parleyd, the internet and `host.docker.internal` are unreachable; only the forwarder's ports answer. With `PARLEY_GATEWAY_URL` set, the override also adds `gateway-relay` (see "AI gateway for threads"), parleyd's only route to the gateway. `~/.parley/data` (read-write), `~/.claude/projects` (read-only) and each folder granted in `~/.parley/roots` (read-only, through the generated `~/.parley/compose.override.yaml`, which `parley start` passes to Compose with a second `-f`) are mounted at the same absolute paths. The image is `python:3.12.13-slim` with dependencies from `uv.lock`; the forwarder is pinned to `alpine/socat:1.8.1.1`.
 
 **Where parley writes on the host:** everything parley creates lives under `PARLEY_HOME` (default `~/.parley`):
 
@@ -231,7 +231,7 @@ The queue is a folder of files, not Redis: plenty for one machine and it survive
 - **Left pane:** played messages, newest first: time, repo, one-line summary. The list refreshes every 3 s, so new lines appear as they play.
 - **Right pane (the parley pane):** the spoken line (`said`) above the full message, split into sections by the same rule as a thread reply and marked with the same gutter (see "Deep-dive threads"). The current word is highlighted as it plays and the pane follows it; click a word to seek there. History and threads share this widget.
 - **Bottom bar:** play/pause, position, speed.
-- **Keys:** `Tab` moves focus between the list and the parley pane. List: `j`/`k` move, `Enter` replay the spoken line, `a` read the full message, `r` cycle the repo filter, `/` search, `t` thread, `T` all threads, `q` quit. Pane: `j`/`k` or `↓`/`↑` section, `h`/`←` fold to summary, `l`/`→` unfold, `s` speak a section's summary, `Enter` read the section, `a` read all, `f` follow. Anywhere: `Space` pause, `<`/`>` seek 5 s, `[`/`]` speed (0.75× to 2×, remembered), `,` settings, `Esc` stop.
+- **Keys:** `Tab` moves focus between the list and the parley pane. List: `j`/`k` move, `Enter` replay the spoken line, `a` read the full message, `r` cycle the repo filter, `/` search, `t` thread, `T` all threads, `q` quit. Pane: `j`/`k` or `↓`/`↑` section, `h`/`←` fold to summary, `l`/`→` unfold, `s` speak a section's summary, `S` summarize every section now, `Enter` read the section, `a` read all, `f` follow, `zz` centre. Anywhere: `Space` pause, `<`/`>` seek 5 s, `[`/`]` speed (0.75× to 2×, remembered), `,` settings, `Esc` stop.
 
 **Playback:** the player loop owns the single `mpv` instance and is the only thing that calls `loadfile`. To replay, the TUI calls `POST /hold` (the live queue pauses once the current line ends), then `POST /replay/{id}` (`?full=true` for the full message); `/next` hands the player a `kind: "replay"` item ahead of everything, and the player loads it. The TUI sends seek, pause and speed straight to the IPC socket and follows mpv's `time-pos` to highlight the current word. When the clip ends, or on `Esc`, the TUI calls `POST /release` and live lines resume. A hold lapses after 30 s unless the TUI renews it (every 10 s), so a crashed TUI can't silence parley. Live lines and replays never overlap.
 
@@ -303,7 +303,7 @@ Thread tools may only read folders listed in `~/.parley/roots`, one per line. Th
 **Model and memory**
 
 - Thread model chosen per Mac (see "Choosing models"), thinking on: unlike one-line summaries, deep dives benefit from reasoning. Requests pass `tools`, `chat_template_kwargs: {"enable_thinking": true}`, a thinking budget and an explicit `max_tokens` (the server default is 512). Tool calling with Qwen3.5 on `mlx-lm` is proven end to end (see Open questions).
-- Spoken summaries of replies and of sections come from the summary server (the 4B model), so the thread model only answers. On the 16 GB tier, which has one server, the first sentence is read instead.
+- Spoken summaries of a thread's replies and sections come from the model the thread runs on (thinking off, one sentence), so a thread escalated to a stronger gateway model is also summarized by it. History sections use parley's model: the summary server (the 4B model), or the gateway model picked for parley. If the thread model can't summarize, the first sentence is read instead.
 - Memory budget on a 32 GB Apple Silicon Mac: the 4B summarizer (about 3 GB at 4-bit) and the 9B thread model (about 6 GB at 4-bit), plus a 32k thread window and Kokoro, come to roughly 10–14 GB. Each model has its own server, so both stay resident.
 
 **Keeping it on the machine**
@@ -321,8 +321,9 @@ Thread tools may only read folders listed in `~/.parley/roots`, one per line. Th
 
 **The thread screen** (full width; `Esc` returns to history)
 
-- **Header:** repo, the line it came from, context used against the window, and a "live held" badge while live lines wait.
+- **Header:** repo, the line it came from, the model the thread runs on, context used against the window, a "live held" badge while live lines wait, and a red `remote · <gateway host>` badge while the thread runs on a gateway model.
 - **Top:** the heard line, the seed summary and the rule files loaded.
+- **Starting block:** a thread opened from a line starts with that message: its `said` line, then the full message in sections, so you read it and reply on one screen. The sections are read (`Enter`, `a`), summarized (`s`) and dived into (`d`) like a reply's; they come from the history entry (turn 0).
 - **Turns:** your question; a thinking line that streams live (a scrolling four-line window with a timer and token count, collapsing to "thought for 9.8 s" when the answer starts); one line per tool step as it starts and finishes (result size, time); then the reply.
 - **Each reply:** a `said` line (the spoken summary) above the full text, split into sections `§1`, `§2`, … at markdown headings, then at paragraphs, at most about 6 per reply.
 - **Gutter:** one column left of the text. Orange `▌` marks what the next key will read or summarize, green `┃` what is being spoken, dim `│` what has been spoken.
@@ -331,9 +332,11 @@ Thread tools may only read folders listed in `~/.parley/roots`, one per line. Th
 
 **Keys.** `Tab` moves focus between the text input and the parley section.
 
-- Input: `Enter` send, `Ctrl+R` regenerate the last reply (same context snapshot), `Esc` close. Letters type, so the single-letter keys below work in the parley section only.
-- Parley section: `j`/`k` or `↓`/`↑` move between sections, tool steps and thinking; `h`/`←` fold a section to its one-line summary (or collapse a step), `l`/`→` unfold (or expand); `g`/`G` first or last turn; `s` speak a section's summary; `Enter` read the section (or open a step); `a` read the whole reply; `d` dive in; `y` conclusion; `m` mute thread voice (and release the hold); `c` context; `R` re-seed; `,` settings; `[`/`]` playback speed; `<`/`>` seek; `f` follow; `Space` pause; `i` back to the input.
+- Input: `Enter` send, `Ctrl+R` regenerate the last reply (same context snapshot), `Ctrl+Y` conclusion, `Ctrl+G` pick the thread's model, `Esc` close. `Option+Backspace` deletes the word to the left, as in any macOS text field (Textual's own binding deletes to the right). Letters type, so the single-letter keys below work in the parley section only; the `Ctrl` keys work from both.
+- Parley section: `j`/`k` or `↓`/`↑` move between sections, tool steps and thinking; `h`/`←` fold a section to its one-line summary (or collapse a step), `l`/`→` unfold (or expand); `g`/`G` first or last turn; `zz` centre the block under the cursor (as in vim; it also pauses following); `s` speak a section's summary; `S` summarize every section now; `Enter` read the section (or open a step); `a` read the whole reply; `d` dive in; `y` conclusion; `m` mute thread voice (and release the hold); `c` context; `R` re-seed; `,` settings; `[`/`]` playback speed; `<`/`>` seek; `f` follow; `Space` pause; `i` back to the input.
 - **Dive in** (`d`) sends a follow-up in the same thread ("go deeper on §3", with the section quoted). Its reply has its own summary and sections.
+
+**Background summaries.** The history screen does this for the line you stop on (after 0.8 s, so moving through the list with `j`/`k` starts nothing; a new line cancels the last one's run), with the bar under the parley pane; those summaries come from parley's model. When a thread opens, and after each reply, the thread screen summarizes every section that has no summary yet (the starting block's too) and makes its MP3 with `POST /prepare`, one section at a time, with a progress bar above the input. It waits while the thread model is answering, since both share the GPU. Folded sections then show their summary, and `s` plays the clip at once. The setting `summarize sections ahead` is `local only` by default: sections whose summary would come from a gateway model (a gateway thread's replies, or the starting block while parley's model is a gateway model) are left alone, with a one-time note, because a gateway bills per token; `S` in the parley section runs them on request. `always` includes them, `off` leaves it to `s` and `S`. Thread summaries are stored with the reply; history summaries live in parleyd's memory until it restarts.
 
 **Voice.** By default a reply's summary is spoken as soon as it is ready; `a` reads the rest. Live lines are held while a thread is open (the hold renews every 10 s and lapses 30 s after a crash). Thread clips play through the same replay path as history: the TUI asks parleyd for clips (`POST /speak`), and the player loads them in order. A permission request is spoken with `POST /announce`, which plays ahead of live lines even while they are held.
 
@@ -346,25 +349,41 @@ Thread tools may only read folders listed in `~/.parley/roots`, one per line. Th
 | Read replies aloud | summary first | off, summary only, summary first |
 | Follow the spoken word | on | |
 | Live lines speed | normal (1.0×) | normal, same as playback (the player reads this file before each live line) |
+| Summarize sections ahead | local only | local only, always, off (see Background summaries) |
 | Hold live lines in threads | on | |
 | Tool steps per turn | 8 | 1 to 32 |
 | Show thinking | live | live, collapsed, hidden |
 | Thinking budget | 4096 tokens | |
 | Reply length | 1536 tokens | |
 
-**Bringing findings back, when you choose:** `y` asks the model for a short conclusion (one turn, no tools, thinking off), opens it for you to edit, and `Ctrl+S` copies it to the clipboard with `pbcopy` in the TUI process on the host. You paste it into the main session if and when you want; nothing is sent automatically.
+**Bringing decisions back, when you choose:** `Ctrl+Y` (or `y` in the parley section) asks the thread's model for a short conclusion (one completion, no tools, thinking off). It reads only what was said: the developer's and the model's messages, newest first, up to 6000 tokens; tool results and repo snapshots stay out, since the replies already cite the `file:line` they found (the full 32k window ran the 9B out of GPU memory). One conclusion per thread runs at a time (a second request gets 409), and the status bar shows a spinner and the time while it drafts; a failure names its cause, for example a crashed MLX thread server and the `parley restart mlx-thread` that fixes it. It states what was decided in the thread, each decision with its `file:line` evidence, then anything still open. Decisions come only from the conversation, mostly your own messages; if nothing was decided, the note says "No decision yet." and gives the key findings instead. It opens for you to edit, with its length and the model that drafted it, and `Ctrl+S` copies it to the clipboard with `pbcopy` in the TUI process on the host. You paste it into the main session if and when you want; nothing is sent automatically.
+
+**AI gateway (opt-in).** A thread runs on one backend at a time: `local` (the MLX thread server) or `gateway:<model>`, a model behind an OpenAI-compatible AI gateway such as LiteLLM. Set `PARLEY_GATEWAY_URL` (and usually `PARLEY_GATEWAY_API_KEY`) in `~/.parley/env` to turn it on; `parley start` applies it.
+
+- **Picking a model.** `Ctrl+G` lists the local model and the gateway's models (what its `/v1/models` lists; `PARLEY_GATEWAY_MODELS` only narrows a long list). Rows are marked LOCAL ("free · stays on this Mac") or GATEWAY, with the gateway's price per million input and output tokens (LiteLLM's `/model/info`: `input_cost_per_token`, `output_cost_per_token`; "price not listed by the gateway" otherwise), and each gateway row names what it sends and to which host; choosing it is the consent. The switch applies from the next turn, which sends the whole thread so far (seed, turns, tool results) to the gateway. Switching back to `local` keeps the thread (a seed sized for the gateway's bigger window is cut again to fit the local one); nothing more goes out. New threads start on parley's model when that is a gateway model, else on `local`, or on `PARLEY_GATEWAY_MODEL` when the Mac has no thread model (`PARLEY_THREAD_MODEL=off`). Never on a gateway model nobody picked: with neither set, starting a thread says to set one (503).
+- **parley's model.** `Ctrl+G` on the history screen picks the model for everything that isn't a thread: `local` (the 4B summary server) or a gateway model. A gateway model makes the live lines (with 30 s instead of `PARLEY_SUMMARY_TIMEOUT`) and history section summaries, and new threads start on it; the history header says `GATEWAY <model> via <host>`. A failed gateway call falls back to the local summary model, then to plain trim. The choice is kept in `~/.parley/data/model`; if the gateway is later removed from the config, parley is local again.
+- **Requests.** To a gateway parleyd sends the model's name and a bearer key. It keeps sending Qwen's `chat_template_kwargs` thinking switch, which LiteLLM passes on to an OpenAI-compatible backend (verified with LiteLLM 1.74 in front of `mlx_lm.server`: thinking off, answers at once); if a gateway refuses it (400, `UnsupportedParamsError`), parleyd stops sending it to that model and retries. Gateway calls without thinking (summaries, the conclusion) get 2048 extra tokens, because a reasoning model spends its budget thinking first; an empty answer falls back to the first sentence (summaries) or reports an error (conclusion). Reasoning comes back as `reasoning_content` when the model streams it. The window is read from the gateway's `/model/info` for that model (`max_input_tokens`), capped at `PARLEY_GATEWAY_MAX_WINDOW` (128k) so seed and tool-result shares stay sane. Each reply records the model that wrote it.
+- **Network.** parleyd stays on the internal network. The Compose override adds `gateway-relay` (the parleyd image running `parley.gateway_relay`, on the internal and egress networks), which reaches exactly the gateway's host and port. For an `https` gateway it is a CONNECT proxy that tunnels only to that host and port, so TLS and the certificate check run end to end; parleyd keeps the real URL (one on the Mac is dialled at `host.docker.internal`, `--dial`). For an `http` gateway it is a TCP relay (`localhost` becomes `host.docker.internal`) and parleyd's URL points at `gateway-relay`; `PARLEY_GATEWAY_HOST` keeps the real host for the picker and badges, and parleyd sends it as the `Host` header so a name-based proxy in front of the gateway still routes. The key sits in `~/.parley/env` (mode 600) and reaches parleyd through `compose.yaml`'s environment, never the override file.
+- **Health.** `parley status` adds `gateway-relay` and a `gateway` row. The host never calls the gateway itself: it asks parleyd (`GET /gateway`), which lists the gateway's models through `gateway-relay` with the key, so the row reports up, key refused or unreachable for the one route that is actually used. At login the daemon agent rebuilds `compose.override.yaml` from `~/.parley/env` before `compose up --remove-orphans`, so a gateway removed from the env file is gone after a reboot.
+- **What stays local.** Kokoro and audio always. Live lines and history summaries while parley's model is `local`, and every thread you don't switch.
+- **Testing without leaving the Mac.** `dev/litellm/compose.yaml` runs LiteLLM on an internal network with two single-target relays from parley's image: `127.0.0.1:4000` in, and out only to the MLX thread server. `scripts/litellm-local.sh check` proves from inside the container that it can't reach the internet or resolve outside names, that it needs the key, and that it answers through the relays.
 
 **Thread endpoints**
 
 | Endpoint | Returns |
 | --- | --- |
-| `POST /threads` | New thread from a `history_id`, or a `cwd` for a blank repo thread; takes `user_rules` (thread.md) and `window_hint`; returns the thread, its context layers, and `permission` when the session's folder isn't granted |
+| `POST /threads` | New thread from a `history_id`, or a `cwd` for a blank repo thread; takes `user_rules` (thread.md), `window_hint` and an optional `model`; returns the thread, its model (`model`, `label`, `remote`, `host`), its context layers, and `permission` when the session's folder isn't granted |
+| `GET /gateway` | The gateway as parleyd reaches it through `gateway-relay`: configured, ok, detail (`parley status`) |
+| `GET /model`, `PUT /model` | parley's model (`local` or `gateway:<model>`) for live lines, history summaries and new threads, with the choices (label, remote, host, cost) |
+| `GET /thread-models` | The models a thread can run on: `local` and each `gateway:<model>`, with label, remote flag and host; and the default for new threads |
+| `PUT /threads/{id}/model` | Switches the model for the next turn (`model`, `window_hint`); the window follows the new model. 409 while the thread is answering or for a model the picker doesn't offer |
 | `GET /threads?repo=&history_id=&q=` | Past threads, newest first |
 | `GET /threads/{id}` | One thread with every turn, for resuming |
 | `POST /threads/{id}/messages` | Streams the turn as NDJSON events: `thinking`, `tool_call`, `tool_result`, `permission`, `text`, `summary`, `done`, `error`. Takes the settings (step cap, budgets) in the body |
 | `POST /threads/{id}/permission` | Answers a pending mid-turn request: `granted` (the TUI granted it and no restart was needed), `once` or `never`. Granting writes `~/.parley/roots` on the host; when that recreates parleyd, the TUI asks the turn again instead |
 | `GET /threads/{id}/turns/{turn}/sections`, `GET /history/{id}/sections` | A reply's or a message's sections, with any section summaries made so far |
 | `POST /threads/{id}/turns/{turn}/sections/{n}/summary`, `POST /history/{id}/sections/{n}/summary` | One-line summary of a section (cached) |
+| `POST /prepare` | Same body as `/speak`, `section_summary` parts only: makes each section's summary and its clip under the key `/speak` would use, without playing or holding anything. The thread screen's background summaries |
 | `POST /speak` | Queues clips for a history entry or a thread reply, in order: the spoken line, whole sections or section summaries (optional `voice_speed`). Holds the live queue; the first clip is made before it returns, the rest behind it, and a release (or a new `/speak`, which replaces the reading) stops them. Clips are served from `/clips/{key}` with `/clips/{key}/timings` |
 | `POST /announce` | Speaks one line ahead of live lines (permission requests) |
 | `DELETE /threads/{id}` | Deletes a thread |
@@ -398,11 +417,9 @@ Memory decides which models fit; memory bandwidth decides how fast they run. Tok
 
 ## Roadmap
 
-Not in the first release; each item is a separate piece of work after M8.
+Not in the first release; each item is a separate piece of work. The remote thread backend became M9's AI gateway.
 
 - **Ollama backend.** `PARLEY_LLM_BACKEND=mlx|ollama`. `llm.py` already uses the OpenAI-style API; the work is the thinking switch, model naming, install path, health check and a second test matrix.
-- **Per-repo voices.** Optional map from repo to Kokoro voice.
-- **Remote thread backend.** Point `PARLEY_THREAD_URL` at an OpenAI-compatible endpoint off the Mac, such as an AI gateway, for larger models and windows up to 1M tokens. Opt-in only, a visible `remote` badge in the thread header, and the nothing-leaves-the-machine rule relaxed for threads only, on purpose. The thread code already speaks to a URL and detects the window, so the work is the opt-in, the badge and the network path out of the internal Compose network.
 - **Global CLAUDE.md in threads.** An opt-in that mounts `~/.claude/CLAUDE.md` alone, read-only, as context layer 3.
 
 ## Implementation defaults
@@ -439,7 +456,14 @@ Hooks live in user-level settings so every repo gets them; everything else is co
 | `PARLEY_SUMMARY_PORT` | `8891` | MLX summary server port |
 | `PARLEY_THREAD_PORT` | `8892` | MLX thread server port |
 | `PARLEY_SUMMARY_URL` | `http://forwarder:${PARLEY_SUMMARY_PORT}` in Compose, `http://127.0.0.1:${PARLEY_SUMMARY_PORT}` natively | Summary endpoint |
-| `PARLEY_THREAD_URL` | `http://forwarder:${PARLEY_THREAD_PORT}` in Compose, `http://127.0.0.1:${PARLEY_THREAD_PORT}` natively | Thread endpoint: any OpenAI-compatible chat API; its context window is detected |
+| `PARLEY_THREAD_URL` | `http://forwarder:${PARLEY_THREAD_PORT}` in Compose, `http://127.0.0.1:${PARLEY_THREAD_PORT}` natively | The local thread endpoint (`local` backend); its context window is detected |
+| `PARLEY_GATEWAY_URL` | empty (off) | Opt-in AI gateway, e.g. LiteLLM at `https://llm.example.com` or `http://localhost:4000`. In Compose, parleyd gets the relay's view of it from the override |
+| `PARLEY_GATEWAY_API_KEY` | empty | Bearer key for the gateway; keep it in `~/.parley/env` |
+| `PARLEY_GATEWAY_MODEL` | empty | Default gateway model for new threads when there is no local thread model; also offered when the gateway can't be listed |
+| `PARLEY_GATEWAY_MODELS` | empty (all listed) | Optional: offer only these of the gateway's models in `Ctrl+G` |
+| `PARLEY_GATEWAY_MAX_WINDOW` | `131072` | Cap on a gateway model's reported context window |
+| `PARLEY_GATEWAY_PROXY` | set by the override | The relay's CONNECT proxy for an `https` gateway; not set by hand |
+| `PARLEY_GATEWAY_HOST` | set by the override | The gateway's real host when parleyd's URL points at the relay (`http` gateways), shown in the TUI; not set by hand |
 | `PARLEY_SUMMARY_TIMEOUT` | `4` | Seconds before falling back to plain trim |
 | `PARLEY_KOKORO_PORT` | `8890` | Port parley's own Kokoro listens on; the launchd agent, forwarder and `PARLEY_TTS_URL` all follow it |
 | `PARLEY_TTS_URL` | `http://forwarder:${PARLEY_KOKORO_PORT}` in Compose (`http://127.0.0.1:${PARLEY_KOKORO_PORT}` when parleyd runs outside a container, as with `scripts/dev.sh run`) | parley's own Kokoro-FastAPI |
@@ -484,7 +508,8 @@ parley/
     mpv.py                   # asyncio client for mpv's JSON IPC (player and TUI)
     cli.py                   # the parley command: models|bench, start|stop|restart|status|mute|unmute|say|flush, tui, roots
     control.py               # start/stop/status over launchd and Docker Compose
-    roots.py                 # ~/.parley/roots: validation, tool-path checks, compose.override.yaml
+    roots.py                 # ~/.parley/roots: validation, tool-path checks, compose.override.yaml (mounts, gateway relay)
+    gateway_relay.py         # gateway-relay: parleyd's only route to an opt-in AI gateway (CONNECT or TCP, one target)
   host/
     parley-hook              # Claude Code hook
     parley-player            # starts `parley player` (the installed or PARLEY_BIN parley)
@@ -496,6 +521,8 @@ parley/
     com.parley.mlx-thread.plist   # launchd agent: MLX thread server
   scripts/install-host.sh    # installer: requirements, Kokoro, MLX + model, parley command, hooks, agents, start; --uninstall
   scripts/dev.sh             # hooks, MLX and Kokoro install, Kokoro benchmark, run everything in a terminal, egress-check
+  scripts/litellm-local.sh   # a sealed local LiteLLM (dev/litellm) for testing the AI gateway: up, check, env, down
+  dev/litellm/               # its compose.yaml and LiteLLM config (two names for the local MLX thread model)
   tests/                     # unit tests + golden transcripts (synthetic or scrubbed, never real work);
                              # test_golden.py needs the real model (pytest -m model), skipped in CI
                              # fake_mpv.py speaks mpv's IPC for the player and TUI tests
@@ -534,6 +561,7 @@ Work through the milestones in order; each one ends in something you can hear or
 - [x] **M6: Install + control.** `compose.yaml`, `install-host.sh`, launchd plist, `parley` CLI (start, stop, restart, status, mute, flush, say). *Done when:* a fresh login starts everything, `parley mute` silences it, `parley stop` brings every piece down and `parley status` shows it, and `parley start` brings it all back healthy.
 - [x] **M7: History and replay TUI.** History records, timings, endpoints, `mpv` control, `parley tui`. *Done when:* you can pick yesterday's line, scrub it, click a word to jump there, and open the full message.
 - [x] **M8: Deep-dive threads.** Seed builder, read-only tool loop, thread store, egress lockdown, TUI thread pane. *Done when:* pressing `t` on a played line opens a thread that answers from the repo and transcript, and a packet capture shows no traffic leaving the Mac.
+- [x] **M9: Threads UX and AI gateway.** Opt-in AI gateway backend (LiteLLM-compatible) with a model switch (`Ctrl+G`) per thread and for parley as a whole, prices in the picker, the model in the thread header, summaries from the thread's own model, the gateway relay and status rows; conclusion as decisions with `Ctrl+Y`; the last reply as the starting block when a thread opens; background summaries with a progress bar; `zz` to centre the current line. *Done when:* a thread switched to a LiteLLM model answers, is summarized and concludes through `gateway-relay`, parleyd itself still has no route out, the gateway test matrix passes, and `scripts/litellm-local.sh check` passes.
 
 ## Open questions
 
@@ -541,7 +569,7 @@ Work through the milestones in order; each one ends in something you can hear or
 - ~~Inference runtime~~ **Resolved:** MLX only for the first release; Ollama moves to the Roadmap.
 - ~~Kokoro install~~ **Resolved:** parley runs its own Kokoro-FastAPI in `~/.parley/kokoro` on port 8890, never another tool's instance. parleyd uses `/dev/captioned_speech`, which returns the mp3 and word timings together.
 - ~~Should `notify` interrupt a line being spoken?~~ **Resolved:** no. It waits for the current line, then jumps ahead of queued `stop` lines.
-- ~~Per-repo voices?~~ **Resolved:** keep the repo-name prefix; per-repo voices moved to the Roadmap.
+- ~~Per-repo voices?~~ **Resolved:** keep the repo-name prefix; no per-repo voices.
 - ~~Notification matcher values~~ **Resolved:** a captured payload confirmed `notification_type: "permission_prompt"` (message "Claude needs your permission"). `elicitation_dialog` stays in the matcher; if the value is wrong it simply never matches.
 - ~~Docker network~~ **Resolved:** the `socat` forwarder carries traffic both ways; parleyd stays on the internal network only.
 - ~~Do Qwen3.5 tool calls round-trip through `mlx_lm.server`?~~ **Yes** (M8 gate, mlx-lm 0.32.2, `Qwen3.5-9B-MLX-8bit`, M1 Max). With `tools`, `enable_thinking: true` and `max_tokens: 4096`, the first turn ends with `finish_reason: "tool_calls"` and a parsed `tool_calls` entry (JSON string arguments, an id); thinking comes back separately in `message.reasoning`. Sending the assistant turn plus a `tool` message with that id returns a final answer that uses the tool result (3.5 s and 2.9 s per turn). Streaming works too: `reasoning` deltas, then one `tool_calls` delta with `index`, then `finish_reason: "tool_calls"`.

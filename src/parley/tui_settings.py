@@ -32,6 +32,8 @@ ROWS = [
     Row("read_aloud", "read replies aloud", "Voice and reading", "summary first", choices=("off", "summary only", "summary first")),
     Row("follow", "follow the spoken word", "Voice and reading", True, choices=(True, False), help="scroll with it · f resumes"),
     Row("live_speed", "live lines speed", "Voice and reading", "normal", choices=("normal", "playback"), help="normal · same as playback"),
+    Row("background_summaries", "summarize sections ahead", "Voice and reading", "local only",
+        choices=("local only", "always", "off"), help="summary and MP3 per section · S runs it now"),
     Row("hold_live", "hold live lines in threads", "Voice and reading", True, choices=(True, False), help="queue waits while a thread is open"),
     Row("tool_steps", "tool steps per turn", "Thread model", 8, lo=1, hi=32, step=1, help="1 to 32"),
     Row("show_thinking", "show thinking", "Thread model", "live", choices=("live", "collapsed", "hidden")),

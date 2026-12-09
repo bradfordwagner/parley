@@ -12,6 +12,7 @@ Esc (or the end of the reading) releases the hold, and live lines resume.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 
 import httpx
@@ -25,10 +26,11 @@ from textual.widgets import Footer, Header, Input, Label, ListItem, ListView, St
 from . import tui_settings as ts
 from .config import Settings
 from .mpv import MPV, MPVError, socket_path
-from .tui_doc import Block, Doc, Reader, current_word, transcript_markup  # noqa: F401  (re-exported for tests)
-from .tui_thread import PickerModal, SettingsModal, ThreadScreen, ThreadsScreen, when
+from .tui_doc import Block, Doc, Reader, SummaryBar, current_word, pending_sections, prepare_sections, transcript_markup  # noqa: F401  (re-exported for tests)
+from .tui_thread import PickerModal, SettingsModal, WordInput, error_detail, model_options, ThreadScreen, ThreadsScreen, when
 
 REFRESH_S = 3.0
+PREPARE_DELAY_S = 0.8  # a line must stay selected this long before its sections are summarized ahead
 SPEEDS = ts.SPEEDS
 
 
@@ -58,6 +60,7 @@ class ParleyTUI(App):
         Binding("enter", "read", "play"),
         Binding("a", "read_all", "read full"),
         Binding("s", "summary", "summary", show=False),
+        Binding("S", "prepare_all", "summarize all", show=False),
         Binding("space", "pause", "pause"),
         Binding("less_than_sign", "seek(-5)", "-5s", show=False),
         Binding("greater_than_sign", "seek(5)", "+5s", show=False),
@@ -69,6 +72,7 @@ class ParleyTUI(App):
         Binding("t", "thread", "thread"),
         Binding("T", "threads", "all threads"),
         Binding("comma", "settings", "settings"),
+        Binding("ctrl+g", "pick_model", "model", priority=True),
         Binding("escape", "stop", "stop"),
         Binding("q", "quit_tui", "quit"),
     ]
@@ -84,6 +88,8 @@ class ParleyTUI(App):
         self.repo_filter: str | None = None
         self.query: str | None = None
         self.selected: dict | None = None
+        self.parley_model: dict = {}  # GET /model: what makes live lines and summaries
+        self.billed_hint = False  # told once that S summarizes history on a gateway
 
     # --- layout ----------------------------------------------------------------------
 
@@ -92,9 +98,10 @@ class ParleyTUI(App):
         with Horizontal(id="body"):
             yield ListView(id="list")
             with Vertical(id="right"):
-                yield Input(placeholder="search spoken lines and messages, Enter to apply", id="search")
+                yield WordInput(placeholder="search spoken lines and messages, Enter to apply", id="search")
                 yield Static("", id="meta")
                 yield Doc(id="doc")
+                yield SummaryBar(id="hprep")
         yield Static("", id="bar")
         yield Footer()
 
@@ -102,7 +109,54 @@ class ParleyTUI(App):
     def doc(self) -> Doc:
         return self.query_one("#doc", Doc)
 
+    def model_note(self) -> str:
+        m = self.parley_model
+        if not m:
+            return ""
+        if m.get("missing"):
+            return f" · model {m.get('label')} not configured (ctrl+g)"
+        return f" · GATEWAY {m.get('label')} via {m.get('host')}" if m.get("remote") else " · local models"
+
+    @work(exclusive=True, group="model")
+    async def load_model(self) -> None:
+        try:
+            r = await self.http.get("/model", timeout=30)
+            r.raise_for_status()
+            self.parley_model = r.json()
+        except (httpx.HTTPError, ValueError):
+            return
+        self.refresh_history()
+
+    @work(exclusive=True, group="model")
+    async def action_pick_model(self) -> None:
+        """parley's model: local, or a gateway model for live lines, summaries and new threads."""
+        try:
+            r = await self.http.get("/model", timeout=30)
+            r.raise_for_status()
+            m = r.json()
+        except (httpx.HTTPError, ValueError):
+            self.notify("parleyd couldn't list its models", severity="warning")
+            return
+        options = model_options(m["models"], m["model"], "every session's text")
+        if len(options) < 2:
+            self.notify("No AI gateway is configured (PARLEY_GATEWAY_URL in ~/.parley/env)")
+            return
+        spec = await self.push_screen_wait(PickerModal("parley's model: live lines, summaries, new threads", options))
+        if spec is None or spec == m["model"]:
+            return
+        try:
+            r = await self.http.put("/model", json={"model": spec}, timeout=30)
+            r.raise_for_status()
+            self.parley_model = r.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            self.notify(f"Couldn't switch models {error_detail(exc)}".strip(), severity="warning")
+            return
+        m = self.parley_model
+        self.notify(f"live lines and new threads now use {m['label']}" + (f" via {m['host']}" if m["remote"] else ""))
+        self.refresh_history()
+
     async def on_mount(self) -> None:
+        self.load_model()
         self.refresh_history()
         self.set_interval(REFRESH_S, self.refresh_history)
         self.set_interval(0.1, self.tick)
@@ -151,7 +205,7 @@ class ParleyTUI(App):
             self.sub_title = "parleyd isn't answering (parley start)"
             return
         self.sub_title = f"{len(entries)} lines" + (f" in {self.repo_filter}" if self.repo_filter else "") + (
-            f" matching '{self.query}'" if self.query else "")
+            f" matching '{self.query}'" if self.query else "") + self.model_note()
         if [(e["id"], e.get("threads")) for e in entries] == [(e["id"], e.get("threads")) for e in self.entries]:
             return
         self.entries = entries
@@ -183,6 +237,9 @@ class ParleyTUI(App):
         if not entry:
             return
         doc = self.doc
+        # The pane's section keys (s1, s2…) repeat across lines: stop the last line's summaries
+        # before they land on this one's blocks.
+        self.workers.cancel_group(self, "hprepare")
         said = Block("said", "said", entry["text"])
         if self.reader.doc is doc and self.reader.active:
             await self.reader.stop()
@@ -200,6 +257,51 @@ class ParleyTUI(App):
         blocks = [said] + [Block(f"s{s['n']}", "section", s["text"], s.get("title", ""), s["n"], said=s.get("said", ""))
                            for s in secs]
         await doc.set_blocks(blocks)
+        self.auto_prepare(entry["id"])
+
+    # --- background summaries -----------------------------------------------------------
+
+    def auto_prepare(self, entry_id: str) -> None:
+        """Summarize the shown line's sections ahead (summary and MP3 each), as threads do.
+        History summaries come from parley's model: `local only` (the default) skips them while
+        that is a gateway model, and S runs them on request."""
+        mode = self.settings.get("background_summaries", "local only")
+        if mode != "off" and pending_sections(self.doc):
+            self.run_worker(self._auto_prepare(entry_id, mode), group="hprepare", exclusive=True, exit_on_error=False)
+
+    async def _auto_prepare(self, entry_id: str, mode: str) -> None:
+        await asyncio.sleep(PREPARE_DELAY_S)  # j/k through the list: only the line you stop on
+        if not self.selected or self.selected["id"] != entry_id:
+            return
+        if mode == "local only":
+            if not self.parley_model:
+                try:
+                    r = await self.http.get("/model", timeout=30)
+                    r.raise_for_status()
+                    self.parley_model = r.json()
+                except (httpx.HTTPError, ValueError):
+                    return  # unknown: never risk a billed call unasked
+            if self.parley_model.get("remote"):
+                if not self.billed_hint:
+                    self.billed_hint = True
+                    self.notify("Section summaries would run on the gateway (billed): press S in the parley pane to make them",
+                                timeout=8)
+                return
+        await self._prepare(entry_id)
+
+    def action_prepare_all(self) -> None:
+        if isinstance(self.focused, Input) or not self.selected:
+            return
+        if not pending_sections(self.doc):
+            self.notify("Every section is summarized")
+            return
+        self.run_worker(self._prepare(self.selected["id"]), group="hprepare", exclusive=True, exit_on_error=False)
+
+    async def _prepare(self, entry_id: str) -> None:
+        keys = [b.key for b in pending_sections(self.doc)]
+        if keys:
+            await prepare_sections(self, self.doc, self.query_one("#hprep", SummaryBar), keys,
+                                   lambda b: {"history_id": entry_id})
 
     async def _fetch(self, entry_id: str) -> tuple[list[dict], dict]:
         r = await self.http.get(f"/history/{entry_id}/sections")
@@ -248,7 +350,7 @@ class ParleyTUI(App):
         if b is None or b.kind != "section" or not self.selected:
             return
         try:
-            r = await self.http.post(f"/history/{self.selected['id']}/sections/{b.n}/summary", timeout=30)
+            r = await self.http.post(f"/history/{self.selected['id']}/sections/{b.n}/summary", timeout=90)
             r.raise_for_status()
             b.said, b.show_said = r.json()["text"], True
         except (httpx.HTTPError, ValueError, KeyError):
@@ -334,7 +436,7 @@ class ParleyTUI(App):
 
     def check_action(self, action: str, parameters: tuple) -> bool | None:
         # History-only keys do nothing on a thread screen (which has its own for the rest).
-        if action in ("thread", "threads", "repo", "search", "read", "read_all", "summary", "cursor", "toggle_focus", "quit_tui"):
+        if action in ("thread", "threads", "repo", "search", "read", "read_all", "summary", "cursor", "toggle_focus", "quit_tui", "pick_model"):
             return self.on_history()
         return True
 
