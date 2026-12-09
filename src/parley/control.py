@@ -241,6 +241,69 @@ def health_json(s: Settings) -> dict:
     return r.json() if r is not None and r.status_code == 200 else {}
 
 
+# --- storage -----------------------------------------------------------------------------
+#
+# `parley status` lists what parley writes as it runs and could delete without losing a
+# working install: spoken clips, history and logs. Models and runtimes are needed to run,
+# so they get one summary line.
+
+REQUIRED = ("models", "kokoro", "mlx")  # under ~/.parley
+
+
+def du(path: Path) -> int:
+    """Bytes under `path`. Symlinks are not followed, so a Hugging Face snapshot (symlinks
+    into the blob store) is counted once."""
+    if path.is_symlink() or path.is_file():
+        try:
+            return path.lstat().st_size
+        except OSError:
+            return 0
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.lstat(os.path.join(root, f)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def human(n: float) -> str:
+    for unit in ("B", "KB", "MB"):
+        if n < 1024:
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} GB"
+
+
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def storage(s: Settings) -> list[tuple[str, int, str]]:
+    """(name, bytes, detail): what could be deleted, then one row for what is required."""
+    mp3s = list(s.audio.glob("*.mp3")) if s.audio.is_dir() else []
+    oldest = min((p.stat().st_mtime for p in mp3s), default=None)
+    since = f", oldest {time.strftime('%Y-%m-%d', time.localtime(oldest))}" if oldest else ""
+    db = sum(du(s.data / f"history.db{x}") for x in ("", "-wal", "-shm", "-journal"))
+    logs = s.home / "logs"
+    biggest = max(((du(p), p.name) for p in logs.glob("*.log")), default=(0, ""))
+    out = [
+        ("audio", du(s.audio), f"{_plural(len(mp3s), 'MP3')} with timings{since}; "
+                               f"kept {s.history_days:g} days (threads {s.thread_days:g})"),
+        ("history db", db, "spoken lines and threads"),
+        ("logs", du(logs), f"largest {biggest[1]} {human(biggest[0])}; never trimmed" if biggest[1] else ""),
+    ]
+    out.append(("required", sum(du(s.home / d) for d in REQUIRED), "models, Kokoro, MLX runtime"))
+    return out
+
+
+def print_storage(s: Settings) -> None:
+    print(f"\n{'storage':12s} {'size':>9s}  detail")
+    for name, n, note in storage(s):
+        print(f"{name:12s} {human(n):>9s}  {note}".rstrip())
+
+
 # --- commands ----------------------------------------------------------------------------
 
 
@@ -256,6 +319,7 @@ def print_status(s: Settings) -> bool:
         thread = os.environ.get("PARLEY_THREAD_MODEL") or "off"
         print(f"\nsummary model: {models.in_use(s.home)}   thread model: {thread}   voice: {s.voice}   "
               f"muted: {'yes' if h.get('muted') else 'no'}   queued: {h.get('queued', 0)}")
+    print_storage(s)
     return all_ok
 
 
