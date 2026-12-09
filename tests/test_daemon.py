@@ -690,3 +690,29 @@ async def test_history_pruned_with_clips(tmp_path):
     assert h.prune(7) == 1
     assert [e.id for e in h.list()] == ["new"]
     assert list((tmp_path / "audio").iterdir()) == []
+
+
+# --- lead-in silence -----------------------------------------------------------------
+
+
+async def test_kokoro_gets_a_lead_in_pause_and_text_tags_are_removed():
+    import base64
+
+    from parley.tts import Kokoro
+
+    sent = {}
+
+    def handler(request):
+        sent.update(json.loads(request.read()))
+        return httpx.Response(200, json={"audio": base64.b64encode(b"mp3").decode(),
+                                         "timestamps": [{"word": "api", "start_time": 0.35, "end_time": 0.6}]})
+
+    k = Kokoro("http://kokoro", lead_in=0.35)
+    k._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    speech = await k.speak("api: [pause:9s]Done.")
+    assert sent["input"] == "[pause:0.35s]api: Done."
+    assert speech.timings[0]["start"] == 0.35  # Kokoro's timings already include the pause
+    k.lead_in = 0
+    await k.speak("api: Done.")
+    assert sent["input"] == "api: Done."
+    await k.close()

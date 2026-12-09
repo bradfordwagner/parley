@@ -367,6 +367,7 @@ Hooks live in user-level settings so every repo gets them; everything else is co
 | `PARLEY_TTS_URL` | `http://forwarder:${PARLEY_KOKORO_PORT}` in Compose (`http://127.0.0.1:${PARLEY_KOKORO_PORT}` when parleyd runs outside a container, as with `scripts/dev.sh run`) | parley's own Kokoro-FastAPI |
 | `PARLEY_VOICE` | `af_heart` | Kokoro voice; fixed so every session sounds the same |
 | `PARLEY_VOICE_SPEED` | `1.0` | Kokoro speaking speed |
+| `PARLEY_LEAD_IN` | `0.35` | Seconds of silence Kokoro puts before the first word (a `[pause:…s]` tag; its word timings include it). Kokoro otherwise starts at the first sample and the opening `<repo>:` comes out swallowed. Pause tags in the text itself are removed |
 | `PARLEY_AUDIO_WAIT` | `0.5` | Seconds the player's mpv waits after opening the audio device (`--audio-wait-open`, with `--audio-stream-silence`), so devices that wake slowly, such as USB DACs, don't cut off the first word |
 | `PARLEY_KOKORO_DEVICE` | `mps` | Where Kokoro runs: `mps` (Apple Silicon GPU), `cpu`, `cuda` (NVIDIA) or `rocm` (AMD). Set it before `kokoro-install` too, which installs the matching PyTorch build |
 | `PARLEY_HISTORY_DAYS` | `7` | History retention |

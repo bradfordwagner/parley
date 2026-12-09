@@ -173,7 +173,7 @@ class Daemon:
     def __init__(self, settings: Settings, tts: Kokoro | None = None, llm: MLXChat | None = None):
         self.settings = settings
         self.spool = Spool(settings.spool, settings.ttl, settings.notify_ttl, settings.max_backlog)
-        self.tts = tts if tts is not None else Kokoro(settings.tts_url, settings.voice, settings.voice_speed)
+        self.tts = tts if tts is not None else Kokoro(settings.tts_url, settings.voice, settings.voice_speed, settings.lead_in)
         self.llm = llm if llm is not None else MLXChat(settings.summary_url, settings.model)
         self.audio_dir = settings.audio
         self.audio_dir.mkdir(parents=True, exist_ok=True)

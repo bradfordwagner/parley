@@ -31,6 +31,7 @@ class Settings:
     tts_url: str = ""
     voice: str = "af_heart"
     voice_speed: float = 1.0
+    lead_in: float = 0.35
     summary_url: str = ""
     model: str = "mlx-community/Qwen3.5-4B-MLX-4bit"
     summary_timeout: float = 4.0
@@ -60,6 +61,7 @@ class Settings:
             tts_url=(os.environ.get("PARLEY_TTS_URL") or f"http://{host}:{kokoro_port}").rstrip("/"),
             voice=os.environ.get("PARLEY_VOICE") or "af_heart",
             voice_speed=_float("PARLEY_VOICE_SPEED", 1.0),
+            lead_in=_float("PARLEY_LEAD_IN", 0.35),
             summary_url=(os.environ.get("PARLEY_SUMMARY_URL") or f"http://{host}:{summary_port}").rstrip("/"),
             model=os.environ.get("PARLEY_MODEL") or "mlx-community/Qwen3.5-4B-MLX-4bit",
             summary_timeout=_float("PARLEY_SUMMARY_TIMEOUT", 4.0),
