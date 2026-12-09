@@ -111,3 +111,19 @@ def test_override_escapes_dollar_for_compose(home):
     odd.mkdir()
     line = roots.override_yaml([odd]).splitlines()[-1]
     assert "a$$b" in line and "a$b" not in line.replace("a$$b", "")
+
+
+def test_container_reads_granted_folders_from_the_override_env(home, ph, monkeypatch):
+    roots.add(ph, home / "src" / "api", home)
+    text = roots.override_yaml(roots.load(ph, home))
+    line = next(ln for ln in text.splitlines() if "PARLEY_GRANTED_ROOTS" in ln)
+    value = json.loads(line.split(": ", 1)[1]).replace("$$", "$")  # as Compose hands it over
+    monkeypatch.setenv("PARLEY_GRANTED_ROOTS", value)
+    assert roots.granted(tmp_missing := ph / "nowhere", home) == [(home / "src" / "api").resolve()]
+    assert not tmp_missing.exists()
+    monkeypatch.setenv("PARLEY_GRANTED_ROOTS", json.dumps([str(home / ".ssh")]))
+    with pytest.raises(roots.RootError):
+        roots.granted(ph, home)
+    monkeypatch.setenv("PARLEY_GRANTED_ROOTS", "not json")
+    with pytest.raises(roots.RootError, match="JSON"):
+        roots.granted(ph, home)

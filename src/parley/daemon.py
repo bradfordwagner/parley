@@ -30,7 +30,7 @@ from typing import Literal
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
 from . import roots
@@ -39,7 +39,8 @@ from .history import History
 from .queue import Job, Pick, Spool, now_ms, rollup_line
 from .strip import fallback_line, strip
 from .llm import MLXChat
-from .summarize import summarize
+from .summarize import summarize, summarize_reply
+from . import threads as threads_mod
 from .tts import DOWN_FOR_S, Kokoro, TTSError
 
 DOWN_NOTE = f"{DOWN_FOR_S:.0f} s"
@@ -57,6 +58,29 @@ class EnqueueBody(BaseModel):
     cwd: str = ""
     transcript_path: str = ""
     text: str = ""
+
+
+class NewThreadBody(BaseModel):
+    history_id: str = ""
+    repo: str = ""
+    cwd: str = ""
+    user_rules: str = ""          # ~/.parley/thread.md, read by the TUI on the host
+    window_hint: int | None = None  # the host's view of the local model's window (see models.thread_window)
+
+
+class MessageBody(BaseModel):
+    text: str = ""
+    regenerate: bool = False
+    settings: dict = {}
+
+
+class PermissionBody(BaseModel):
+    request_id: str
+    answer: Literal["granted", "once", "never"]
+
+
+class ReseedBody(BaseModel):
+    user_rules: str | None = None
 
 
 class PlayedBody(BaseModel):
@@ -190,10 +214,27 @@ class Daemon:
         self.muted_file = settings.data / "muted"  # survives restarts
         self.history = History(settings.data)
         self.history.prune(settings.history_days)
+        # Threads. On the 16 GB tier one server does both jobs, so threads talk to the summary URL.
+        self.threads_shared = bool(settings.thread_model) and settings.thread_model == settings.model
+        self.thread_store = threads_mod.Store(settings.data)
+        self.thread_store.prune(settings.thread_days)
+        self.thread_model = threads_mod.ThreadModel(settings.summary_url if self.threads_shared else settings.thread_url)
+        self.engine = threads_mod.Engine(self.thread_store, self.thread_model, self.granted, self.spoken_summary)
         self._pruned_at = time.monotonic()
         self.held_until = 0.0              # live lines wait while held (replay in the TUI)
         self.replays: list[dict] = []      # replay items waiting for the player
         self._replay_n = 0
+
+    def granted(self) -> list[Path]:
+        try:
+            return roots.granted(self.settings.home)
+        except roots.RootError as exc:
+            print(f"parleyd: ignoring granted folders: {exc}", flush=True)
+            return []
+
+    async def spoken_summary(self, text: str) -> str:
+        """A thread reply's (or section's) spoken line, from the summary model unless it is busy being the thread model."""
+        return await summarize_reply(None if self.threads_shared else self.llm, text)
 
     @property
     def muted(self) -> bool:
@@ -467,6 +508,7 @@ class Daemon:
             )
             if time.monotonic() - self._pruned_at > 3600:
                 self.history.prune(self.settings.history_days)
+                self.thread_store.prune(self.settings.thread_days)
                 self._pruned_at = time.monotonic()
         except Exception as exc:  # noqa: BLE001  history must never stop the queue
             print(f"parleyd: could not record history ({type(exc).__name__}: {exc})", flush=True)
@@ -505,7 +547,9 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
             task.cancel()
         await daemon.tts.close()
         await daemon.llm.close()
+        await daemon.thread_model.close()
         daemon.history.close()
+        daemon.thread_store.close()
 
     app = FastAPI(title="parleyd", lifespan=lifespan)
     app.state.daemon = daemon
@@ -548,7 +592,9 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
 
     @app.get("/history")
     async def history(repo: str | None = None, q: str | None = None, limit: int = 100) -> list[dict]:
-        return [e.summary() for e in daemon.history.list(repo=repo, query=q, limit=limit)]
+        entries = daemon.history.list(repo=repo, query=q, limit=limit)
+        counts = daemon.thread_store.counts([e.id for e in entries])
+        return [{**e.summary(), "threads": counts.get(e.id, 0)} for e in entries]
 
     @app.get("/history/{entry_id}")
     async def history_entry(entry_id: str) -> dict:
@@ -609,6 +655,123 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         if not path.with_suffix(".json").exists():  # still being written
             raise HTTPException(404, "POST /history/{id}/full first")
         return FileResponse(path, media_type="audio/mpeg")
+
+    # --- threads -----------------------------------------------------------------------
+
+    def _threads_on() -> None:
+        if daemon.settings.thread_model in ("", "off"):
+            raise HTTPException(409, "threads are off (PARLEY_THREAD_MODEL)")
+
+    def _thread_or_404(thread_id: str) -> threads_mod.Thread:
+        t = daemon.thread_store.get(thread_id)
+        if t is None:
+            raise HTTPException(404, "no such thread")
+        return t
+
+    def _ask_for(cwd: str, granted: list[Path]) -> dict | None:
+        """The folder to ask about when a thread's session folder isn't granted (None if granted or not grantable)."""
+        if not cwd or roots.inside(cwd, granted) is not None:
+            return None
+        folder = roots.repo_root(cwd) or Path(os.path.realpath(cwd))
+        try:
+            roots.validate(folder)
+        except roots.RootError:
+            return None
+        return {"folder": str(folder), "name": folder.name, "parent": str(folder.parent),
+                "why": "the session ran there; the thread needs it for repo tools"}
+
+    def _layers_out(context: list[dict]) -> list[dict]:
+        return [{k: c[k] for k in ("name", "source", "tokens")} for c in context]
+
+    @app.post("/threads")
+    async def new_thread(body: NewThreadBody) -> dict:
+        _threads_on()
+        heard = original = cwd = transcript = ""
+        repo = body.repo
+        if body.history_id:
+            entry = _entry_or_404(body.history_id)
+            heard, original, cwd, transcript, repo = entry.text, entry.original, entry.cwd, entry.transcript_path, entry.repo
+        elif body.cwd:
+            cwd = body.cwd
+            repo = repo or Path(cwd).name
+        else:
+            raise HTTPException(422, "give a history_id, or a cwd for a blank repo thread")
+        granted = daemon.granted()
+        window = await daemon.thread_model.window(body.window_hint)
+        context = await asyncio.to_thread(
+            threads_mod.build_context, granted=granted, window=window, heard=heard, original=original,
+            repo=repo, cwd=cwd, transcript_path=transcript, user_rules=body.user_rules)
+        t = daemon.thread_store.create(repo=repo or "parley", history_id=body.history_id, heard=heard, cwd=cwd,
+                                       transcript_path=transcript, window=window, context=context)
+        return {**t.summary(), "context": _layers_out(t.context), "permission": _ask_for(cwd, granted)}
+
+    @app.get("/threads")
+    async def list_threads(repo: str | None = None, history_id: str | None = None, q: str | None = None,
+                           limit: int = 100) -> list[dict]:
+        return daemon.thread_store.list(repo=repo, history_id=history_id, query=q, limit=limit)
+
+    @app.get("/threads/{thread_id}")
+    async def get_thread(thread_id: str) -> dict:
+        t = _thread_or_404(thread_id)
+        return {**t.summary(), "context": _layers_out(t.context),
+                "turns": [x.to_dict() for x in daemon.thread_store.turns(thread_id)],
+                "permission": _ask_for(t.cwd, daemon.granted()),
+                "busy": daemon.engine.locks.get(thread_id, asyncio.Lock()).locked()}
+
+    @app.delete("/threads/{thread_id}")
+    async def delete_thread(thread_id: str) -> dict:
+        if not daemon.thread_store.delete(thread_id):
+            raise HTTPException(404, "no such thread")
+        return {"deleted": True}
+
+    @app.post("/threads/{thread_id}/messages")
+    async def thread_message(thread_id: str, body: MessageBody):
+        _threads_on()
+        _thread_or_404(thread_id)
+        settings = threads_mod.TurnSettings.from_dict(body.settings)
+
+        async def events():
+            try:
+                async for ev in daemon.engine.turn(thread_id, body.text, settings, regenerate=body.regenerate):
+                    yield ev.json() + "\n"
+            except Exception as exc:  # noqa: BLE001  report, don't drop the stream silently
+                yield threads_mod.Event("error", {"message": f"{type(exc).__name__}: {exc}"[:300]}).json() + "\n"
+
+        return StreamingResponse(events(), media_type="application/x-ndjson")
+
+    @app.post("/threads/{thread_id}/permission")
+    async def thread_permission(thread_id: str, body: PermissionBody) -> dict:
+        if not daemon.engine.answer(thread_id, body.request_id, body.answer):
+            raise HTTPException(404, "no such pending request")
+        return {"ok": True}
+
+    @app.get("/threads/{thread_id}/context")
+    async def thread_context(thread_id: str) -> dict:
+        t = _thread_or_404(thread_id)
+        reseeds = [x.to_dict() for x in daemon.thread_store.turns(thread_id) if x.role == "context"]
+        return {"window": t.window, "layers": t.context, "reseeds": reseeds,
+                "system_tokens": threads_mod.tokens(threads_mod.system_text(t.context))}
+
+    @app.post("/threads/{thread_id}/reseed")
+    async def thread_reseed(thread_id: str, body: ReseedBody) -> dict:
+        t = _thread_or_404(thread_id)
+        layers = await asyncio.to_thread(
+            threads_mod.build_context, granted=daemon.granted(), window=t.window, cwd=t.cwd,
+            transcript_path=t.transcript_path, user_rules=body.user_rules or "")
+        seed = [x for x in layers if x.name in ("transcript", "git")]
+        text = "\n\n".join(f"## {x.name} ({x.source})\n{x.text}" for x in seed) or "(nothing new: no transcript or granted repo)"
+        turn = daemon.thread_store.add(thread_id, threads_mod.Turn(0, "context", text, meta={"layers": [x.to_dict() for x in seed]}))
+        return {"turn": turn.n, "tokens": threads_mod.tokens(text)}
+
+    @app.post("/threads/{thread_id}/conclusion")
+    async def thread_conclusion(thread_id: str) -> dict:
+        _threads_on()
+        t = _thread_or_404(thread_id)
+        try:
+            text = await threads_mod.conclusion(daemon.thread_model, t, daemon.thread_store.turns(thread_id))
+        except (OSError, Exception) as exc:  # noqa: BLE001
+            raise HTTPException(503, f"the thread model isn't answering ({type(exc).__name__})") from None
+        return {"text": text}
 
     # --- replay control (the TUI) ---------------------------------------------------
 
@@ -684,7 +847,7 @@ def _single_instance(settings: Settings):
 def check_roots(settings: Settings) -> list[Path]:
     """Every folder granted to threads, checked; exits if any line of ~/.parley/roots fails."""
     try:
-        return roots.load(settings.home)
+        return roots.granted(settings.home)
     except roots.RootError as exc:
         sys.exit(f"parleyd: refusing to start: {exc}")
 

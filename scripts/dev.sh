@@ -52,6 +52,9 @@ mlx_version="0.32.2"   # mlx-lm release, pinned; bump deliberately
 summary_model="${PARLEY_MODEL:-mlx-community/Qwen3.5-4B-MLX-4bit}"
 summary_port="${PARLEY_SUMMARY_PORT:-8891}"
 summary_health="http://127.0.0.1:$summary_port/v1/models"
+thread_model="${PARLEY_THREAD_MODEL:-off}"
+thread_port="${PARLEY_THREAD_PORT:-8892}"
+thread_health="http://127.0.0.1:$thread_port/v1/models"
 export HF_HOME="$parley_home/models"
 
 # Run the summary model server in the foreground: the same script the launchd agent uses.
@@ -220,6 +223,16 @@ case "${1:-}" in
       echo "Summary model $summary_model starting on port $summary_port (log: $parley_home/logs/mlx-summary.log); lines use plain trim until it is ready"
     else
       echo "MLX not installed (scripts/dev.sh mlx-install); lines use plain trim"
+    fi
+    if [ "$thread_model" = "off" ] || [ "$thread_model" = "$summary_model" ]; then
+      echo "Thread model: $([ "$thread_model" = off ] && echo "off" || echo "shares the summary server")"
+    elif curl -s -f -m 1 "$thread_health" >/dev/null; then
+      echo "Thread model already running on port $thread_port; using it"
+    elif [ -x "$mlx_dir/bin/mlx_lm.server" ]; then
+      mkdir -p "$parley_home/logs"
+      (PARLEY_THREAD_MODEL="$thread_model" PARLEY_THREAD_PORT="$thread_port" exec "$repo/host/parley-service" mlx-thread) \
+        >>"$parley_home/logs/mlx-thread.log" 2>&1 &
+      echo "Thread model $thread_model starting on port $thread_port (log: $parley_home/logs/mlx-thread.log)"
     fi
     if curl -s -f -m 1 "$kokoro_health" >/dev/null; then
       echo "Kokoro already running on port $kokoro_port; using it"

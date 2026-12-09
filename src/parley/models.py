@@ -6,6 +6,7 @@ the tier is only a starting point and `parley bench` measures the rest.
 
 from __future__ import annotations
 
+import json
 import os
 import platform
 import shlex
@@ -123,3 +124,35 @@ def write_env(home: Path, updates: dict[str, str]) -> Path:
 
 def in_use(home: Path) -> str:
     return os.environ.get("PARLEY_MODEL") or read_env(home).get("PARLEY_MODEL") or DEFAULT_SUMMARY
+
+
+def window_cap(memory_gb: int) -> int:
+    """How much context a thread may use on this Mac: the KV cache grows with it."""
+    return 16_384 if memory_gb < 24 else 32_768
+
+
+def model_context(home: Path, model: str) -> int | None:
+    """max_position_embeddings from a downloaded model's config.json (a repo id or a local folder)."""
+    local = Path(model).expanduser()
+    if local.is_dir():
+        configs = [local / "config.json"]
+    else:
+        d = models_dir(home) / "hub" / ("models--" + model.replace("/", "--"))
+        configs = sorted((d / "snapshots").glob("*/config.json")) if d.is_dir() else []
+    for c in configs:
+        try:
+            cfg = json.loads(c.read_text())
+        except (OSError, ValueError):
+            continue
+        for section in (cfg, cfg.get("text_config") or {}):
+            n = section.get("max_position_embeddings")
+            if isinstance(n, int) and n > 0:
+                return n
+    return None
+
+
+def thread_window(home: Path, model: str, memory_gb: int | None = None) -> int:
+    """The window hint the TUI sends for a local thread model: the model's own limit, capped by memory."""
+    cap = window_cap(detect().memory_gb if memory_gb is None else memory_gb)
+    own = model_context(home, model) if model else None
+    return min(cap, own) if own else cap

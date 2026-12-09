@@ -73,3 +73,32 @@ async def summarize(llm, repo: str, text: str, timeout: float = 4.0) -> tuple[st
         return fallback, "trim", exc
     line = clean(repo, raw)
     return (line, "model", None) if line else (fallback, "trim", None)
+
+
+REPLY_SYSTEM = (
+    "You turn a written answer into one short spoken sentence that tells the listener its main point. "
+    "Under 20 words. No code, file names, paths, URLs, markdown or quotes. Don't start with \"The answer\"."
+)
+
+
+def _spoken(raw: str) -> str | None:
+    line = first_sentence(raw.strip().strip('"').strip()) or ""
+    if not line or _BAD.search(line) or _words(line) > MAX_WORDS:
+        return None
+    return line
+
+
+async def summarize_reply(llm, text: str, timeout: float = 6.0) -> str:
+    """The spoken line for a thread reply or one section: the summary model's sentence, else the
+    first plain sentence of the text. '' if nothing speakable."""
+    stripped = strip(text)
+    if not stripped:
+        return ""
+    fallback = first_sentence(text) or ""  # from the original, so a leading heading is skipped
+    if llm is None:
+        return fallback
+    try:
+        raw = await llm.chat(REPLY_SYSTEM, stripped[:4000], max_tokens=60, timeout=timeout)
+    except LLMError:
+        return fallback
+    return _spoken(raw) or fallback
