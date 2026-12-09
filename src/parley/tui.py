@@ -141,7 +141,7 @@ class ParleyTUI(App):
         if len(options) < 2:
             self.notify("No AI gateway is configured (PARLEY_GATEWAY_URL in ~/.parley/env)")
             return
-        spec = await self.push_screen_wait(PickerModal("parley's model: live lines, summaries, new threads", options))
+        spec = await self.push_screen_wait(PickerModal("parley's model: live lines, summaries, new threads", options, search=True))
         if spec is None or spec == m["model"]:
             return
         try:

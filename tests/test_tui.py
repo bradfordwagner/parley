@@ -328,3 +328,38 @@ async def test_settings_panel_saves_to_the_parley_folder(stack):
         saved = tui_settings.load(settings.home)
         assert saved["playback_speed"] == 1.25 and saved["tool_steps"] == 7
         await pilot.press("q")
+
+
+def test_fuzzy_score_matches_like_fzf():
+    from parley.tui_thread import fuzzy_score
+    assert fuzzy_score("", "anything") == 0
+    assert fuzzy_score("cls", "claude-sonnet") is not None
+    assert fuzzy_score("slc", "claude-sonnet") is None  # letters must come in order
+    assert fuzzy_score("son 4", "GATEWAY claude-sonnet-4") is not None
+    assert fuzzy_score("son 9", "GATEWAY claude-sonnet-4") is None  # every term must match
+    assert fuzzy_score("Son", "claude-sonnet") is None  # an uppercase letter turns case on
+    assert fuzzy_score("son", "claude-sonnet") > fuzzy_score("son", "s-o-n")  # a run beats scattered letters
+
+
+async def test_model_picker_filters_as_you_type():
+    from textual.app import App
+    from parley.tui_thread import PickerModal
+    options = [("local", "  LOCAL  qwen3.5-4b"), ("gateway:gpt-x", "  GATEWAY gpt-x"),
+               ("gateway:claude-sonnet", "✓ GATEWAY claude-sonnet")]
+    picked = []
+
+    class Host(App):
+        def on_mount(self) -> None:
+            self.push_screen(PickerModal("model", options, search=True), picked.append)
+
+    app = Host()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press(*"sonn")
+        await pilot.pause()
+        assert [i.name for i in app.screen.query("ListItem")] == ["gateway:claude-sonnet"]
+        await pilot.press("backspace", "backspace", "backspace", "backspace", *"gat")
+        await pilot.pause()
+        assert len(app.screen.query("ListItem")) == 2
+        await pilot.press("down", "enter")
+    assert picked == ["gateway:claude-sonnet"]
