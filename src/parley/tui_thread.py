@@ -957,9 +957,15 @@ class ThreadScreen(Screen):
             return
         if self.restarting:
             return  # a grant restarted parleyd; the turn is asked again once it is back
+        before = self.thread
         await self.reload()
-        last = next((t for t in reversed(self.thread.get("turns", [])) if t["role"] == "assistant" and t["content"] and not t.get("tool_calls")), None)
-        if last and self.app.settings["read_aloud"] != "off" and not self.voice_off:
+        turns = self.thread.get("turns", [])
+        last = next((t for t in reversed(turns) if t["role"] == "assistant" and t["content"] and not t.get("tool_calls")), None)
+        asked = max((t["n"] for t in turns if t["role"] == "user"), default=-1)
+        fresh = last is not None and self.thread is not before and last["n"] > asked  # this turn's reply, not an older one
+        if fresh and doc.following:  # unless the reader moved away: the cursor waits on the new reply
+            doc.place_cursor(f"said{last['n']}")
+        if fresh and self.app.settings["read_aloud"] != "off" and not self.voice_off:
             await self.read([f"said{last['n']}"], last["n"], [{"kind": "said"}])
 
     async def on_permission(self, ev: dict, tools: dict[str, Block]) -> None:

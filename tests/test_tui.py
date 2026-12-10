@@ -300,7 +300,9 @@ async def test_thread_from_a_line_answers_reads_its_summary_and_resumes(stack):
         tool = next(b for b in screen.doc.blocks if b.kind == "tool")
         assert "BACKOFF = 0.2" in tool.data["result"]
         await wait_for(lambda: app.reader.started, timeout=15)  # the summary is read aloud
-        assert next(b for b in screen.doc.blocks if b.kind == "said" and b.turn).gutter == "p"
+        said = next(b for b in screen.doc.blocks if b.kind == "said" and b.turn)
+        assert said.gutter == "p"
+        assert screen.doc.cursor == said.key  # the cursor waits on the new reply
         # Background summaries: every section, the starting block's too, gets its summary and clip.
         await wait_for(lambda: all(b.said for b in screen.doc.blocks if b.kind == "section"), timeout=30)
         clips = {p.name for p in (settings.home / "data" / "audio").glob("*-ss*.mp3")}
