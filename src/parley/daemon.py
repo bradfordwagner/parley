@@ -592,14 +592,28 @@ class Daemon:
     def held(self) -> bool:
         return time.monotonic() < self.held_until
 
+    def _drop_stale(self) -> None:
+        """Drop jobs already past their TTL, so a hold starting now can't give them a fresh one."""
+        busy = {j.path for j in self.inflight.jobs} if self.inflight else set()
+        _, dropped = self.spool.select(exclude=busy, apply=False, aged_from=self.hold_end_ms)
+        for job, reason in dropped:
+            if reason != "stale":
+                continue  # coalescing is left to _take
+            self.spool.remove(job)
+            self._discard_audio(job.id)
+            self.log(job, "dropped", reason)
+
     def hold(self) -> None:
         """Pause live lines; renewed by the TUI every few seconds, lapses after HOLD_S."""
+        if not self.held:
+            self._drop_stale()  # held time doesn't count, but time before the hold does
         self.held_until = time.monotonic() + HOLD_S
         self.hold_end_ms = now_ms() + int(HOLD_S * 1000)  # a lapsed hold ended here
 
     def release(self) -> None:
+        if self.held:  # a release with no hold active (or after it lapsed) must not reset ages
+            self.hold_end_ms = now_ms()
         self.held_until = 0.0
-        self.hold_end_ms = now_ms()
         self.replays.clear()
         self.speak_gen += 1  # clips still being made for a reading are not queued after this
         self.wake.set()
@@ -629,10 +643,10 @@ class Daemon:
                 transcript_path="" if item.pick.rollup else job.transcript_path,
             )
             if time.monotonic() - self._pruned_at > 3600:
+                trim_logs(self.settings.logs)  # first: it handles its own errors, so a failed prune can't skip it
                 self.history.prune(self.settings.history_days)
                 self.thread_store.prune(self.settings.thread_days)
                 self.prune_clips()
-                trim_logs(self.settings.logs)
                 self._pruned_at = time.monotonic()
         except Exception as exc:  # noqa: BLE001  history must never stop the queue
             print(f"parleyd: could not record history ({type(exc).__name__}: {exc})", flush=True)
@@ -1283,10 +1297,12 @@ def trim_logs(folder: Path, max_bytes: int = LOG_MAX_BYTES) -> list[str]:
             if path.stat().st_size <= max_bytes:
                 continue
             with open(path, "r+b") as fh:
-                fh.seek(-max_bytes, os.SEEK_END)
+                # One byte more than kept, so a cut that lands on a line start keeps that line.
+                fh.seek(-(max_bytes + 1), os.SEEK_END)
                 tail = fh.read()
                 cut = tail.find(b"\n")
-                tail = tail[cut + 1:] if cut != -1 else tail
+                tail = tail[cut + 1:] if cut != -1 else tail[1:]
+                tail += fh.read()  # lines another process appended while this one read
                 fh.seek(0)
                 fh.write(tail)
                 fh.truncate()
@@ -1296,12 +1312,34 @@ def trim_logs(folder: Path, max_bytes: int = LOG_MAX_BYTES) -> list[str]:
     return trimmed
 
 
-class _Tee:
-    """A stream that writes to the console and to a log file, stamping each line in the file."""
+_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
-    def __init__(self, console, file):
-        self.console, self.file = console, file
+
+class _StampedFile:
+    """A log file that stamps each line; stdout and stderr share one, so a line is stamped once."""
+
+    def __init__(self, fh):
+        self.fh = fh
         self._line_start = True
+
+    def write(self, s: str) -> None:
+        out = []
+        for part in _ANSI.sub("", s).splitlines(keepends=True):
+            if self._line_start:
+                out.append(time.strftime("%Y-%m-%dT%H:%M:%S%z "))
+            out.append(part)
+            self._line_start = part.endswith("\n")
+        self.fh.write("".join(out))
+
+    def flush(self) -> None:
+        self.fh.flush()
+
+
+class _Tee:
+    """A stream that writes to the console and to a stamped log file."""
+
+    def __init__(self, console, file: _StampedFile):
+        self.console, self.file = console, file
 
     def write(self, s: str) -> int:
         try:
@@ -1309,13 +1347,7 @@ class _Tee:
         except Exception:  # noqa: BLE001  logging must never stop parleyd
             pass
         try:
-            out = []
-            for part in s.splitlines(keepends=True):
-                if self._line_start:
-                    out.append(time.strftime("%Y-%m-%dT%H:%M:%S%z "))
-                out.append(part)
-                self._line_start = part.endswith("\n")
-            self.file.write("".join(out))
+            self.file.write(s)
         except Exception:  # noqa: BLE001
             pass
         return len(s)
@@ -1341,8 +1373,9 @@ def log_to_file(settings: Settings) -> Path | None:
     except OSError as exc:
         print(f"parleyd: not logging to a file ({exc})", file=sys.stderr, flush=True)
         return None
-    sys.stdout = _Tee(sys.stdout, fh)
-    sys.stderr = _Tee(sys.stderr, fh)
+    stamped = _StampedFile(fh)
+    sys.stdout = _Tee(sys.stdout, stamped)
+    sys.stderr = _Tee(sys.stderr, stamped)
     return path
 
 
