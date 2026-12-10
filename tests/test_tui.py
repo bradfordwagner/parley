@@ -264,6 +264,10 @@ async def test_Z_maximizes_the_active_pane_and_tab_swaps_it(stack):
         assert app.screen.maximized is right
         await pilot.press("Z")
         assert app.screen.maximized is None
+        await pilot.press("tab", "Z", "slash")  # search from a maximized list shows the box
+        assert app.screen.maximized is right and app.focused is app.query_one("#search")
+        await pilot.press("escape")  # closing it goes back to the list, still maximized
+        assert app.screen.maximized is lst and app.focused is lst
         await pilot.press("q")
 
 

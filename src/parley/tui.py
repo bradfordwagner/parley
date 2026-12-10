@@ -54,8 +54,7 @@ class ParleyTUI(App):
     #search.open { display: block; }
     #body > .-maximized { width: 100%; border-right: none; }
     """
-    # Esc stops playback; it doesn't restore a maximized pane (Z does). The status bar stays.
-    ESCAPE_TO_MINIMIZE = False
+    # The status bar stays when a pane is maximized.
     ALLOW_IN_MAXIMIZED_VIEW = "Header, Footer, #bar"
     BINDINGS = [
         Binding("tab", "toggle_focus", "list / parley", priority=True),
@@ -451,8 +450,7 @@ class ParleyTUI(App):
             self.query_one("#list", ListView).focus()
         else:
             self.doc.focus()
-        if self.screen.maximized is not None:
-            self.screen.maximized = self.query_one("#list" if to_list else "#right")
+        self.show_pane("#list" if to_list else "#right")
 
     def active_pane(self) -> Widget:
         """The pane holding focus: the parley pane (search, meta, doc, bar) or the list."""
@@ -466,6 +464,16 @@ class ParleyTUI(App):
         else:
             self.screen.maximized = self.active_pane()
 
+    @property
+    def escape_to_minimize(self) -> bool:
+        # On history, Esc stops playback and Z restores a maximized pane; elsewhere Textual's default.
+        return False if self.on_history() else super().escape_to_minimize
+
+    def show_pane(self, pane: str) -> None:
+        """Keep a maximized history screen on the pane that is about to take focus."""
+        if self.screen.maximized is not None:
+            self.screen.maximized = self.query_one(pane)
+
     def action_repo(self) -> None:
         repos = sorted({e.get("repo") or "parley" for e in self.entries} | ({self.repo_filter} if self.repo_filter else set()))
         cycle = [None, *repos]
@@ -476,12 +484,14 @@ class ParleyTUI(App):
     def action_search(self) -> None:
         box = self.query_one("#search", Input)
         box.add_class("open")
+        self.show_pane("#right")
         box.focus()
 
     @on(Input.Submitted, "#search")
     def _search(self, event: Input.Submitted) -> None:
         self.query = event.value.strip() or None
         event.input.remove_class("open")
+        self.show_pane("#list")
         self.query_one("#list", ListView).focus()
         self.entries = []
         self.refresh_history()
@@ -516,6 +526,7 @@ class ParleyTUI(App):
         box = self.query_one("#search", Input)
         if box.has_class("open"):
             box.remove_class("open")
+            self.show_pane("#list")
             self.query_one("#list", ListView).focus()
             return
         await self.reader.stop()
