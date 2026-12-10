@@ -253,7 +253,7 @@ flowchart TD
         SD["Context layers<br/>parley prompt, thread.md rules, CLAUDE.md files,<br/>full message, transcript, git log and diff"]
         M["MLX thread server: Qwen3.5-9B, thinking on<br/>native on the GPU, bound to 127.0.0.1"]
         S["MLX summary server (4B)<br/>spoken summaries of replies and sections"]
-        TL["Read-only tools<br/>read and grep repo files, git log/diff,<br/>search the session transcript"]
+        TL["Read-only tools<br/>read and grep repo files, git status/log/diff,<br/>search the session transcript"]
         T --> E
         SD --> E
         E <--> M
@@ -292,7 +292,7 @@ At thread start parleyd asks the backend for its window, in order: the endpoint'
 | --- | --- |
 | `read_file(path, lines?)` | Reads a file inside a granted folder |
 | `grep(pattern, glob?)` | Searches the repo with ripgrep |
-| `git(cmd, args)` | Allowlisted `log`, `diff`, `show`, `blame` only |
+| `git(cmd, args)` | Allowlisted `status`, `log`, `diff`, `show`, `blame` only. `status` always runs `--short --branch` and refuses `-v`, whose staged diff could run a textconv filter |
 | `search_transcript(query)` | Finds turns in this session's saved transcript |
 
 No write, shell or network tools. Paths are resolved and rejected if they fall outside the granted folders. Each tool result is cut to a share of the context window (4k tokens at 32k). A refused call goes back to the model as its result (`refused: …`), so it can try another way. Each turn may make at most the tool-step cap of calls (default 8, set in the settings panel); then the model must answer with what it has, and the reply says it was capped.

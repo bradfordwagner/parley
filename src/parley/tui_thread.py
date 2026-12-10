@@ -147,7 +147,7 @@ class PermissionModal(ModalScreen[str]):
             yield Static(
                 f"[b]parley is requesting permission to read the {escape(a['name'])} folder[/b]\n"
                 f"[dim]folder[/dim]  {escape(a['folder'])}\n[dim]why[/dim]     {escape(a.get('why', ''))}\n\n"
-                "[dim]read files, grep, git log/diff/show/blame only · no write, shell or network[/dim]\n\n"
+                "[dim]read files, grep, git status/log/diff/show/blame only · no write, shell or network[/dim]\n\n"
                 f"[b]y[/b]  allow {escape(a['folder'])}   [dim]this repo (recommended)[/dim]\n"
                 f"[b]p[/b]  allow {escape(a.get('parent') or str(Path(a['folder']).parent))}   [dim]its parent: every repo in it[/dim]\n"
                 f"[b]o[/b]  {once}\n"
