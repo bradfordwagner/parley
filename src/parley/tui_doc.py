@@ -356,6 +356,15 @@ class Doc(VerticalScroll, can_focus=True):
     def current(self) -> Block | None:
         return self.get(self.cursor) if self.cursor else None
 
+    def place_cursor(self, key: str) -> None:
+        """Put the cursor on `key` without scrolling or pausing following (a new reply landed)."""
+        if key not in {b.key for b in self.nav()} or key == self.cursor:
+            return
+        old, self.cursor = self.cursor, key
+        for k in (old, key):
+            if k:
+                self.redraw(k)
+
     def follow_end(self) -> None:
         """Keep the newest text in view while following. After the next refresh, so the block that
         just grew is laid out and the end really is the end. One pending scroll at a time, and
