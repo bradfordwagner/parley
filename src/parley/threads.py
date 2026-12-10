@@ -84,9 +84,9 @@ TOOLS = [
         }, "required": ["pattern"]}}},
     {"type": "function", "function": {
         "name": "git",
-        "description": "Run a read-only git command in the repo: log, diff, show or blame.",
+        "description": "Run a read-only git command in the repo: status (changed and untracked files), log, diff, show or blame.",
         "parameters": {"type": "object", "properties": {
-            "cmd": {"type": "string", "enum": ["log", "diff", "show", "blame"]},
+            "cmd": {"type": "string", "enum": ["status", "log", "diff", "show", "blame"]},
             "args": {"type": "array", "items": {"type": "string"}},
         }, "required": ["cmd"]}}},
     {"type": "function", "function": {
@@ -95,12 +95,17 @@ TOOLS = [
         "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}},
 ]
 
-GIT_ALLOWED = {"log", "diff", "show", "blame"}
+GIT_ALLOWED = {"status", "log", "diff", "show", "blame"}
 # Options that write files or run programs, even in a read-only subcommand.
 # --no-index (diff) and --contents / --ignore-revs-file (blame) read files outside the repo.
 _GIT_BLOCKED_LONG = ("--output", "--ext-diff", "--textconv", "--config", "--exec", "--upload-pack",
                      "--open-files-in-pager", "--no-index", "--contents", "--ignore-revs-file")
 _GIT_BLOCKED = re.compile(r"^(" + "|".join(_GIT_BLOCKED_LONG) + r"|-c$|-O)")
+
+
+# `status -v` prints the staged diff, which can run a textconv filter; status has no --no-textconv.
+# git accepts any unique prefix (--v, --ve), and --verbose is the only status option starting --v.
+_STATUS_VERBOSE = re.compile(r"^(-[^-]*v|--v)")
 
 
 def _git_arg_blocked(arg: str) -> bool:
@@ -446,9 +451,15 @@ class Tools:
         if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
             return "refused: args must be a list of strings"
         for a in args:
-            if _git_arg_blocked(a) or "\n" in a:
+            if _git_arg_blocked(a) or "\n" in a or (cmd == "status" and _STATUS_VERBOSE.match(a)):
                 return f"refused: option {a!r} is not allowed"
-        safety = ["--no-ext-diff", "--no-textconv"] if cmd in ("log", "diff", "show") else ["--no-textconv"]
+        if cmd == "status":  # status has no --no-color; turn color off through config instead
+            out = git_text(self.root, "-c", "color.status=false", "status", "--short", "--branch", *args)
+            return cut(out or "(no output)", self.max_tokens)
+        if cmd in ("log", "diff", "show"):
+            safety = ["--no-ext-diff", "--no-textconv"]
+        else:
+            safety = ["--no-textconv"]
         return cut(git_text(self.root, cmd, "--no-color", *safety, *args) or "(no output)", self.max_tokens)
 
     def search_transcript(self, query: str) -> str:
