@@ -20,6 +20,7 @@ from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.widget import Widget
 from textual.widgets import Footer, Header, Input, Label, ListItem, ListView, Static
 
 from . import tui_settings as ts
@@ -51,7 +52,11 @@ class ParleyTUI(App):
     #bar { height: 1; background: $panel; padding: 0 1; }
     #search { display: none; }
     #search.open { display: block; }
+    #body > .-maximized { width: 100%; border-right: none; }
     """
+    # Esc stops playback; it doesn't restore a maximized pane (Z does). The status bar stays.
+    ESCAPE_TO_MINIMIZE = False
+    ALLOW_IN_MAXIMIZED_VIEW = "Header, Footer, #bar"
     BINDINGS = [
         Binding("tab", "toggle_focus", "list / parley", priority=True),
         Binding("j", "cursor(1)", "down", show=False),
@@ -66,6 +71,7 @@ class ParleyTUI(App):
         Binding("left_square_bracket", "speed(-1)", "slower", show=False),
         Binding("right_square_bracket", "speed(1)", "faster", show=False),
         Binding("f", "follow", "follow", show=False),
+        Binding("Z", "maximize", "maximize"),
         Binding("r", "repo", "repo filter"),
         Binding("slash", "search", "search"),
         Binding("t", "thread", "thread"),
@@ -435,15 +441,30 @@ class ParleyTUI(App):
 
     def check_action(self, action: str, parameters: tuple) -> bool | None:
         # History-only keys do nothing on a thread screen (which has its own for the rest).
-        if action in ("thread", "threads", "repo", "search", "read", "read_all", "summary", "cursor", "toggle_focus", "quit_tui", "pick_model"):
+        if action in ("thread", "threads", "repo", "search", "read", "read_all", "summary", "cursor", "toggle_focus", "quit_tui", "pick_model", "maximize"):
             return self.on_history()
         return True
 
     def action_toggle_focus(self) -> None:
-        if self.focused is self.doc:
+        to_list = self.focused is self.doc
+        if to_list:
             self.query_one("#list", ListView).focus()
         else:
             self.doc.focus()
+        if self.screen.maximized is not None:
+            self.screen.maximized = self.query_one("#list" if to_list else "#right")
+
+    def active_pane(self) -> Widget:
+        """The pane holding focus: the parley pane (search, meta, doc, bar) or the list."""
+        right = self.query_one("#right", Vertical)
+        return right if self.focused is not None and right in self.focused.ancestors_with_self else self.query_one("#list", ListView)
+
+    def action_maximize(self) -> None:
+        """Z: the active pane fills the history screen; again to restore. Tab swaps panes."""
+        if self.screen.maximized is not None:
+            self.screen.minimize()
+        else:
+            self.screen.maximized = self.active_pane()
 
     def action_repo(self) -> None:
         repos = sorted({e.get("repo") or "parley" for e in self.entries} | ({self.repo_filter} if self.repo_filter else set()))
