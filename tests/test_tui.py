@@ -363,3 +363,63 @@ async def test_model_picker_filters_as_you_type():
         assert len(app.screen.query("ListItem")) == 2
         await pilot.press("down", "enter")
     assert picked == ["gateway:claude-sonnet"]
+
+
+def test_render_survives_trailing_backslash():
+    """Model text ending in a backslash must not swallow the tag after it."""
+    from textual.markup import to_content
+
+    from parley.tui_doc import Block, render
+
+    for text in ["run this \\", "C:\\path\\\\", "line one \\\nline two"]:
+        for kind in ("stream", "user", "note", "said", "section"):
+            b = Block(key="k", kind=kind, text=text)
+            plain = to_content(render(b)).plain
+            assert text.split("\n")[0] in plain
+    b = Block(key="k", kind="tool", data={"name": "grep", "args": {"p": "a\\"}, "result": "x\\\ny\\", "refused": False}, open=True)
+    to_content(render(b))
+    b = Block(key="k", kind="thinking", text="think \\", open=True)
+    to_content(render(b))
+
+
+async def test_picker_moves_with_j_and_k():
+    """j/k move the cursor in the plain picker; with the filter box they are typed."""
+    from textual.app import App
+    from textual.widgets import Input
+    from parley.tui_thread import PickerModal
+    options = [("a", "new thread"), ("b", "thread one"), ("c", "thread two")]
+    picked = []
+
+    class Host(App):
+        def on_mount(self) -> None:
+            self.push_screen(PickerModal("threads on this line", options), picked.append)
+
+    app = Host()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("j", "j", "k", "enter")
+    assert picked == ["b"]
+
+    class Search(App):
+        def on_mount(self) -> None:
+            self.push_screen(PickerModal("model", [("kimi", "kimi"), ("jamba", "jamba")], search=True))
+
+    app = Search()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("k")
+        await pilot.pause()
+        assert app.screen.query_one("#filter", Input).value == "k"
+
+
+def test_markdown_renders_and_never_breaks_markup():
+    from textual.markup import to_content
+
+    from parley.tui_doc import md_markup
+    text = "# Plan\nUse **bold**, `uv run` and [docs](https://x.io).\n- item\n```bash\necho [b]x[/b] \\\n```\nC:\\dir\\"
+    c = to_content(md_markup(text))
+    assert c.plain.splitlines() == [
+        "Plan", "Use bold, uv run and docs https://x.io.", "• item",
+        "╭─ bash", "│ echo [b]x[/b] \\\u200b", "╰─", "C:\\dir\\\u200b"]
+    # A stream cut mid-fence still renders: the rest is code.
+    to_content(md_markup("```python\ndef f(x):\n    return '[/]'"))

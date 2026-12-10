@@ -29,13 +29,12 @@ from textual import on, work
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
-from textual.markup import escape
 from textual.screen import ModalScreen, Screen
 from textual.widgets import Footer, Input, Label, ListItem, ListView, Static, TextArea
 
 from . import control, models, roots
 from . import tui_settings as ts
-from .tui_doc import Block, Doc, SummaryBar, pending_sections, prepare_sections
+from .tui_doc import Block, escape, Doc, SummaryBar, pending_sections, prepare_sections
 
 STREAM_TIMEOUT = httpx.Timeout(None, connect=3.0)
 HEALTH_WAIT_S = 90
@@ -351,6 +350,8 @@ class PickerModal(ModalScreen[str | None]):
         Binding("escape", "close", "back"),
         Binding("down,ctrl+n", "move(1)", show=False),
         Binding("up,ctrl+p", "move(-1)", show=False),
+        # Vim keys only without the filter box, where j and k are letters to type.
+        Binding("j", "vim_move(1)", show=False), Binding("k", "vim_move(-1)", show=False),
     ]
     DEFAULT_CSS = """
     PickerModal { align: center middle; }
@@ -376,7 +377,7 @@ class PickerModal(ModalScreen[str | None]):
             if self.search:
                 yield WordInput(placeholder="type to filter", id="filter")
             yield ListView(*self._items(self.options))
-            keys = "[b]↑↓[/b] move   [b]enter[/b] pick" if self.search else "[b]enter[/b] open"
+            keys = "[b]↑↓[/b] move   [b]enter[/b] pick" if self.search else "[b]j/k[/b] move   [b]enter[/b] open"
             yield Static(f"{keys}   [b]esc[/b] back")
 
     def on_mount(self) -> None:
@@ -410,6 +411,12 @@ class PickerModal(ModalScreen[str | None]):
         lv = self.query_one(ListView)
         if len(lv):
             lv.index = max(0, min(len(lv) - 1, (lv.index or 0) + delta)) if lv.index is not None else 0
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        return not (action == "vim_move" and self.search)
+
+    def action_vim_move(self, delta: int) -> None:
+        self.action_move(delta)
 
     @on(ListView.Selected)
     def _pick(self, event: ListView.Selected) -> None:
