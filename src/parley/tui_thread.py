@@ -646,7 +646,7 @@ class ThreadScreen(Screen):
         blocks = await self.start_blocks() + await self.blocks_for(self.thread["turns"])
         await self.doc.set_blocks(blocks)
         if self.thread["turns"]:
-            self.doc.scroll_end(animate=False)
+            self.doc.follow_end()  # not while following is paused: the reader scrolled up to read
         else:
             self.doc.scroll_home(animate=False)
         self.draw_top()
@@ -879,6 +879,7 @@ class ThreadScreen(Screen):
         await self.app.reader.stop()
         self.busy, self.turn_started, self.step_info = True, time.monotonic(), ""
         doc = self.doc
+        doc.following = True  # a new question follows its answer as it streams
         if regenerate:
             turns = self.thread.get("turns", [])
             users = [t for t in turns if t["role"] == "user"]
@@ -886,6 +887,7 @@ class ThreadScreen(Screen):
                 await doc.set_blocks(await self.blocks_for([t for t in turns if t["n"] <= users[-1]["n"]]))
         else:
             await doc.add_block(Block(f"u-new{time.monotonic()}", "user", self._show_user(text or "")))
+        doc.follow_end()
         thinking: Block | None = None
         stream: Block | None = None
         tools: dict[str, Block] = {}
@@ -908,6 +910,7 @@ class ThreadScreen(Screen):
                         thinking.text += ev.get("delta", "")
                         thinking.data.update(seconds=ev.get("elapsed", 0.0), tokens=ev.get("tokens", 0))
                         doc.redraw(thinking.key)
+                        doc.follow_end()
                     elif kind == "tool_call":
                         if thinking is not None:
                             thinking.data["live"] = False
@@ -917,6 +920,7 @@ class ThreadScreen(Screen):
                         tools[ev["id"]] = b
                         self.step_info = f"step {ev.get('step')} of {ev.get('max')}"
                         await doc.add_block(b)
+                        doc.follow_end()
                     elif kind == "permission":
                         await self.on_permission(ev, tools)
                     elif kind == "tool_result":
@@ -925,6 +929,7 @@ class ThreadScreen(Screen):
                             b.data.update(result=ev.get("result", ""), tokens=ev.get("tokens", 0),
                                           seconds=ev.get("seconds", 0.0), refused=ev.get("refused", False), waiting=False)
                             doc.redraw(b.key)
+                            doc.follow_end()
                     elif kind == "text":
                         if thinking is not None:
                             thinking.data["live"] = False
@@ -935,12 +940,13 @@ class ThreadScreen(Screen):
                             await doc.add_block(stream)
                         stream.text += ev.get("delta", "")
                         doc.redraw(stream.key)
-                        if doc.following:
-                            doc.scroll_end(animate=False)
+                        doc.follow_end()
                     elif kind == "status":
                         await doc.add_block(Block(f"n{time.monotonic()}", "note", ev.get("message", "")))
+                        doc.follow_end()
                     elif kind == "error":
                         await doc.add_block(Block(f"e{time.monotonic()}", "note", "✗ " + ev.get("message", "")))
+                        doc.follow_end()
                     elif kind == "done":
                         self.context_tokens = ev.get("context_tokens", 0)
         except httpx.HTTPError:
@@ -1200,6 +1206,8 @@ class ThreadScreen(Screen):
         b = self.app.reader.playing_block()
         if b is not None:
             self.doc.scroll_to_block(b.key)
+        elif self.busy:
+            self.doc.follow_end()  # back to the answer as it streams
 
     def action_toggle_focus(self) -> None:
         if isinstance(self.app.focused, Input):
