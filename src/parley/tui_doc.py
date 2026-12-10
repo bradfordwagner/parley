@@ -298,6 +298,8 @@ class Doc(VerticalScroll, can_focus=True):
     DEFAULT_CSS = """
     Doc { height: 1fr; }
     Doc .block { width: 100%; }
+    Doc .block.user { border-top: heavy $primary; margin-top: 1; }
+    Doc .block.user:first-child { border-top: none; margin-top: 0; }
     Doc .cursor { background: $boost; }
     Doc:focus .cursor { background: $panel-lighten-1; }
     """
@@ -309,6 +311,7 @@ class Doc(VerticalScroll, can_focus=True):
         self.cursor: str | None = None
         self.show_thinking = show_thinking
         self.following = True
+        self._follow_queued = False  # a follow_end scroll is waiting for the next refresh
         self._z_at = 0.0  # when the first z of a `zz` was pressed
 
     # --- content ----------------------------------------------------------------------
@@ -352,6 +355,40 @@ class Doc(VerticalScroll, can_focus=True):
 
     def current(self) -> Block | None:
         return self.get(self.cursor) if self.cursor else None
+
+    def follow_end(self) -> None:
+        """Keep the newest text in view while following. After the next refresh, so the block that
+        just grew is laid out and the end really is the end. One pending scroll at a time, and
+        `following` is checked again when it runs, so scrolling up in between is not undone."""
+        if self.following and not self._follow_queued:
+            self._follow_queued = True
+            self.call_after_refresh(self._follow)
+
+    def _follow(self) -> None:
+        self._follow_queued = False
+        if self.following:
+            self.scroll_end(animate=False, immediate=True)
+
+    # Scrolling back to read pauses following, as moving the cursor does; f resumes. Textual runs the
+    # base class's handler for these messages too, so they must not call super (that scrolls twice).
+    def _on_mouse_scroll_up(self, event) -> None:
+        if not (event.ctrl or event.shift) and self.scroll_y > 0:
+            self.following = False
+
+    def _on_scroll_up(self, event) -> None:  # click on the scrollbar above the thumb
+        self.following = False
+
+    def _on_scroll_to(self, message) -> None:  # scrollbar drag
+        if message.y is not None and message.y < self.scroll_y:
+            self.following = False
+
+    def action_page_up(self) -> None:
+        self.following = False
+        super().action_page_up()
+
+    def action_scroll_home(self) -> None:
+        self.following = False
+        super().action_scroll_home()
 
     def scroll_to_block(self, key: str) -> None:
         v = self.views.get(key)
