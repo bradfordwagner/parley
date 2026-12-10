@@ -102,3 +102,7 @@ class Settings:
     @property
     def audio(self) -> Path:
         return self.data / "audio"
+
+    @property
+    def logs(self) -> Path:
+        return self.home / "logs"

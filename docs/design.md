@@ -102,7 +102,7 @@ Everything except the GPU workloads ships as one Docker Compose project. On the 
   models/      Hugging Face model downloads (HF_HOME)
   mlx/         uv venv with pinned mlx-lm
   kokoro/      parley's own Kokoro-FastAPI checkout and venv
-  logs/        parleyd, player, kokoro
+  logs/        parleyd.log, player, kokoro, the MLX servers; parleyd trims each to its last ~1 MB, hourly
   launchd/     the real plist files
 ```
 
@@ -200,7 +200,7 @@ Launchd pieces (`com.parley.*`) run with `KeepAlive`, so a plain kill would just
 One daemon is the only thing allowed to make sound, so sessions queue by construction; the rules below decide what gets said and in what order.
 
 1. **Order:** oldest job first. File names start with epoch milliseconds, so a sorted directory listing *is* the queue. (Jobs from different sessions in the same millisecond sort by session name; that is the only tie-break.)
-2. **Staleness:** drop any `stop` job older than `PARLEY_TTL` (default 90 s) before anything else is decided. `notify` jobs get a longer TTL (default 10 min), since "needs approval" stays true until you act.
+2. **Staleness:** drop any `stop` job older than `PARLEY_TTL` (default 90 s) before anything else is decided. `notify` jobs get a longer TTL (default 10 min), since "needs approval" stays true until you act. Time spent held doesn't count: while the TUI holds the queue (a replay, or a thread open), lines can't be spoken, so a job's age runs from when it arrived or when the last hold ended, whichever is later. A line that waited out a thread gets a full TTL once the thread lets go.
 3. **Coalescing:** if a session has several jobs waiting, speak only its newest `stop` job and delete the older ones. A session's `stop` also deletes its own `notify` jobs that arrived before it (the question was answered); a `notify` that arrived after the `stop` stays. Of a session's remaining `notify` jobs, only the newest is kept.
 4. **Priority:** `notify` jumps ahead of `stop` jobs (oldest `notify` first), because a blocked session is costing you time; a finished one isn't. This holds even when the backlog is over the cap.
 5. **Backlog cap:** if more than `PARLEY_MAX_BACKLOG` (default 4) `stop` jobs are waiting after coalescing and no `notify` is, speak one roll-up line covering all of them instead: "6 sessions finished: api, web, dotfiles, infra, notes and 1 more." Repo names are de-duplicated in arrival order, at most five shown. The roll-up is one item (`kind: "rollup"`, id `rollup-<first job id>`); playing it completes every job it covers. Exactly at the cap, lines are spoken one by one.
@@ -555,7 +555,7 @@ Every failure ends in either a plainer voice line or silence, never a blocked Cl
 | Hook loop | `stop_hook_active` true | Hook exits 0 without enqueueing |
 | Corrupt job file | JSON parse error | Move to `bad/`, continue |
 
-parleyd logs one line per job (repo, kind, path taken: model / trim / say / dropped, latency), which is also the first place to look when tuning prompts.
+parleyd logs one line per job (repo, kind, path taken: model / trim / say / dropped, latency), which is also the first place to look when tuning prompts. The lines go to stdout (`docker compose logs`) and, timestamped, to `~/.parley/logs/parleyd.log`, which Compose mounts so drop reasons outlive a rebuilt container.
 
 ## Build plan
 

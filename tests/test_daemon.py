@@ -676,6 +676,37 @@ async def test_hold_lapses_without_renewal(tmp_path, monkeypatch):
         assert (await c.get("/next?wait=1")).json()["text"] == "api: Not stuck."
 
 
+async def test_line_held_past_its_ttl_is_still_spoken(tmp_path):
+    # A thread held the queue longer than the TTL: the line ages from the release, not its arrival.
+    app = create_app(Settings(home=tmp_path, port=0, ttl=0.2, notify_ttl=600), FakeTTS(), FakeLLM())
+    async with client(app) as c:
+        await c.post("/hold")
+        await c.post("/enqueue", json=body("b", text="Waited out the thread."))
+        await asyncio.sleep(0.3)
+        await c.post("/release")
+        assert (await c.get("/next?wait=1")).json()["text"] == "api: Waited out the thread."
+
+
+async def test_hold_does_not_revive_a_line_already_stale(tmp_path):
+    # Nothing took the line before the hold (no player): it was stale before, and stays so.
+    app = create_app(Settings(home=tmp_path, port=0, ttl=0.2, notify_ttl=600), FakeTTS(), FakeLLM())
+    async with client(app) as c:
+        await c.post("/enqueue", json=body("b", text="Too old."))
+        await asyncio.sleep(0.3)
+        await c.post("/hold")
+        await c.post("/release")
+        assert (await c.get("/next?wait=0.2")).status_code == 204
+
+
+async def test_release_without_a_hold_does_not_reset_ages(tmp_path):
+    app = create_app(Settings(home=tmp_path, port=0, ttl=0.2, notify_ttl=600), FakeTTS(), FakeLLM())
+    async with client(app) as c:
+        await c.post("/enqueue", json=body("b", text="Too old."))
+        await asyncio.sleep(0.3)
+        await c.post("/release")
+        assert (await c.get("/next?wait=0.2")).status_code == 204
+
+
 async def test_replay_full_message(tmp_path):
     app = kokoro_app(tmp_path, FakeTTS())
     async with client(app) as c:
@@ -761,3 +792,46 @@ def test_parleyd_refuses_to_start_with_a_bad_granted_folder(tmp_path, monkeypatc
     (s.home / "roots").write_text(f"{home / 'src'}\n{home / '.ssh'}\n")
     with pytest.raises(SystemExit, match="refusing to start"):
         daemon.check_roots(s)
+
+
+def test_trim_logs_keeps_the_tail_at_a_line_start(tmp_path):
+    from parley.daemon import trim_logs
+
+    big = tmp_path / "kokoro.log"
+    big.write_bytes(b"".join(b"line %04d\n" % i for i in range(1000)))  # 10 bytes a line
+    small = tmp_path / "player.log"
+    small.write_bytes(b"ok\n")
+    assert trim_logs(tmp_path, max_bytes=95) == ["kokoro.log"]
+    assert big.read_bytes() == b"".join(b"line %04d\n" % i for i in range(991, 1000))
+    assert small.read_bytes() == b"ok\n"
+    assert trim_logs(tmp_path / "missing") == []
+
+
+def test_trim_logs_keeps_a_line_that_starts_exactly_at_the_cut(tmp_path):
+    from parley.daemon import trim_logs
+
+    big = tmp_path / "kokoro.log"
+    big.write_bytes(b"".join(b"line %04d\n" % i for i in range(1000)))
+    assert trim_logs(tmp_path, max_bytes=90) == ["kokoro.log"]
+    assert big.read_bytes() == b"".join(b"line %04d\n" % i for i in range(991, 1000))
+
+
+def test_log_to_file_stamps_each_line(tmp_path, monkeypatch):
+    import io
+    import sys
+
+    from parley.daemon import log_to_file
+
+    out, err = io.StringIO(), io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+    path = log_to_file(Settings(home=tmp_path, port=0, ttl=90, notify_ttl=600))
+    print("parleyd: api stop dropped stale", flush=True)
+    sys.stdout.write("two ")
+    sys.stdout.write("parts\n")
+    print("oops", file=sys.stderr, flush=True)
+    sys.stdout.file.fh.close()
+    assert out.getvalue() == "parleyd: api stop dropped stale\ntwo parts\n" and err.getvalue() == "oops\n"
+    lines = path.read_text().splitlines()
+    assert [ln.split(" ", 1)[1] for ln in lines] == ["parleyd: api stop dropped stale", "two parts", "oops"]
+    assert all(ln[:4].isdigit() and "T" in ln.split(" ", 1)[0] for ln in lines)

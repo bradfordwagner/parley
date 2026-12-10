@@ -69,3 +69,8 @@ def test_proxy_ca_is_a_build_arg():
     assert "PARLEY_CA_PEM: TUlJ" not in config({})
     out = config({"PARLEY_CA_PEM": pem})
     assert "PARLEY_CA_PEM:" in out and "TUlJQ3Rlc3Q=" in out
+
+
+def test_logs_folder_is_mounted_for_parleyd_log():
+    out = config({"PARLEY_HOME": ""})
+    assert f"source: {HOME}/.parley/logs" in out and f"target: {HOME}/.parley/logs" in out

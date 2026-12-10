@@ -302,7 +302,7 @@ def storage(s: Settings) -> list[tuple[str, int, str]]:
         ("audio", du(s.audio), f"{_plural(len(mp3s), 'MP3')} with timings{since}; "
                                f"kept {s.history_days:g} days (threads {s.thread_days:g})"),
         ("history db", db, "spoken lines and threads"),
-        ("logs", du(logs), f"largest {biggest[1]} {human(biggest[0])}; never trimmed" if biggest[1] else ""),
+        ("logs", du(logs), f"largest {biggest[1]} {human(biggest[0])}; trimmed to 1 MB each, hourly" if biggest[1] else ""),
     ]
     out.append(("required", sum(du(s.home / d) for d in REQUIRED), "models, Kokoro, MLX runtime"))
     return out

@@ -122,15 +122,17 @@ class Spool:
         return jobs
 
     def select(
-        self, now: int | None = None, exclude: set[Path] | None = None, apply: bool = True
+        self, now: int | None = None, exclude: set[Path] | None = None, apply: bool = True,
+        aged_from: int = 0,
     ) -> tuple["Pick | None", list[tuple[Job, str]]]:
         """Decide what to say next (see plan()). With apply, dropped jobs are deleted.
 
         exclude: job files already in flight, left out of the decision (used to peek ahead).
+        aged_from: epoch ms the last hold ended (see plan()).
         """
         now = now_ms() if now is None else now
         jobs = [j for j in self._load(apply) if not exclude or j.path not in exclude]
-        pick, drops = plan(jobs, now, self.ttl_ms, self.max_backlog)
+        pick, drops = plan(jobs, now, self.ttl_ms, self.max_backlog, aged_from)
         if apply:
             for job, _ in drops:
                 self.remove(job)
@@ -150,11 +152,13 @@ class Pick:
 
 
 def plan(
-    jobs: list[Job], now: int, ttl_ms: dict[str, int], max_backlog: int
+    jobs: list[Job], now: int, ttl_ms: dict[str, int], max_backlog: int, aged_from: int = 0
 ) -> tuple[Pick | None, list[tuple[Job, str]]]:
     """The queue rules, as a pure function of the waiting jobs (oldest first).
 
-    1. Staleness: a job older than its kind's TTL is dropped.
+    1. Staleness: a job older than its kind's TTL is dropped. Time spent held doesn't count:
+       a job's age runs from when it arrived or when the last hold ended (aged_from),
+       whichever is later, so lines that waited out a thread or replay get a full TTL after it.
     2. Coalescing, per session: only the newest stop survives; a notify that arrived
        before that stop is answered and dropped; of the notifies left, only the newest survives.
     3. Priority: notify jumps ahead of stop (oldest notify first).
@@ -166,7 +170,7 @@ def plan(
     drops: list[tuple[Job, str]] = []
     live = []
     for job in jobs:
-        if now - job.ts > ttl_ms[job.kind]:
+        if now - max(job.ts, aged_from) > ttl_ms[job.kind]:
             drops.append((job, "stale"))
         else:
             live.append(job)

@@ -50,6 +50,7 @@ DOWN_NOTE = f"{DOWN_FOR_S:.0f} s"
 
 LONG_POLL_S = 25.0
 HOLD_S = 30.0  # a hold lapses unless the TUI renews it, so a crashed TUI can't silence parley
+LOG_MAX_BYTES = 1_000_000  # each file in ~/.parley/logs is trimmed to its last ~1 MB, hourly
 FULL_CHARS = 4000  # the "full message" replay reads at most this much of the stripped message
 REMOTE_SUMMARY_TIMEOUT_S = 30.0  # a gateway model gets longer than the local 4B's few seconds
 TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024  # read only the end of a transcript; they grow to tens of MB
@@ -281,6 +282,7 @@ class Daemon:
         self.engine = threads_mod.Engine(self.thread_store, self.backends, self.granted, self.thread_summary)
         self._pruned_at = time.monotonic()
         self.held_until = 0.0              # live lines wait while held (replay in the TUI)
+        self.hold_end_ms = 0               # epoch ms the hold ends or ended; waiting jobs age from here
         self.replays: list[dict] = []      # replay items waiting for the player
         self.background: set[asyncio.Task] = set()  # readings being made after /speak returned
         self.speak_gen = 0                 # bumped by release(): stops a reading being queued
@@ -379,7 +381,7 @@ class Daemon:
     def _drop_while_muted(self) -> None:
         """Muted: jobs still arrive (the hook doesn't know), and are dropped as they reach the front."""
         while True:
-            pick, dropped = self.spool.select()
+            pick, dropped = self.spool.select(aged_from=self.hold_end_ms)
             for job, reason in dropped:
                 self._discard_audio(job.id)
                 self.log(job, "dropped", reason)
@@ -500,7 +502,7 @@ class Daemon:
     def _prefetch_next(self) -> None:
         """Start synthesizing the line after the one in flight, so there's no gap between lines."""
         busy = {j.path for j in self.inflight.jobs} if self.inflight else set()
-        pick, _ = self.spool.select(exclude=busy, apply=False)
+        pick, _ = self.spool.select(exclude=busy, apply=False, aged_from=self.hold_end_ms)
         if pick is not None:
             # Not skipped when pick.id is already cached: a roll-up keeps its id while
             # its line grows, and _start_synth restarts only when the text changed.
@@ -517,7 +519,7 @@ class Daemon:
 
     def _take(self) -> Item | None:
         while True:
-            pick, dropped = self.spool.select()
+            pick, dropped = self.spool.select(aged_from=self.hold_end_ms)
             for job, reason in dropped:
                 self._discard_audio(job.id)
                 self.log(job, "dropped", reason)
@@ -590,11 +592,27 @@ class Daemon:
     def held(self) -> bool:
         return time.monotonic() < self.held_until
 
+    def _drop_stale(self) -> None:
+        """Drop jobs already past their TTL, so a hold starting now can't give them a fresh one."""
+        busy = {j.path for j in self.inflight.jobs} if self.inflight else set()
+        _, dropped = self.spool.select(exclude=busy, apply=False, aged_from=self.hold_end_ms)
+        for job, reason in dropped:
+            if reason != "stale":
+                continue  # coalescing is left to _take
+            self.spool.remove(job)
+            self._discard_audio(job.id)
+            self.log(job, "dropped", reason)
+
     def hold(self) -> None:
         """Pause live lines; renewed by the TUI every few seconds, lapses after HOLD_S."""
+        if not self.held:
+            self._drop_stale()  # held time doesn't count, but time before the hold does
         self.held_until = time.monotonic() + HOLD_S
+        self.hold_end_ms = now_ms() + int(HOLD_S * 1000)  # a lapsed hold ended here
 
     def release(self) -> None:
+        if self.held:  # a release with no hold active (or after it lapsed) must not reset ages
+            self.hold_end_ms = now_ms()
         self.held_until = 0.0
         self.replays.clear()
         self.speak_gen += 1  # clips still being made for a reading are not queued after this
@@ -625,6 +643,7 @@ class Daemon:
                 transcript_path="" if item.pick.rollup else job.transcript_path,
             )
             if time.monotonic() - self._pruned_at > 3600:
+                trim_logs(self.settings.logs)  # first: it handles its own errors, so a failed prune can't skip it
                 self.history.prune(self.settings.history_days)
                 self.thread_store.prune(self.settings.thread_days)
                 self.prune_clips()
@@ -1266,6 +1285,100 @@ def _safe(s: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "_", s)[:80]
 
 
+def trim_logs(folder: Path, max_bytes: int = LOG_MAX_BYTES) -> list[str]:
+    """Cut each *.log in folder to its last ~max_bytes, at a line start, in place.
+
+    In place (not a new file) so a process appending to it (launchd's redirect, or parleyd's
+    own O_APPEND handle) keeps writing to the same file, at its new end.
+    """
+    trimmed = []
+    for path in sorted(folder.glob("*.log")) if folder.is_dir() else []:
+        try:
+            if path.stat().st_size <= max_bytes:
+                continue
+            with open(path, "r+b") as fh:
+                # One byte more than kept, so a cut that lands on a line start keeps that line.
+                fh.seek(-(max_bytes + 1), os.SEEK_END)
+                tail = fh.read()
+                cut = tail.find(b"\n")
+                tail = tail[cut + 1:] if cut != -1 else tail[1:]
+                tail += fh.read()  # lines another process appended while this one read
+                fh.seek(0)
+                fh.write(tail)
+                fh.truncate()
+            trimmed.append(path.name)
+        except OSError:
+            continue
+    return trimmed
+
+
+_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+class _StampedFile:
+    """A log file that stamps each line; stdout and stderr share one, so a line is stamped once."""
+
+    def __init__(self, fh):
+        self.fh = fh
+        self._line_start = True
+
+    def write(self, s: str) -> None:
+        out = []
+        for part in _ANSI.sub("", s).splitlines(keepends=True):
+            if self._line_start:
+                out.append(time.strftime("%Y-%m-%dT%H:%M:%S%z "))
+            out.append(part)
+            self._line_start = part.endswith("\n")
+        self.fh.write("".join(out))
+
+    def flush(self) -> None:
+        self.fh.flush()
+
+
+class _Tee:
+    """A stream that writes to the console and to a stamped log file."""
+
+    def __init__(self, console, file: _StampedFile):
+        self.console, self.file = console, file
+
+    def write(self, s: str) -> int:
+        try:
+            self.console.write(s)
+        except Exception:  # noqa: BLE001  logging must never stop parleyd
+            pass
+        try:
+            self.file.write(s)
+        except Exception:  # noqa: BLE001
+            pass
+        return len(s)
+
+    def flush(self) -> None:
+        for stream in (self.console, self.file):
+            try:
+                stream.flush()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def __getattr__(self, name):
+        return getattr(self.console, name)
+
+
+def log_to_file(settings: Settings) -> Path | None:
+    """Copy stdout and stderr to ~/.parley/logs/parleyd.log, so drop reasons outlive the container."""
+    try:
+        settings.logs.mkdir(parents=True, exist_ok=True)
+        trim_logs(settings.logs)
+        path = settings.logs / "parleyd.log"
+        fh = open(path, "a", buffering=1, encoding="utf-8")
+    except OSError as exc:
+        print(f"parleyd: not logging to a file ({exc})", file=sys.stderr, flush=True)
+        return None
+    stamped = _StampedFile(fh)
+    sys.stdout = _Tee(sys.stdout, stamped)
+    sys.stderr = _Tee(sys.stderr, stamped)
+    return path
+
+
 def check_roots(settings: Settings) -> list[Path]:
     """Every folder granted to threads, checked; exits if any line of ~/.parley/roots fails."""
     try:
@@ -1286,6 +1399,7 @@ def main() -> None:
             super().handle_exit(sig, frame)
 
     settings = Settings.from_env()
+    log_to_file(settings)  # before anything prints, and before uvicorn picks up sys.stderr
     granted = check_roots(settings)
     lock = _single_instance(settings)  # noqa: F841  (held for the process lifetime)
     host = "0.0.0.0" if Path("/.dockerenv").exists() else "127.0.0.1"
