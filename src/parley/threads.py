@@ -104,7 +104,8 @@ _GIT_BLOCKED = re.compile(r"^(" + "|".join(_GIT_BLOCKED_LONG) + r"|-c$|-O)")
 
 
 # `status -v` prints the staged diff, which can run a textconv filter; status has no --no-textconv.
-_STATUS_VERBOSE = re.compile(r"^(-[^-]*v|--verb)")
+# git accepts any unique prefix (--v, --ve), and --verbose is the only status option starting --v.
+_STATUS_VERBOSE = re.compile(r"^(-[^-]*v|--v)")
 
 
 def _git_arg_blocked(arg: str) -> bool:

@@ -292,7 +292,7 @@ At thread start parleyd asks the backend for its window, in order: the endpoint'
 | --- | --- |
 | `read_file(path, lines?)` | Reads a file inside a granted folder |
 | `grep(pattern, glob?)` | Searches the repo with ripgrep |
-| `git(cmd, args)` | Allowlisted `status`, `log`, `diff`, `show`, `blame` only. `status` always runs `--short --branch` and refuses `-v`, whose staged diff could run a textconv filter |
+| `git(cmd, args)` | Allowlisted `status`, `log`, `diff`, `show`, `blame` only. `status` runs `--short --branch` by default and refuses `-v`, whose staged diff could run a textconv filter |
 | `search_transcript(query)` | Finds turns in this session's saved transcript |
 
 No write, shell or network tools. Paths are resolved and rejected if they fall outside the granted folders. Each tool result is cut to a share of the context window (4k tokens at 32k). A refused call goes back to the model as its result (`refused: …`), so it can try another way. Each turn may make at most the tool-step cap of calls (default 8, set in the settings panel); then the model must answer with what it has, and the reply says it was capped.

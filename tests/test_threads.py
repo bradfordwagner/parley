@@ -123,7 +123,7 @@ def test_git_allowlist_and_blocked_options(world):
     (world["repo"] / "new_module.py").write_text("x = 1\n")
     status = t.run("git", {"cmd": "status"})
     assert "## " in status and " M pkg/retry.py" in status and "?? new_module.py" in status
-    for args in (["-v"], ["-sbv"], ["--verbose"], ["--verb"]):
+    for args in (["-v"], ["-sbv"], ["--verbose"], ["--verb"], ["--ve"], ["--long", "--v"]):
         assert t.run("git", {"cmd": "status", "args": args}).startswith("refused: option"), args
     assert t.run("git", {"cmd": "diff", "args": ["--output=/tmp/x"]}).startswith("refused: option")
     assert t.run("git", {"cmd": "log", "args": ["-c", "x"]}).startswith("refused: option")
