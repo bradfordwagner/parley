@@ -248,6 +248,29 @@ async def test_tab_moves_between_list_and_pane_and_vim_keys_fold(stack):
         await pilot.press("q")
 
 
+async def test_Z_maximizes_the_active_pane_and_tab_swaps_it(stack):
+    settings, sock, log, _ = stack
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    async with app.run_test(size=(120, 30)) as pilot:
+        await wait_for(lambda: len(app.entries) == 2)
+        lst, right = app.query_one("#list"), app.query_one("#right")
+        await pilot.press("Z")
+        assert app.screen.maximized is lst and lst.region.width == 120
+        await pilot.press("tab")
+        assert app.focused is app.doc and app.screen.maximized is right
+        await pilot.pause()
+        assert right.region.width == 120 and app.query_one("#bar").region.height == 1
+        await pilot.press("escape")  # Esc stops playback, the pane stays maximized
+        assert app.screen.maximized is right
+        await pilot.press("Z")
+        assert app.screen.maximized is None
+        await pilot.press("tab", "Z", "slash")  # search from a maximized list shows the box
+        assert app.screen.maximized is right and app.focused is app.query_one("#search")
+        await pilot.press("escape")  # closing it goes back to the list, still maximized
+        assert app.screen.maximized is lst and app.focused is lst
+        await pilot.press("q")
+
+
 async def test_thread_from_a_line_answers_reads_its_summary_and_resumes(stack):
     settings, sock, log, model = stack
     model.scripts += [
