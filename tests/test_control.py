@@ -258,7 +258,7 @@ def test_storage_lists_what_could_be_deleted(s):
     rows = {name: (n, note) for name, n, note in control.storage(s)}
     assert rows["audio"][0] == 60 and rows["audio"][1].startswith("1 MP3 with timings, oldest ")
     assert rows["history db"][0] == 100
-    assert rows["logs"] == (2048, "largest kokoro.log 2.0 KB; never trimmed")
+    assert rows["logs"] == (2048, "largest kokoro.log 2.0 KB; trimmed to 1 MB each, hourly")
     assert 1000 <= rows["required"][0] < 2000
 
 

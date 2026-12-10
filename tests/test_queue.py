@@ -207,3 +207,34 @@ def test_select_excludes_in_flight(tmp_path):
 
 def test_rollup_line_singular():
     assert rollup_line([j(1, "a", repo="api")]) == "1 session finished: api."
+
+
+# --- held time doesn't count toward the TTL -----------------------------------
+
+
+def test_job_held_past_its_ttl_ages_from_the_hold_end():
+    # Queued at 0, held until 300 s: at 350 s it has waited 50 s since the hold ended.
+    pick, drops = plan([j(0, "a")], now=350_000, ttl_ms=TTL, max_backlog=4, aged_from=300_000)
+    assert drops == [] and ids(pick.jobs) == [("a", "stop", 0)]
+
+
+def test_job_goes_stale_a_full_ttl_after_the_hold_end():
+    pick, drops = plan([j(0, "a")], now=391_000, ttl_ms=TTL, max_backlog=4, aged_from=300_000)
+    assert pick is None and [(x.session, why) for x, why in drops] == [("a", "stale")]
+
+
+def test_job_after_the_hold_ages_from_its_arrival():
+    pick, drops = plan([j(100_000, "a")], now=191_000, ttl_ms=TTL, max_backlog=4, aged_from=50_000)
+    assert pick is None and [why for _, why in drops] == ["stale"]
+
+
+def test_coalescing_still_applies_after_a_hold():
+    pick, drops = plan([j(0, "a"), j(70_000, "a")], now=350_000, ttl_ms=TTL, max_backlog=4, aged_from=300_000)
+    assert ids(pick.jobs) == [("a", "stop", 70_000)] and [why for _, why in drops] == ["superseded"]
+
+
+def test_spool_select_passes_aged_from(tmp_path):
+    spool = Spool(tmp_path, ttl_s=90)
+    spool.add(job(0, "a"))
+    pick, dropped = spool.select(now=350_000, aged_from=300_000)
+    assert pick is not None and dropped == []

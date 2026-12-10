@@ -48,6 +48,8 @@ services:
     volumes:
       # Same absolute paths as on the host, so paths in jobs work unchanged.
       - ${PARLEY_HOME:-${HOME}/.parley}/data:${PARLEY_HOME:-${HOME}/.parley}/data
+      # parleyd.log lives here, so drop reasons outlive the container; parleyd also trims these logs.
+      - ${PARLEY_HOME:-${HOME}/.parley}/logs:${PARLEY_HOME:-${HOME}/.parley}/logs
       - ${HOME}/.claude/projects:${HOME}/.claude/projects:ro
 
   forwarder:

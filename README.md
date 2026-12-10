@@ -78,7 +78,7 @@ Then finish a turn in any new Claude Code session: you hear one line, in a local
 | `parley models` / `parley bench` | See and time the models this Mac can run |
 | `parley roots` / `parley roots add FOLDER` / `parley roots rm FOLDER` | The folders deep-dive threads may read, read-only (kept in `~/.parley/roots`) |
 
-Logs are in `~/.parley/logs` (Kokoro, the summary and thread models, the player) and `docker compose logs` (parleyd).
+Logs are in `~/.parley/logs`: `parleyd.log` (every line spoken or dropped, with the reason), Kokoro, the summary and thread models, the player. parleyd trims each to its last ~1 MB, hourly.
 
 ## Development
 
