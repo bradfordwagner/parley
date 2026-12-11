@@ -771,7 +771,7 @@ class ThreadScreen(Screen):
             elif t["role"] == "assistant":
                 if t.get("reasoning"):
                     blocks.append(Block(f"k{n}", "thinking", t["reasoning"], turn=n,
-                                        data={"tokens": len(t["reasoning"]) // 4, "seconds": t.get("meta", {}).get("thinking_s", 0.0)}))
+                                        data={"tokens": len(t["reasoning"]) // 4, "seconds": t.get("meta", {}).get("thinking_s")}))  # None: saved before times were kept
                 for i, call in enumerate(t.get("tool_calls") or []):
                     fn = call.get("function") or {}
                     try:

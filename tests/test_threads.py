@@ -275,6 +275,8 @@ def test_turn_runs_tools_then_answers_and_saves_everything(tmp_path, world):
     turns = store.turns(t.id)
     assert [x.role for x in turns] == ["user", "assistant", "tool", "assistant"]
     assert turns[1].reasoning == "look at retry.py" and turns[-1].meta["said"].startswith("Spoken: ## Backoff")
+    # The thinking time is kept, so a reopened thread shows it ("thought for 0.0 s" before).
+    assert turns[1].meta["thinking_s"] == [e for e in events if e.type == "thinking"][-1].data["elapsed"] and "thinking_s" not in turns[-1].meta
     assert events[-1].data["context_tokens"] == 1234
 
 

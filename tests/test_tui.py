@@ -437,6 +437,14 @@ async def test_picker_moves_with_j_and_k():
         assert app.screen.query_one("#filter", Input).value == "k"
 
 
+def test_thinking_shows_its_saved_time_or_none():
+    from parley.tui_doc import Block, render
+
+    assert "thought for 1.4 s" in render(Block("k", "thinking", "hm", data={"seconds": 1.4}))
+    old = render(Block("k", "thinking", "hm", data={"seconds": None}))  # saved before times were kept
+    assert "thought" in old and "0.0" not in old and " for " not in old
+
+
 def test_markdown_renders_and_never_breaks_markup():
     from textual.markup import to_content
 
@@ -548,3 +556,24 @@ async def test_all_threads_screen_moves_with_j_and_k():
         assert lv.index == 1
         await pilot.press("down", "up", "up")
         assert lv.index == 0
+
+
+async def test_summary_bar_keeps_room_for_100_percent():
+    """The bar's PercentageStatus is a Label too; the note's `width: auto` once squeezed it to "10"."""
+    from textual.app import App
+    from parley.tui_doc import SummaryBar
+
+    class BarApp(App):
+        def compose(self):
+            yield SummaryBar()
+
+    app = BarApp()
+    async with app.run_test(size=(120, 3)) as pilot:
+        bar = app.query_one(SummaryBar)
+        bar.start(2)
+        await pilot.pause()  # laid out at "0%": the width it once kept
+        bar.advance()
+        bar.advance()
+        bar.note("summarized 2/2 sections ")
+        await pilot.pause()
+        assert app.query_one("#percentage").region.width >= len("100%")

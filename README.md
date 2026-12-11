@@ -2,7 +2,25 @@
 
 Spoken summaries for Claude Code sessions, fully local.
 
-When a Claude Code session finishes a turn or needs you, parley speaks one short sentence about it ("api: tests pass, ready for review"). Many sessions share one voice and queue instead of talking over each other. A terminal UI replays past lines with a click-to-seek transcript and opens local side threads to dig deeper without touching the main session.
+Run five Claude Code sessions at once and stop alt-tabbing to see which one finished. When a session finishes a turn or needs you, parley says so out loud, in one short sentence:
+
+> *"api: flaky checkout test fixed with jittered backoff; payment client has the same bug, needs a call."*
+>
+> *"infra needs you: Claude needs your permission to use Bash"*
+
+Sessions share one voice and wait their turn instead of talking over each other. A local model writes each line and a local voice reads it. No cloud, no extra Claude Code tokens.
+
+**Missed something? Replay it.** `parley tui` lists every line spoken. Pick one to see the full message the session wrote, split into sections. Click any word to hear the line from there.
+
+![parley tui: spoken lines on the left; the selected line's full message on the right, paused mid-sentence with the current word highlighted](docs/img/history.svg)
+
+**Want more than one sentence? Open a thread.** Press `t` on a line and ask a local model about it. The model reads the repo and the session's transcript, read-only, and answers in sections, each with a spoken summary. Nothing goes back into Claude Code or off the Mac.
+
+![a deep-dive thread: the question, the model's thinking and read-only file reads, then an answer in sections with its spoken summary](docs/img/thread.svg)
+
+<sub>Screenshots come from the real TUI with scripted models and made-up sessions; `uv run python scripts/screenshots.py` regenerates them.</sub>
+
+## How it works
 
 - Summaries: MLX + Qwen 3.5, native on the GPU
 - Voice: Kokoro, native on the GPU

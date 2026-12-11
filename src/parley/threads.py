@@ -1158,13 +1158,16 @@ class Engine:
             use_tools = None if capped else TOOLS
             reasoning, content, result = "", "", {}
             thinking = True
+            step_t0 = time.monotonic()
+            thinking_s = 0.0  # this step's thinking time: to its last reasoning delta, kept in the turn's meta
             try:
                 async for d in model.stream(msgs, tools=use_tools, thinking=True,
                                                  max_tokens=settings.thinking_budget + settings.reply_tokens):
                     if "reasoning" in d:
                         reasoning += d["reasoning"]
+                        thinking_s = round(time.monotonic() - step_t0, 1)
                         yield Event("thinking", {"delta": d["reasoning"], "tokens": tokens(reasoning),
-                                                 "elapsed": round(time.monotonic() - started, 1)})
+                                                 "elapsed": thinking_s})
                         if tokens(reasoning) > settings.thinking_budget:
                             thinking = False
                             break
@@ -1188,7 +1191,8 @@ class Engine:
                 return
             calls = result.get("tool_calls") or []
             if calls and not capped:
-                self.store.add(thread_id, Turn(0, "assistant", content.strip(), reasoning, calls))
+                self.store.add(thread_id, Turn(0, "assistant", content.strip(), reasoning, calls,
+                                               meta={"thinking_s": thinking_s} if reasoning else {}))
                 for call in calls:
                     fn = call.get("function") or {}
                     name = fn.get("name", "")
@@ -1233,7 +1237,8 @@ class Engine:
                 continue
             label = getattr(model, "label", "")
             reply = self.store.add(thread_id, Turn(0, "assistant", content.strip(), reasoning,
-                                                   meta={"capped": capped, "model": label}))
+                                                   meta={"capped": capped, "model": label,
+                                                         **({"thinking_s": thinking_s} if reasoning else {})}))
             said = None
             if self.speak_summary is not None and reply.content:
                 said = await self.speak_summary(reply.content, model)
