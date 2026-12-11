@@ -497,6 +497,17 @@ async def test_word_input_keeps_its_place_on_focus_and_undoes():
         await pilot.press("ctrl+shift+z")  # a new edit drops the redo steps
         assert box.value == "hello world!"
 
+        await pilot.press(*["backspace"] * 7)  # "world!" then the space: two words deleted
+        assert box.value == "hello"
+        await pilot.press("ctrl+z")
+        assert box.value == "hello "
+        await pilot.press("ctrl+z")
+        assert box.value == "hello world!"
+        await pilot.press("home", "delete", "delete")
+        assert box.value == "llo world!"
+        await pilot.press("ctrl+z")
+        assert (box.value, box.cursor_position) == ("hello world!", 0)
+
         # Letters typed before a run of the same letter are still one word.
         box.value = "ab"
         box.cursor_position = 1
