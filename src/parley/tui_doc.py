@@ -243,7 +243,8 @@ def render(b: Block, show_thinking: str = "live") -> str:
             tail = "\n".join(b.text.splitlines()[-4:]) or "…"
             return f" [#ff8a4c]◐[/] [b]thinking[/b] [dim]· {secs:.1f} s · {toks} tok[/dim]\n" + \
                 "\n".join(f" [dim]┆ {escape(x)}[/dim]" for x in tail.split("\n"))
-        head = f" [dim]{'▾' if b.open else '▸'} thought for {secs:.1f} s[/dim]"
+        took = "" if secs is None else f" for {secs:.1f} s"  # no time saved: older threads
+        head = f" [dim]{'▾' if b.open else '▸'} thought{took}[/dim]"
         return head + ("\n" + "\n".join(f" [dim]┆ {escape(x)}[/dim]" for x in b.text.splitlines()) if b.open else "")
     if b.kind == "tool":
         d = b.data
@@ -631,7 +632,7 @@ class SummaryBar(Horizontal):
     DEFAULT_CSS = """
     SummaryBar { height: 1; display: none; }
     SummaryBar.on { display: block; }
-    SummaryBar Label { width: auto; color: $text-muted; }
+    SummaryBar .what { width: auto; color: $text-muted; }  /* not the bar's own PercentageStatus, also a Label */
     """
 
     def compose(self):

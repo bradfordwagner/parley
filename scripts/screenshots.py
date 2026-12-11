@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -255,7 +256,7 @@ def main() -> None:
     settings = Settings(home=home, port=port, ttl=90, notify_ttl=600, thread_model="mlx-community/Qwen3.5-9B-MLX-8bit")
     app = create_app(settings, FakeTTS(), ScriptedLLM())
     model = ScriptedThreadModel()
-    app.state.daemon.thread_model = app.state.daemon.engine.model = model
+    app.state.daemon.engine.model = model
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
     threading.Thread(target=server.run, daemon=True).start()
     while not server.started:
@@ -280,9 +281,14 @@ def main() -> None:
                 time.sleep(0.1)
         asyncio.run(drive(settings, sock))
     finally:
-        player.terminate()
-        player.wait(timeout=5)
         server.should_exit = True
+        player.terminate()
+        try:
+            player.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            player.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(sock.parent, ignore_errors=True)
 
 
 if __name__ == "__main__":
