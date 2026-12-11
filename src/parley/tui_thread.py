@@ -528,6 +528,7 @@ class ThreadsScreen(Screen):
             title = t.get("title") or ("blank thread" if not t.get("history_id") else "(no question yet)")
             label = f"{when(t['updated_at']):<10} [b]{escape(t['repo']):<12}[/b] {escape(short(title, 60))}  [dim]{t.get('turns', 0)} turns[/dim]"
             await lv.append(ListItem(Label(label), name=t["id"]))
+        lv.index = 0 if len(lv) else None
         lv.focus()
 
     def _selected(self) -> str | None:

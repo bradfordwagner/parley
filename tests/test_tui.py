@@ -504,3 +504,36 @@ async def test_word_input_keeps_its_place_on_focus_and_undoes():
         assert box.value == "abbbb"
         await pilot.press("ctrl+z")
         assert box.value == "ab"
+
+
+async def test_all_threads_screen_moves_with_j_and_k():
+    """T lists every thread with the first one highlighted; j/k move like the arrow keys, even with
+    the main screen's own j/k bound on the app."""
+    import httpx
+    from textual.app import App
+    from textual.widgets import ListView
+    from parley.tui_thread import ThreadsScreen
+    rows = [{"id": f"t{i}", "repo": "r", "title": f"q{i}", "updated_at": 1765400000, "turns": 1} for i in range(3)]
+
+    class Host(App):
+        BINDINGS = [("j", "bell"), ("k", "bell")]
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.http = httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=rows)),
+                                          base_url="http://parleyd")
+
+        def on_mount(self) -> None:
+            self.push_screen(ThreadsScreen())
+
+    app = Host()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        lv = app.screen.query_one("#threads", ListView)
+        assert lv.index == 0
+        await pilot.press("j", "j")
+        assert lv.index == 2
+        await pilot.press("k")
+        assert lv.index == 1
+        await pilot.press("down", "up", "up")
+        assert lv.index == 0
