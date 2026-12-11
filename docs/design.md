@@ -532,12 +532,14 @@ parley/
     com.parley.mlx-thread.plist   # launchd agent: MLX thread server
   scripts/install-host.sh    # installer: requirements, Kokoro, MLX + model, parley command, hooks, agents, start; --uninstall
   scripts/dev.sh             # hooks, MLX and Kokoro install, Kokoro benchmark, run everything in a terminal, egress-check
+  scripts/screenshots.py     # regenerates docs/img/*.svg from the real TUI, with scripted models (no download, no GPU)
   scripts/litellm-local.sh   # a sealed local LiteLLM (dev/litellm) for testing the AI gateway: up, check, env, down
   dev/litellm/               # its compose.yaml and LiteLLM config (two names for the local MLX thread model)
   tests/                     # unit tests + golden transcripts (synthetic or scrubbed, never real work);
                              # test_golden.py needs the real model (pytest -m model), skipped in CI
                              # fake_mpv.py speaks mpv's IPC for the player and TUI tests
   docs/design.md             # this file
+  docs/img/                  # README screenshots (SVG), made by scripts/screenshots.py
 ```
 
 ## Failure modes and fallbacks
