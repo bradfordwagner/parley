@@ -448,3 +448,59 @@ def test_markdown_renders_and_never_breaks_markup():
         "╭─ bash", "│ echo [b]x[/b] \\\u200b", "╰─", "C:\\dir\\\u200b"]
     # A stream cut mid-fence still renders: the rest is code.
     to_content(md_markup("```python\ndef f(x):\n    return '[/]'"))
+
+
+async def test_word_input_keeps_its_place_on_focus_and_undoes():
+    """Tabbing back into the input keeps the cursor (no select-all), and ctrl+z / ctrl+shift+z step
+    through edits a word at a time, including the clear after Enter."""
+    from textual.app import App, ComposeResult
+    from textual.widgets import Button
+    from textual.widgets.input import Selection
+    from parley.tui_thread import WordInput
+
+    class Host(App):
+        def compose(self) -> ComposeResult:
+            yield WordInput(id="ask")
+            yield Button("other")
+
+        def on_input_submitted(self, event: WordInput.Submitted) -> None:
+            event.input.value = ""
+
+    app = Host()
+    async with app.run_test() as pilot:
+        box = app.query_one(WordInput)
+        box.focus()
+        await pilot.press(*"hello world", "left", "left")
+        await pilot.pause()
+        app.query_one(Button).focus()
+        await pilot.pause()
+        box.focus()
+        await pilot.pause()
+        assert box.selection == Selection.cursor(9)
+        await pilot.press("X")
+        assert box.value == "hello worXld"
+
+        await pilot.press("ctrl+z")
+        assert (box.value, box.cursor_position) == ("hello world", 9)
+        await pilot.press("ctrl+z")
+        assert box.value == "hello "
+        await pilot.press("ctrl+z", "ctrl+z")
+        assert box.value == ""
+        await pilot.press("ctrl+shift+z", "ctrl+shift+z", "alt+z")
+        assert box.value == "hello world"
+
+        await pilot.press("enter")
+        assert box.value == ""
+        await pilot.press("ctrl+z")
+        assert box.value == "hello world"
+        await pilot.press("end", "!")
+        await pilot.press("ctrl+shift+z")  # a new edit drops the redo steps
+        assert box.value == "hello world!"
+
+        # Letters typed before a run of the same letter are still one word.
+        box.value = "ab"
+        box.cursor_position = 1
+        await pilot.press("b", "b", "b")
+        assert box.value == "abbbb"
+        await pilot.press("ctrl+z")
+        assert box.value == "ab"
