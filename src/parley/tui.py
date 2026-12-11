@@ -486,6 +486,7 @@ class ParleyTUI(App):
         box.add_class("open")
         self.show_pane("#right")
         box.focus()
+        box.select_all()  # a new search replaces the last one; WordInput keeps its place on focus
 
     @on(Input.Submitted, "#search")
     def _search(self, event: Input.Submitted) -> None:

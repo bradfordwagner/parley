@@ -448,3 +448,103 @@ def test_markdown_renders_and_never_breaks_markup():
         "╭─ bash", "│ echo [b]x[/b] \\\u200b", "╰─", "C:\\dir\\\u200b"]
     # A stream cut mid-fence still renders: the rest is code.
     to_content(md_markup("```python\ndef f(x):\n    return '[/]'"))
+
+
+async def test_word_input_keeps_its_place_on_focus_and_undoes():
+    """Tabbing back into the input keeps the cursor (no select-all), and ctrl+z / ctrl+shift+z step
+    through edits a word at a time, including the clear after Enter."""
+    from textual.app import App, ComposeResult
+    from textual.widgets import Button
+    from textual.widgets.input import Selection
+    from parley.tui_thread import WordInput
+
+    class Host(App):
+        def compose(self) -> ComposeResult:
+            yield WordInput(id="ask")
+            yield Button("other")
+
+        def on_input_submitted(self, event: WordInput.Submitted) -> None:
+            event.input.value = ""
+
+    app = Host()
+    async with app.run_test() as pilot:
+        box = app.query_one(WordInput)
+        box.focus()
+        await pilot.press(*"hello world", "left", "left")
+        await pilot.pause()
+        app.query_one(Button).focus()
+        await pilot.pause()
+        box.focus()
+        await pilot.pause()
+        assert box.selection == Selection.cursor(9)
+        await pilot.press("X")
+        assert box.value == "hello worXld"
+
+        await pilot.press("ctrl+z")
+        assert (box.value, box.cursor_position) == ("hello world", 9)
+        await pilot.press("ctrl+z")
+        assert box.value == "hello "
+        await pilot.press("ctrl+z", "ctrl+z")
+        assert box.value == ""
+        await pilot.press("ctrl+shift+z", "ctrl+shift+z", "alt+z")
+        assert box.value == "hello world"
+
+        await pilot.press("enter")
+        assert box.value == ""
+        await pilot.press("ctrl+z")
+        assert box.value == "hello world"
+        await pilot.press("end", "!")
+        await pilot.press("ctrl+shift+z")  # a new edit drops the redo steps
+        assert box.value == "hello world!"
+
+        await pilot.press(*["backspace"] * 7)  # "world!" then the space: two words deleted
+        assert box.value == "hello"
+        await pilot.press("ctrl+z")
+        assert box.value == "hello "
+        await pilot.press("ctrl+z")
+        assert box.value == "hello world!"
+        await pilot.press("home", "delete", "delete")
+        assert box.value == "llo world!"
+        await pilot.press("ctrl+z")
+        assert (box.value, box.cursor_position) == ("hello world!", 0)
+
+        # Letters typed before a run of the same letter are still one word.
+        box.value = "ab"
+        box.cursor_position = 1
+        await pilot.press("b", "b", "b")
+        assert box.value == "abbbb"
+        await pilot.press("ctrl+z")
+        assert box.value == "ab"
+
+
+async def test_all_threads_screen_moves_with_j_and_k():
+    """T lists every thread with the first one highlighted; j/k move like the arrow keys, even with
+    the main screen's own j/k bound on the app."""
+    import httpx
+    from textual.app import App
+    from textual.widgets import ListView
+    from parley.tui_thread import ThreadsScreen
+    rows = [{"id": f"t{i}", "repo": "r", "title": f"q{i}", "updated_at": 1765400000, "turns": 1} for i in range(3)]
+
+    class Host(App):
+        BINDINGS = [("j", "bell"), ("k", "bell")]
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.http = httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=rows)),
+                                          base_url="http://parleyd")
+
+        def on_mount(self) -> None:
+            self.push_screen(ThreadsScreen())
+
+    app = Host()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        lv = app.screen.query_one("#threads", ListView)
+        assert lv.index == 0
+        await pilot.press("j", "j")
+        assert lv.index == 2
+        await pilot.press("k")
+        assert lv.index == 1
+        await pilot.press("down", "up", "up")
+        assert lv.index == 0

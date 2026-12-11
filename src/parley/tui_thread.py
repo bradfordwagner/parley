@@ -31,6 +31,7 @@ from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.widgets import Footer, Input, Label, ListItem, ListView, Static, TextArea
+from textual.widgets.input import Selection
 
 from . import control, models, roots
 from . import tui_settings as ts
@@ -277,10 +278,90 @@ class ContextModal(ModalScreen[str | None]):
 
 
 class WordInput(Input):
-    """Input whose Option+Backspace deletes the word to the left, as in every macOS text field.
-    Textual binds alt+backspace (the ESC DEL a Mac terminal sends) to delete the word on the right."""
+    """Input that behaves like a macOS text field.
 
-    BINDINGS = [Binding("alt+backspace,ctrl+backspace", "delete_left_word", "Delete word left", show=False)]
+    - Option+Backspace deletes the word to the left. Textual binds alt+backspace (the ESC DEL a Mac
+      terminal sends) to delete the word on the right.
+    - Focus keeps the cursor and selection where they were. Textual selects everything on focus, so
+      tabbing back in and typing one key would replace the whole draft.
+    - Ctrl+Z undoes an edit and Ctrl+Shift+Z redoes it. Terminals without the kitty keyboard
+      protocol send Ctrl+Shift+Z as Ctrl+Z, so Option+Z redoes too (with Option set as Meta, as
+      Option+Backspace needs). Typing or deleting a word is one step, and so is the clear after
+      Enter sends, so a sent question can be brought back.
+    """
+
+    UNDO_DEPTH = 100
+    BINDINGS = [
+        Binding("alt+backspace,ctrl+backspace", "delete_left_word", "Delete word left", show=False),
+        Binding("ctrl+z", "undo", "Undo", show=False),
+        Binding("ctrl+shift+z,alt+z", "redo", "Redo", show=False),
+    ]
+
+    def __init__(self, *args, **kwargs) -> None:
+        kwargs.setdefault("select_on_focus", False)
+        self._restoring = True  # Input.__init__ sets the value; that is not an edit to undo
+        super().__init__(*args, **kwargs)
+        self._undo: list[tuple[str, Selection]] = []
+        self._redo: list[tuple[str, Selection]] = []
+        self._shown = (self.value, self.selection)  # what is on screen now, kept by the watchers
+        self._run: str | None = None  # "type" or "delete" while the last undo step is a word still open
+        self._run_end = 0  # where the cursor lands after the last letter typed or deleted
+        self._restoring = False
+
+    def watch_value(self, old: str, new: str) -> None:
+        if old == new or self._restoring:
+            return
+        # Where a letter went in. Input moves the cursor after the value, so the cursor still shows
+        # the spot, except on the very first edit; there, use the first place the texts differ.
+        # The cursor wins when it fits: "b" typed at 1 in "ab" first differs at 2.
+        c = next((i for i, (a, b) in enumerate(zip(old, new)) if a != b), len(old))
+        p = self.selection.end
+        if len(new) == len(old) + 1 and p < c and new[:p] + new[p + 1:] == old:
+            c = p
+        run, end = None, c + 1
+        if len(new) == len(old) + 1 and new[:c] + new[c + 1:] == old and not new[c].isspace():
+            run = "type"
+        elif len(new) == len(old) - 1:
+            # Backspace removes left of the cursor, Delete right of it. At the end of the text the
+            # cursor is already clamped back one, so Backspace there reads as Delete; same result.
+            if p >= 1 and old[:p - 1] + old[p:] == new and not old[p - 1].isspace():
+                run, end = "delete", p - 1
+            elif p < len(old) and old[:p] + old[p + 1:] == new and not old[p].isspace():
+                run, end = "delete", p
+        if not (run and run == self._run):
+            self._undo.append(self._shown)
+            del self._undo[:-self.UNDO_DEPTH]
+        self._run, self._run_end = run, end
+        self._redo.clear()
+        self._shown = (new, self.selection)
+
+    def watch_selection(self, selection: Selection) -> None:
+        # Input re-clamps the selection to a new value before watch_value runs; that is part of
+        # the edit, not a cursor move.
+        if self._restoring or self.value != self._shown[0]:
+            return
+        self._shown = (self.value, selection)
+        if selection != Selection.cursor(self._run_end):
+            self._run = None  # moving the cursor ends the word being typed or deleted
+
+    def _restore(self, take: list, keep: list) -> None:
+        if not take:
+            return
+        keep.append((self.value, self.selection))
+        value, selection = take.pop()
+        self._restoring = True
+        try:
+            self.value = value
+            self.selection = selection
+        finally:
+            self._restoring = False
+        self._shown, self._run = (value, selection), None
+
+    def action_undo(self) -> None:
+        self._restore(self._undo, self._redo)
+
+    def action_redo(self) -> None:
+        self._restore(self._redo, self._undo)
 
 
 def error_detail(exc: Exception) -> str:
@@ -453,11 +534,13 @@ class ThreadsScreen(Screen):
             self.app.notify("parleyd isn't answering", severity="warning")
             return
         lv = self.query_one("#threads", ListView)
+        keep = lv.index or 0  # after a delete, stay put rather than jump to the newest thread
         await lv.clear()
         for t in items:
             title = t.get("title") or ("blank thread" if not t.get("history_id") else "(no question yet)")
             label = f"{when(t['updated_at']):<10} [b]{escape(t['repo']):<12}[/b] {escape(short(title, 60))}  [dim]{t.get('turns', 0)} turns[/dim]"
             await lv.append(ListItem(Label(label), name=t["id"]))
+        lv.index = min(keep, len(lv) - 1) if len(lv) else None
         lv.focus()
 
     def _selected(self) -> str | None:
