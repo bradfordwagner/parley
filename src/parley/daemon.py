@@ -272,6 +272,10 @@ class Daemon:
         self.model_file = settings.data / "model"  # parley's model (local, or gateway:<name>); survives restarts
         self.history = History(settings.data)
         self.history.prune(settings.history_days)
+        # A line handed out when parleyd stopped never reported back: its job is still queued (it plays
+        # again or is dropped), so its provisional history row must not stay as a line that played.
+        for job in self.spool.pending_jobs():
+            self.history.delete(job.id, f"rollup-{job.id}")
         # Threads. On the 16 GB tier one server does both jobs, so threads talk to the summary URL.
         # A thread runs on the local model or, opt-in, a model behind an AI gateway (Backends).
         self.threads_shared = bool(settings.thread_model) and settings.thread_model == settings.model
@@ -572,6 +576,8 @@ class Daemon:
                             prepared = Prepared(item.text, "trim", None, model_failed=True, tts_failed=True)
                         item.text, item.via, item.audio = prepared.text, prepared.via, prepared.audio
                         self.inflight = item
+                        # Shown in history while it plays; played() settles the voice, or drops a failure.
+                        self._record(item, "kokoro" if item.audio is not None else "say")
                         self._prefetch_next()
                 if self.inflight is not None and not self.held:
                     # A player that restarts mid-line gets the same item again.
@@ -634,9 +640,11 @@ class Daemon:
     def _record(self, item: "Item", voice: str) -> None:
         job = item.jobs[0]
         try:
+            before = self.history.get(item.id)  # recorded at hand-out: keep when it started
             self.history.record(
                 id=item.id, repo=item.repo or "parley", session=job.session, kind=item.kind, via=item.via,
                 voice=voice, text=item.text, original=self._original(item),
+                played_at=before.played_at if before else None,
                 audio=item.audio if voice == "kokoro" and item.audio and item.audio.exists() else None,
                 # A roll-up covers several sessions, so it has no one folder or transcript.
                 cwd="" if item.pick.rollup else job.cwd,
@@ -669,6 +677,11 @@ class Daemon:
             voice = {"ok": "kokoro", "say": "say", "failed": "failed"}[status]
             if status in ("ok", "say"):
                 self._record(item, voice)
+            else:
+                try:
+                    self.history.delete(item.id)  # recorded at hand-out, but it never played
+                except Exception as exc:  # noqa: BLE001  history must never stop the queue
+                    print(f"parleyd: could not drop history row ({type(exc).__name__}: {exc})", flush=True)
             self.log_item(item, f"{item.via}+{voice}", "" if had_audio or status != "say" else "(kokoro down)")
         self.wake.set()
         return True

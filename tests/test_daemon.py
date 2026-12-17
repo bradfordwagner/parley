@@ -596,6 +596,41 @@ async def test_played_lines_are_recorded(tmp_path):
         assert (await c.get(f"/history/{a['id']}/audio")).content == b"ID3fake-mp3:api: First line."
 
 
+async def test_line_is_in_history_while_it_plays(tmp_path):
+    app = kokoro_app(tmp_path, FakeTTS())
+    async with client(app) as c:
+        await c.post("/enqueue", json=body("a", text="Playing now."))
+        item = (await c.get("/next?wait=1")).json()
+        hist = (await c.get("/history")).json()
+        assert [h["id"] for h in hist] == [item["id"]] and hist[0]["text"] == "api: Playing now."
+        started = hist[0]["played_at"]
+        await c.post(f"/played/{item['id']}", json={"status": "say"})
+        hist = (await c.get("/history")).json()
+        assert [h["id"] for h in hist] == [item["id"]] and hist[0]["voice"] == "say"
+        assert hist[0]["played_at"] == started  # keeps when it started
+
+
+async def test_failed_line_leaves_no_history_row(tmp_path):
+    app = kokoro_app(tmp_path, FakeTTS())
+    async with client(app) as c:
+        await c.post("/enqueue", json=body("a", text="Never plays."))
+        item = (await c.get("/next?wait=1")).json()
+        assert len((await c.get("/history")).json()) == 1
+        await c.post(f"/played/{item['id']}", json={"status": "failed"})
+        assert (await c.get("/history")).json() == []
+
+
+async def test_restart_drops_the_row_of_a_line_that_never_finished(tmp_path):
+    app = kokoro_app(tmp_path, FakeTTS())
+    async with client(app) as c:
+        await c.post("/enqueue", json=body("a", text="Cut off."))
+        item = (await c.get("/next?wait=1")).json()
+        assert [h["id"] for h in (await c.get("/history")).json()] == [item["id"]]
+    app2 = kokoro_app(tmp_path, FakeTTS())  # parleyd restarted; the job is still queued
+    async with client(app2) as c:
+        assert (await c.get("/history")).json() == []
+
+
 async def test_history_keeps_the_sessions_folder_and_transcript(tmp_path):
     app = kokoro_app(tmp_path, FakeTTS())
     async with client(app) as c:

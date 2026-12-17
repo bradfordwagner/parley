@@ -213,7 +213,7 @@ The queue is a folder of files, not Redis: plenty for one machine and it survive
 
 ## Replay TUI with synced transcript
 
-`parley tui` lists every message that was played. Pick one to replay it, scrub back and forth while it plays, and click any word in its transcript to jump the audio there.
+`parley tui` lists every message that was played, and the line that is playing now: parleyd records a live line in history when it hands it to the player (so the TUI shows it within its 3 s refresh while it is spoken), settles the voice on `POST /played`, and removes the row if playback fails. Pick one to replay it, scrub back and forth while it plays, and click any word in its transcript to jump the audio there.
 
 **What parleyd keeps**
 
