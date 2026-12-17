@@ -80,7 +80,10 @@ def stack(tmp_path, monkeypatch):
                            ("b", "Second line.", host / "src" / "notes")):
         httpx.post(f"http://127.0.0.1:{port}/enqueue", json={"session": sid, "repo": "api", "kind": "stop", "text": text, "cwd": str(cwd)})
     deadline = time.time() + 10
-    while time.time() < deadline + 10 and len(httpx.get(f"http://127.0.0.1:{port}/history").json()) < 2:
+    # A line is in history while it plays, so wait for both to finish (the spool empties on /played).
+    while time.time() < deadline + 10 and (
+            len(httpx.get(f"http://127.0.0.1:{port}/history").json()) < 2
+            or httpx.get(f"http://127.0.0.1:{port}/health").json()["queued"]):
         time.sleep(0.1)
     yield settings, sock, log, model
     player.terminate()

@@ -1,6 +1,6 @@
 """Played-line history in SQLite (~/.parley/data/history.db), for the replay TUI.
 
-One row per line the player finished (status ok or say): when, which repo and
+One row per line the player is playing or has finished (a failed line's row is removed): when, which repo and
 session, the spoken sentence, the original message, the clip and its word timings.
 Clips live next to the spool as audio/<id>.mp3 (+ .json timings); the row points
 at them. Rows and their clips are pruned together after PARLEY_HISTORY_DAYS.
@@ -110,6 +110,10 @@ class History:
         )
         self.db.commit()
         return entry
+
+    def delete(self, *ids: str) -> None:
+        self.db.executemany("DELETE FROM history WHERE id=?", [(i,) for i in ids])
+        self.db.commit()
 
     def set_audio(self, id: str, audio: Path, timings: list[dict]) -> None:
         self.db.execute("UPDATE history SET audio=?, timings=? WHERE id=?", (audio.name, json.dumps(timings), id))

@@ -105,6 +105,10 @@ class Spool:
     def pending(self) -> list[Path]:
         return sorted(self.queue.glob("*.json"))
 
+    def pending_jobs(self) -> list[Job]:
+        """Every parseable waiting job, in arrival order; touches nothing."""
+        return self._load(apply=False)
+
     def remove(self, job: Job) -> None:
         if job.path:
             job.path.unlink(missing_ok=True)
