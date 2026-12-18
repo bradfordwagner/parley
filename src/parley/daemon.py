@@ -111,6 +111,11 @@ class SpeakBody(BaseModel):
     voice_speed: float | None = None  # the TUI's voice-speed setting; None keeps PARLEY_VOICE_SPEED
 
 
+class SampleBody(BaseModel):
+    voice: str
+    text: str
+
+
 class AnnounceBody(BaseModel):
     text: str
     voice_speed: float | None = None
@@ -443,9 +448,10 @@ class Daemon:
     def _audio_path(self, job_id: str) -> Path:
         return self.audio_dir / f"{job_id}.mp3"
 
-    async def _synthesize(self, job_id: str, text: str, speed: float | None = None) -> Path | None:
+    async def _synthesize(self, job_id: str, text: str, speed: float | None = None, voice: str | None = None) -> Path | None:
         try:
-            speech = await self.tts.speak(text) if speed is None else await self.tts.speak(text, speed=speed)
+            kw = {k: v for k, v in (("speed", speed), ("voice", voice)) if v is not None}
+            speech = await self.tts.speak(text, **kw)
         except TTSError as exc:
             if not exc.skipped:  # log the failure once, not every line while Kokoro stays down
                 print(f"parleyd: kokoro unavailable, using say for {DOWN_NOTE} ({exc})", flush=True)
@@ -917,28 +923,31 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         return {"model": spec, "label": out["label"], "remote": out["remote"], "host": out["host"],
                 "missing": out.get("missing", False), "models": choices}
 
+    def _voice_out(info: dict) -> dict:
+        return {"voice": daemon.tts.voice, "default": daemon.default_voice, "voices": sorted(info), "info": info}
+
     @app.get("/voice")
     async def get_voice() -> dict:
-        """The voice that speaks, and the voices Kokoro offers (empty when Kokoro is down)."""
+        """The voice that speaks, and the voices Kokoro offers with its ratings (empty when Kokoro is down)."""
         try:
-            voices = await daemon.tts.voices()
+            info = await daemon.tts.voices_info()
         except TTSError:
-            voices = []
-        return {"voice": daemon.tts.voice, "default": daemon.default_voice, "voices": voices}
+            info = {}
+        return _voice_out(info)
 
     @app.put("/voice")
     async def set_voice(body: VoiceBody) -> dict:
         """Pick the voice for every clip made from now on (live lines, replays of full messages, threads).
         Clips already played keep the voice they had."""
         try:
-            voices = await daemon.tts.voices()
+            info = await daemon.tts.voices_info()
         except TTSError as exc:
             raise HTTPException(409, f"Kokoro can't list its voices: {exc}") from exc
-        if body.voice not in voices:
+        if body.voice not in info:
             raise HTTPException(409, f"Kokoro has no voice {body.voice!r}")
         daemon.tts.voice = body.voice
         daemon.voice_file.write_text(body.voice + "\n")
-        return {"voice": body.voice, "default": daemon.default_voice, "voices": voices}
+        return _voice_out(info)
 
     @app.get("/gateway")
     async def gateway_check() -> dict:
@@ -1113,13 +1122,13 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
 
     _CLIP_KEY = re.compile(r"^[A-Za-z0-9_.-]{1,160}$")
 
-    async def _clip(key: str, text: str, speed: float | None = None) -> Path | None:
+    async def _clip(key: str, text: str, speed: float | None = None, voice: str | None = None) -> Path | None:
         """A cached clip with timings (audio/<key>.mp3 + .json), made once."""
         path = daemon._audio_path(key)
         async with _synth_lock(key):
             if path.with_suffix(".json").exists():
                 return path
-            return await daemon._synthesize(key, text, speed)
+            return await daemon._synthesize(key, text, speed, voice)
 
     @app.get("/clips/{key}")
     async def clip_audio(key: str):
@@ -1263,6 +1272,26 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         daemon.hold()
         daemon.replay("announce", f"/clips/{key}", text)
         return {"audio_url": f"/clips/{key}", "timings_url": f"/clips/{key}/timings", "text": text}
+
+    @app.post("/sample")
+    async def sample(body: SampleBody) -> dict:
+        """Speak a line in one voice, ahead of live lines, without picking it (the voice popup's sample).
+        Holds the queue; the TUI releases it when the popup closes."""
+        text = " ".join(body.text.split())[:300]
+        if not text:
+            raise HTTPException(422, "nothing to say")
+        try:
+            info = await daemon.tts.voices_info()
+        except TTSError as exc:
+            raise HTTPException(503, f"Kokoro can't list its voices: {exc}") from exc
+        if body.voice not in info:
+            raise HTTPException(409, f"Kokoro has no voice {body.voice!r}")
+        key = "t-sample-" + hashlib.sha1(f"{body.voice}\n{text}".encode()).hexdigest()[:12]
+        if await _clip(key, text, voice=body.voice) is None:
+            raise HTTPException(503, "Kokoro is unavailable")
+        daemon.hold()
+        daemon.replay("announce", f"/clips/{key}", text)
+        return {"audio_url": f"/clips/{key}", "text": text}
 
     # --- replay control (the TUI) ---------------------------------------------------
 

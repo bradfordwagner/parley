@@ -60,14 +60,18 @@ class Kokoro:
         except httpx.HTTPError:
             return False
 
-    async def voices(self) -> list[str]:
-        """The voices Kokoro has (`GET /v1/audio/voices`); raises TTSError if it can't say."""
+    async def voices_info(self) -> dict[str, dict]:
+        """The voices Kokoro has (`GET /v1/audio/voices`) with what it says about each (its
+        `overall_grade`, `target_quality`, `training_duration`); raises TTSError if it can't say."""
         try:
             r = await self._client.get(f"{self.url}/v1/audio/voices", timeout=3)
             r.raise_for_status()
             return parse_voices(r.json()["voices"])
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
             raise TTSError(f"{type(exc).__name__}: {exc}") from exc
+
+    async def voices(self) -> list[str]:
+        return sorted(await self.voices_info())
 
     def _with_lead_in(self, text: str) -> str:
         text = " ".join(_PAUSE_TAG.sub(" ", text).split())  # only parley adds pauses
@@ -76,8 +80,8 @@ class Kokoro:
     async def close(self) -> None:
         await self._client.aclose()
 
-    async def speak(self, text: str, speed: float | None = None) -> Speech:
-        """Synthesize text; raises TTSError if Kokoro is down, slow or returns junk."""
+    async def speak(self, text: str, speed: float | None = None, voice: str | None = None) -> Speech:
+        """Synthesize text (in `voice`, or the current one); raises TTSError if Kokoro is down, slow or returns junk."""
         if self.down:
             raise TTSError("kokoro marked down", skipped=True)
         try:
@@ -86,7 +90,7 @@ class Kokoro:
                 json={
                     "model": "kokoro",
                     "input": self._with_lead_in(text),
-                    "voice": self.voice,
+                    "voice": voice or self.voice,
                     "speed": self.speed if speed is None else speed,
                     "response_format": "mp3",
                     "stream": False,
@@ -106,12 +110,18 @@ class Kokoro:
         return Speech(audio=audio, timings=timings or estimate_timings(text, len(audio)))
 
 
-def parse_voices(raw: object) -> list[str]:
-    """Voice names from Kokoro-FastAPI's list: objects with an `id` (this release), or plain names."""
+def parse_voices(raw: object) -> dict[str, dict]:
+    """Voice name -> its ratings, from Kokoro-FastAPI's list: objects with an `id` (this release),
+    or plain names (no ratings)."""
     if not isinstance(raw, list):
         raise ValueError("voices is not a list")
-    names = {v if isinstance(v, str) else v.get("id") for v in raw if isinstance(v, (str, dict))}
-    return sorted(n for n in names if isinstance(n, str) and n)
+    out: dict[str, dict] = {}
+    for v in raw:
+        if isinstance(v, str) and v:
+            out[v] = {}
+        elif isinstance(v, dict) and isinstance(v.get("id"), str) and v["id"]:
+            out[v["id"]] = {k: v[k] for k in ("overall_grade", "target_quality", "training_duration") if isinstance(v.get(k), str)}
+    return out
 
 
 def parse_timings(raw: object) -> list[dict]:

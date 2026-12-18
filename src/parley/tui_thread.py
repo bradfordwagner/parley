@@ -36,6 +36,7 @@ from textual.widgets.input import Selection
 
 from . import control, models, roots, voices
 from . import tui_settings as ts
+from .mpv import MPVError
 from .tui_doc import Block, escape, Doc, SummaryBar, pending_sections, prepare_sections
 
 STREAM_TIMEOUT = httpx.Timeout(None, connect=3.0)
@@ -138,7 +139,7 @@ class SettingsModal(ModalScreen[dict | None]):
             if not v["voices"]:
                 self.app.notify("Kokoro isn't answering, so there are no voices to list (parley status)", severity="warning")
                 return
-            got = await self.app.push_screen_wait(VoiceModal(v["voices"], v["voice"], v["default"], self.values["voice_quote"]))
+            got = await self.app.push_screen_wait(VoiceModal(v["voices"], v["voice"], v["default"], self.values["voice_quote"], v.get("info", {})))
             self.values["voice_quote"] = got["quote"]
             if got["voice"] is not None:
                 self.values["voice"] = "" if got["voice"] == v["default"] else got["voice"]
@@ -163,17 +164,19 @@ class VoiceModal(ModalScreen[dict]):
         Binding("l,right", "expand", show=False), Binding("h,left", "collapse", show=False),
         Binding("enter", "pick", show=False),
         Binding("less_than_sign", "quote(-1)", show=False), Binding("greater_than_sign", "quote(1)", show=False),
-        Binding("p", "pin", show=False), Binding("escape", "close", show=False),
+        Binding("p", "pin", show=False), Binding("space", "sample", show=False), Binding("escape", "close", show=False),
     ]
     DEFAULT_CSS = """
     VoiceModal { align: center middle; }
     VoiceModal > Vertical { width: 70; height: auto; max-height: 90%; border: round $accent; padding: 0 1; background: $surface; }
     """
 
-    def __init__(self, names: list[str], current: str, default: str, pinned: str):
+    def __init__(self, names: list[str], current: str, default: str, pinned: str, info: dict | None = None):
         super().__init__()
         self.groups = voices.groups(names)
         self.current, self.default, self.pinned = current, default, pinned
+        self.info = info or {}
+        self.sampling: str | None = None  # the voice whose sample was started and may still be playing
         self.open = {voices.group_of(current)}
         i = voices.quote_index(pinned)
         self.q = i if i is not None else random.randrange(len(voices.QUOTES))
@@ -196,7 +199,7 @@ class VoiceModal(ModalScreen[dict]):
             yield Static("", id="quote")
             yield Static("", id="tree")
             yield Static("[b]j/k[/b] move  [b]l[/b] expand  [b]h[/b] collapse  [b]enter[/b] pick  "
-                         "[b]< >[/b] quote  [b]p[/b] pin  [b]esc[/b] back")
+                         "[b]< >[/b] quote  [b]p[/b] pin  [b]space[/b] sample  [b]esc[/b] back")
 
     def on_mount(self) -> None:
         self.draw()
@@ -212,7 +215,8 @@ class VoiceModal(ModalScreen[dict]):
                 line = f"{'▾' if g in self.open else '▸'} {voices.group_label(g)}  [dim]{len(dict(self.groups)[g])}[/dim]"
             else:
                 tail = "  [dim]✓ current[/dim]" if v == self.current else ("  [dim]default[/dim]" if v == self.default else "")
-                line = f"      {escape(voices.voice_label(v))}{tail}"
+                playing = "[b #ff8a4c]♪[/] " if v == self.sampling else "  "
+                line = f"    {playing}{escape(voices.voice_label(v)):<22}{voices.rating(self.info.get(v, {}))}{tail}"
             mark = "[#ff8a4c]▌[/]" if n == self.i else " "
             lines.append(f"{mark}[reverse]{line}[/reverse]" if n == self.i else f"{mark}{line}")
         self.query_one("#tree", Static).update("\n".join(lines))
@@ -238,12 +242,49 @@ class VoiceModal(ModalScreen[dict]):
             self.open.discard(g)
             self._reshape((g, None))
 
+    @work(exclusive=True, group="sample")
+    async def action_sample(self) -> None:
+        """Space: speak the quote in the highlighted voice; space again pauses and resumes it.
+        On another voice it starts that voice's sample. Nothing is picked."""
+        g, v = self.rows[self.i]
+        if v is None:
+            return
+        mpv = self.app.mpv
+        try:
+            if self.sampling == v and mpv.connected and not await mpv.get("idle-active"):
+                await mpv.command("cycle", "pause")
+                return
+            if mpv.connected:
+                await mpv.set("pause", False)  # a paused sample must not mute the next one
+            r = await self.app.http.post("/sample", json={"voice": v, "text": voices.QUOTES[self.q][0]}, timeout=30)
+            r.raise_for_status()
+        except (httpx.HTTPError, ValueError, MPVError):
+            self.app.notify("Couldn't play a sample (is Kokoro up?)", severity="warning")
+            return
+        self.sampling = v
+        self.draw()
+
+    async def _stop_sample(self) -> None:
+        if self.sampling is None:
+            return
+        try:
+            if self.app.mpv.connected:
+                await self.app.mpv.command("stop")
+            await self.app.http.post("/release")
+        except (httpx.HTTPError, MPVError):
+            pass
+        self.sampling = None
+
     def action_pick(self) -> None:
         g, v = self.rows[self.i]
         if v is None:  # a folder opens and closes
             self.action_collapse() if g in self.open else self.action_expand()
         else:
-            self.dismiss({"voice": v, "quote": self.pinned})
+            self.run_worker(self._finish(v), exit_on_error=False)
+
+    async def _finish(self, voice: str | None) -> None:
+        await self._stop_sample()
+        self.dismiss({"voice": voice, "quote": self.pinned})
 
     def action_quote(self, d: int) -> None:
         self.q = (self.q + d) % len(voices.QUOTES)
@@ -255,7 +296,7 @@ class VoiceModal(ModalScreen[dict]):
         self.draw()
 
     def action_close(self) -> None:
-        self.dismiss({"voice": None, "quote": self.pinned})
+        self.run_worker(self._finish(None), exit_on_error=False)
 
 
 class PermissionModal(ModalScreen[str]):

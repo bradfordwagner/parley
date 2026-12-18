@@ -62,3 +62,16 @@ def groups(voices: list[str]) -> list[tuple[str, list[str]]]:
 def quote_index(pinned: str) -> int | None:
     """Where a pinned quote sits in QUOTES; None for "" (random) or a quote that is no longer there."""
     return next((i for i, (text, _) in enumerate(QUOTES) if text == pinned), None)
+
+
+def rating(info: dict) -> str:
+    """Kokoro's own rating of a voice, as markup: its overall grade (green A, yellow B, plain below),
+    then target quality and training time. A voice Kokoro doesn't rate says so."""
+    grade = info.get("overall_grade")
+    if not grade:
+        return "[dim]unrated[/dim]"
+    color = {"A": "$success", "B": "$warning"}.get(grade[0], "")
+    shown = f"[b {color}]{grade:<2}[/]" if color else f"[b]{grade:<2}[/b]"
+    bits = [f"target {info['target_quality']}" if info.get("target_quality") else "",
+            f"trained {info['training_duration']}" if info.get("training_duration") else ""]
+    return f"{shown} [dim]{' · '.join(b for b in bits if b)}[/dim]"

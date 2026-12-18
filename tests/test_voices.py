@@ -53,5 +53,28 @@ async def test_unknown_voice_and_a_stopped_kokoro_are_refused(tmp_path):
 
 def test_kokoro_voice_list_may_be_objects_or_names():
     from parley.tts import parse_voices
-    assert parse_voices([{"id": "af_heart", "name": "af_heart", "overall_grade": "A"}, {"id": "am_adam"}, "bf_emma", {"name": "x"}, 3]) == \
-        ["af_heart", "am_adam", "bf_emma"]
+    got = parse_voices([{"id": "af_heart", "name": "af_heart", "overall_grade": "A", "target_quality": "A", "junk": 1},
+                        {"id": "am_adam"}, "bf_emma", {"name": "x"}, 3])
+    assert got == {"af_heart": {"overall_grade": "A", "target_quality": "A"}, "am_adam": {}, "bf_emma": {}}
+
+
+async def test_voice_list_carries_ratings_and_a_sample_speaks_in_the_asked_voice_without_picking_it(tmp_path):
+    tts = FakeTTS()
+    app, c = make(tmp_path, tts)
+    d = app.state.daemon
+    got = (await c.get("/voice")).json()
+    assert got["info"]["af_heart"]["overall_grade"] == "A" and got["info"]["bf_emma"] == {}
+    r = await c.post("/sample", json={"voice": "bm_george", "text": "My   precious."})
+    assert r.status_code == 200 and r.json()["text"] == "My precious."
+    assert tts.voices_used == ["bm_george"] and d.tts.voice == "af_heart"  # spoken in it, not picked
+    assert d.replays and d.replays[-1]["history_id"] == "announce" and d.held_until > 0
+    assert (await c.get(r.json()["audio_url"])).status_code == 200
+    assert (await c.post("/sample", json={"voice": "nope", "text": "x"})).status_code == 409
+    assert (await c.post("/sample", json={"voice": "af_heart", "text": "  "})).status_code == 422
+
+
+def test_rating_markup_shows_grade_quality_and_hours_or_says_unrated():
+    assert "A-" in voices.rating({"overall_grade": "A-", "target_quality": "A", "training_duration": "H hours"})
+    assert "target A" in voices.rating({"overall_grade": "A-", "target_quality": "A", "training_duration": "H hours"})
+    assert "trained H hours" in voices.rating({"overall_grade": "C", "training_duration": "H hours"})
+    assert "unrated" in voices.rating({})

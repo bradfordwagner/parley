@@ -375,6 +375,26 @@ async def test_voice_setting_is_a_tree_with_a_pinnable_quote_and_applies_at_once
         await pilot.press("l")  # expand British male
         await pilot.press("j")
         assert m.rows[m.i] == ("bm", "bm_george")
+        await pilot.press("space")  # sample: speaks the quote in this voice, picks nothing
+        quote_now = voices.QUOTES[m.q][0]
+        await wait_for(lambda: log.exists() and quote_now in log.read_text())
+        assert httpx.get(url).json()["voice"] == "af_heart" and m.sampling == "bm_george"
+        paused = {}
+        async def is_paused():
+            paused["v"] = await app.mpv.get("pause")
+            return paused["v"]
+        await pilot.press("space")  # again: pauses the sample
+        for _ in range(100):
+            if await is_paused():
+                break
+            await asyncio.sleep(0.05)
+        assert paused["v"] is True
+        await pilot.press("space")  # and again: resumes it
+        for _ in range(100):
+            if not await is_paused():
+                break
+            await asyncio.sleep(0.05)
+        assert paused["v"] is False
         await pilot.press("greater_than_sign", "p")  # step the quote, pin it
         pinned = voices.QUOTES[m.q][0]
         assert m.pinned == pinned
