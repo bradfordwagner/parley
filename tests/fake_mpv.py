@@ -100,6 +100,8 @@ async def handle(reader, writer):
                 data = props.get(cmd[1])
             elif name == "set_property":
                 await set_prop(cmd[1], cmd[2])
+            elif name == "cycle":
+                await set_prop(cmd[1], not props[cmd[1]])
             elif name == "observe_property":
                 observers[writer][cmd[2]] = cmd[1]
             elif name == "seek":

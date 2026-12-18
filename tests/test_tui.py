@@ -348,7 +348,7 @@ async def test_settings_panel_saves_to_the_parley_folder(stack):
         await pilot.press("comma")
         await wait_for(lambda: "SettingsModal" in type(app.screen).__name__)
         await pilot.press("l")  # playback speed up one step
-        for _ in range(7):
+        for _ in range(9):
             await pilot.press("j")  # to tool steps per turn
         await pilot.press("h")
         await pilot.press("escape")
@@ -356,6 +356,68 @@ async def test_settings_panel_saves_to_the_parley_folder(stack):
         saved = tui_settings.load(settings.home)
         assert saved["playback_speed"] == 1.25 and saved["tool_steps"] == 7
         await pilot.press("q")
+
+
+async def test_voice_setting_is_a_tree_with_a_pinnable_quote_and_applies_at_once(stack):
+    from parley import tui_settings, voices
+    settings, sock, log, _ = stack
+    url = f"http://127.0.0.1:{settings.port}/voice"
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.press("comma")
+        await wait_for(lambda: "SettingsModal" in type(app.screen).__name__)
+        await pilot.press("j", "enter")  # the voice row
+        await wait_for(lambda: "VoiceModal" in type(app.screen).__name__)
+        m = app.screen
+        assert ("af", "af_heart") in m.rows and ("bm", "bm_george") not in m.rows  # the current group is open
+        while m.rows[m.i] != ("bm", None):
+            await pilot.press("j")
+        await pilot.press("l")  # expand British male
+        await pilot.press("j")
+        assert m.rows[m.i] == ("bm", "bm_george")
+        await pilot.press("space")  # sample: speaks the quote in this voice, picks nothing
+        quote_now = voices.QUOTES[m.q][0]
+        await wait_for(lambda: log.exists() and quote_now in log.read_text())
+        assert httpx.get(url).json()["voice"] == "af_heart" and m.sampling == "bm_george"
+        paused = {}
+        async def is_paused():
+            paused["v"] = await app.mpv.get("pause")
+            return paused["v"]
+        await pilot.press("space")  # again: pauses the sample
+        for _ in range(100):
+            if await is_paused():
+                break
+            await asyncio.sleep(0.05)
+        assert paused["v"] is True
+        await pilot.press("space")  # and again: resumes it
+        for _ in range(100):
+            if not await is_paused():
+                break
+            await asyncio.sleep(0.05)
+        assert paused["v"] is False
+        await pilot.press("greater_than_sign", "p")  # step the quote, pin it
+        pinned = voices.QUOTES[m.q][0]
+        assert m.pinned == pinned
+        await pilot.press("enter")
+        await wait_for(lambda: "SettingsModal" in type(app.screen).__name__)
+        # applied right away: parleyd answers with it before the settings panel is even closed
+        await wait_for(lambda: httpx.get(url).json()["voice"] == "bm_george")
+        await pilot.press("escape")
+        await wait_for(lambda: app.on_history())
+        saved = tui_settings.load(settings.home)
+        assert saved["voice"] == "bm_george" and saved["voice_quote"] == pinned
+        await pilot.press("q")
+    # a new TUI applies the saved voice to parleyd even if parleyd forgot it, and opens on the pinned quote
+    httpx.put(url, json={"voice": "af_heart"})
+    app2 = ParleyTUI(settings, mpv=MPV(sock))
+    async with app2.run_test(size=(120, 40)) as pilot:
+        await wait_for(lambda: httpx.get(url).json()["voice"] == "bm_george")
+        await pilot.press("comma")
+        await wait_for(lambda: "SettingsModal" in type(app2.screen).__name__)
+        await pilot.press("j", "enter")
+        await wait_for(lambda: "VoiceModal" in type(app2.screen).__name__)
+        assert voices.QUOTES[app2.screen.q][0] == pinned and app2.screen.pinned == pinned
+        await pilot.press("escape", "escape", "q")
 
 
 def test_fuzzy_score_matches_like_fzf():

@@ -10,6 +10,8 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import voices
+
 SPEEDS = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
 
 
@@ -24,10 +26,13 @@ class Row:
     hi: float = 0
     step: float = 0
     help: str = ""
+    popup: bool = False          # Enter opens a picker (a text value; "" is the default)
 
 
 ROWS = [
     Row("playback_speed", "playback speed", "Voice and reading", 1.0, choices=tuple(SPEEDS), help="0.75× to 2× · now · also [ ]"),
+    Row("voice", "voice", "Voice and reading", "", popup=True, help="enter to pick · new clips"),
+    Row("voice_quote", "voice quote", "Voice and reading", "", popup=True, help="enter to choose · random by default"),
     Row("voice_speed", "voice speed", "Voice and reading", 1.0, lo=0.5, hi=2.0, step=0.05, help="how Kokoro speaks · new clips"),
     Row("read_aloud", "read replies aloud", "Voice and reading", "summary first", choices=("off", "summary only", "summary first")),
     Row("follow", "follow the spoken word", "Voice and reading", True, choices=(True, False), help="scroll with it · f resumes"),
@@ -48,6 +53,8 @@ def path(home: Path) -> Path:
 
 
 def _valid(row: Row, value) -> bool:
+    if row.popup:
+        return isinstance(value, str)
     if row.choices:
         return value in row.choices
     return isinstance(value, (int, float)) and not isinstance(value, bool) and row.lo <= value <= row.hi
@@ -81,6 +88,8 @@ def save(home: Path, values: dict) -> None:
 def step(key: str, value, direction: int):
     """The next value for a row (← / →)."""
     r = BY_KEY[key]
+    if r.popup:
+        return value
     if r.choices:
         i = r.choices.index(value) if value in r.choices else r.choices.index(r.default)
         return r.choices[max(0, min(len(r.choices) - 1, i + direction))]
@@ -92,6 +101,11 @@ def step(key: str, value, direction: int):
 def show(key: str, value) -> str:
     if key in ("playback_speed", "voice_speed"):
         return f"{float(value):g}×"
+    if key == "voice":
+        return voices.voice_label(value) if value else "default"
+    if key == "voice_quote":
+        i = voices.quote_index(value)
+        return "random" if i is None else voices.QUOTES[i][0][:24].rstrip(" ,.") + "…"
     if isinstance(value, bool):
         return "on" if value else "off"
     if key == "live_speed":

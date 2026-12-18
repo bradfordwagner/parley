@@ -74,6 +74,10 @@ class NewThreadBody(BaseModel):
     model: str = ""               # backend: local | gateway:<model>; empty: the default
 
 
+class VoiceBody(BaseModel):
+    voice: str                    # a Kokoro voice name, as GET /voice lists them
+
+
 class ModelBody(BaseModel):
     model: str                    # local | gateway:<model>
     window_hint: int | None = None
@@ -105,6 +109,11 @@ class SpeakBody(BaseModel):
     turn: int = 0
     parts: list[SpeakPart]
     voice_speed: float | None = None  # the TUI's voice-speed setting; None keeps PARLEY_VOICE_SPEED
+
+
+class SampleBody(BaseModel):
+    voice: str
+    text: str
 
 
 class AnnounceBody(BaseModel):
@@ -270,6 +279,11 @@ class Daemon:
         self.stopping = False
         self.muted_file = settings.data / "muted"  # survives restarts
         self.model_file = settings.data / "model"  # parley's model (local, or gateway:<name>); survives restarts
+        self.voice_file = settings.data / "voice"  # the Kokoro voice picked in the TUI; survives restarts
+        self.default_voice = self.tts.voice
+        picked = self.picked_voice()
+        if picked:
+            self.tts.voice = picked
         self.history = History(settings.data)
         self.history.prune(settings.history_days)
         # A line handed out when parleyd stopped never reported back: its job is still queued (it plays
@@ -313,6 +327,14 @@ class Daemon:
         except roots.RootError as exc:
             print(f"parleyd: ignoring granted folders: {exc}", flush=True)
             return []
+
+    def picked_voice(self) -> str:
+        """The voice picked in the TUI, or "" when none (PARLEY_VOICE speaks)."""
+        try:
+            v = self.voice_file.read_text().strip()
+        except OSError:
+            return ""
+        return v if re.fullmatch(r"[A-Za-z0-9_.+-]{1,64}", v) else ""
 
     @property
     def model_spec(self) -> str:
@@ -426,9 +448,10 @@ class Daemon:
     def _audio_path(self, job_id: str) -> Path:
         return self.audio_dir / f"{job_id}.mp3"
 
-    async def _synthesize(self, job_id: str, text: str, speed: float | None = None) -> Path | None:
+    async def _synthesize(self, job_id: str, text: str, speed: float | None = None, voice: str | None = None) -> Path | None:
         try:
-            speech = await self.tts.speak(text) if speed is None else await self.tts.speak(text, speed=speed)
+            kw = {k: v for k, v in (("speed", speed), ("voice", voice)) if v is not None}
+            speech = await self.tts.speak(text, **kw)
         except TTSError as exc:
             if not exc.skipped:  # log the failure once, not every line while Kokoro stays down
                 print(f"parleyd: kokoro unavailable, using say for {DOWN_NOTE} ({exc})", flush=True)
@@ -900,6 +923,35 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         return {"model": spec, "label": out["label"], "remote": out["remote"], "host": out["host"],
                 "missing": out.get("missing", False), "models": choices}
 
+    def _voice_out(info: dict) -> dict:
+        return {"voice": daemon.tts.voice, "default": daemon.default_voice, "voices": sorted(info), "info": info}
+
+    @app.get("/voice")
+    async def get_voice() -> dict:
+        """The voice that speaks, and the voices Kokoro offers with its ratings (empty when Kokoro is down)."""
+        try:
+            info = await daemon.tts.voices_info()
+        except TTSError:
+            info = {}
+        return _voice_out(info)
+
+    @app.put("/voice")
+    async def set_voice(body: VoiceBody) -> dict:
+        """Pick the voice for every clip made from now on (live lines, replays of full messages, threads).
+        Clips already played keep the voice they had."""
+        try:
+            info = await daemon.tts.voices_info()
+        except TTSError as exc:
+            raise HTTPException(409, f"Kokoro can't list its voices: {exc}") from exc
+        if body.voice not in info:
+            raise HTTPException(409, f"Kokoro has no voice {body.voice!r}")
+        daemon.tts.voice = body.voice
+        if body.voice == daemon.default_voice:  # back to PARLEY_VOICE: remember nothing, so a changed default follows
+            daemon.voice_file.unlink(missing_ok=True)
+        else:
+            daemon.voice_file.write_text(body.voice + "\n")
+        return _voice_out(info)
+
     @app.get("/gateway")
     async def gateway_check() -> dict:
         """Whether parleyd reaches the gateway through gateway-relay (`parley status`)."""
@@ -1073,13 +1125,13 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
 
     _CLIP_KEY = re.compile(r"^[A-Za-z0-9_.-]{1,160}$")
 
-    async def _clip(key: str, text: str, speed: float | None = None) -> Path | None:
+    async def _clip(key: str, text: str, speed: float | None = None, voice: str | None = None) -> Path | None:
         """A cached clip with timings (audio/<key>.mp3 + .json), made once."""
         path = daemon._audio_path(key)
         async with _synth_lock(key):
             if path.with_suffix(".json").exists():
                 return path
-            return await daemon._synthesize(key, text, speed)
+            return await daemon._synthesize(key, text, speed, voice)
 
     @app.get("/clips/{key}")
     async def clip_audio(key: str):
@@ -1119,6 +1171,8 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         if body.voice_speed is not None and math.isfinite(body.voice_speed):
             speed = round(min(2.0, max(0.5, body.voice_speed)), 2)
         vs = "" if speed is None else f"-v{speed:g}"  # a different voice speed is a different clip
+        if daemon.tts.voice != daemon.default_voice:
+            vs += f"-{daemon.tts.voice}"  # and so is a different voice
         plan = []
         for part in body.parts:
             if part.kind == "said":
@@ -1215,12 +1269,33 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         text = " ".join(body.text.split())[:300]
         if not text:
             raise HTTPException(422, "nothing to say")
-        key = "t-announce-" + hashlib.sha1(text.encode()).hexdigest()[:12]
+        # a different voice is a different clip (the same words are announced every time)
+        key = "t-announce-" + hashlib.sha1(f"{daemon.tts.voice}\n{text}".encode()).hexdigest()[:12]
         if await _clip(key, text) is None:
             raise HTTPException(503, "Kokoro is unavailable")
         daemon.hold()
         daemon.replay("announce", f"/clips/{key}", text)
         return {"audio_url": f"/clips/{key}", "timings_url": f"/clips/{key}/timings", "text": text}
+
+    @app.post("/sample")
+    async def sample(body: SampleBody) -> dict:
+        """Speak a line in one voice, ahead of live lines, without picking it (the voice popup's sample).
+        Holds the queue; the TUI releases it when the popup closes."""
+        text = " ".join(body.text.split())[:300]
+        if not text:
+            raise HTTPException(422, "nothing to say")
+        try:
+            info = await daemon.tts.voices_info()
+        except TTSError as exc:
+            raise HTTPException(503, f"Kokoro can't list its voices: {exc}") from exc
+        if body.voice not in info:
+            raise HTTPException(409, f"Kokoro has no voice {body.voice!r}")
+        key = "t-sample-" + hashlib.sha1(f"{body.voice}\n{text}".encode()).hexdigest()[:12]
+        if await _clip(key, text, voice=body.voice) is None:
+            raise HTTPException(503, "Kokoro is unavailable")
+        daemon.hold()
+        daemon.replay("announce", f"/clips/{key}", text)
+        return {"audio_url": f"/clips/{key}", "text": text}
 
     # --- replay control (the TUI) ---------------------------------------------------
 

@@ -15,13 +15,23 @@ class FakeTTS:
         self.up = up
         self.delay = delay
         self.calls: list[str] = []
+        self.voice = "af_heart"
+        self.voices_used: list[str] = []
+        self.voice_names = ["af_heart", "af_bella", "am_adam", "bf_emma", "bm_george"]
+
+    async def voices_info(self) -> dict:
+        if not self.up:
+            raise TTSError("connection refused")
+        return {n: ({"overall_grade": "A", "target_quality": "A", "training_duration": "H hours"} if n == "af_heart" else {})
+                for n in self.voice_names}
 
     @property
     def down(self) -> bool:
         return not self.up
 
-    async def speak(self, text: str, speed: float | None = None) -> Speech:
+    async def speak(self, text: str, speed: float | None = None, voice: str | None = None) -> Speech:
         self.calls.append(text)
+        self.voices_used.append(voice or self.voice)
         if self.delay:
             await asyncio.sleep(self.delay)
         if not self.up:

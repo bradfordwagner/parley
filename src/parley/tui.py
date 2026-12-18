@@ -25,6 +25,7 @@ from textual.widgets import Footer, Header, Input, Label, ListItem, ListView, St
 
 from . import tui_settings as ts
 from .config import Settings
+from . import voices as voices_mod
 from .mpv import MPV, MPVError, socket_path
 from .tui_doc import Block, escape, Doc, Reader, SummaryBar, current_word, pending_sections, prepare_sections, transcript_markup  # noqa: F401  (re-exported for tests)
 from .tui_thread import PickerModal, SettingsModal, WordInput, error_detail, model_options, ThreadScreen, ThreadsScreen, when
@@ -159,7 +160,29 @@ class ParleyTUI(App):
         self.notify(f"live lines and new threads now use {m['label']}" + (f" via {m['host']}" if m["remote"] else ""))
         self.refresh_history()
 
+    @work(group="voice")
+    async def apply_voice_later(self, name: str) -> None:
+        await self.apply_voice(name, quiet=True)  # the setting is the choice; parleyd may have been reset
+
+    async def apply_voice(self, name: str, quiet: bool = False) -> None:
+        """Make `name` the Kokoro voice ("" is parley's default, PARLEY_VOICE). parleyd keeps it too."""
+        try:
+            if not name:
+                r = await self.http.get("/voice", timeout=10)
+                r.raise_for_status()
+                name = r.json()["default"]
+            r = await self.http.put("/voice", json={"voice": name}, timeout=10)
+            r.raise_for_status()
+        except (httpx.HTTPError, ValueError) as exc:
+            if not quiet:
+                self.notify(f"Couldn't switch voices {error_detail(exc)}".strip(), severity="warning")
+            return
+        if not quiet:
+            self.notify(f"voice is now {voices_mod.voice_label(name)}: new clips use it, played ones keep theirs")
+
     async def on_mount(self) -> None:
+        if self.settings.get("voice"):
+            self.apply_voice_later(self.settings["voice"])
         self.load_model()
         self.refresh_history()
         self.set_interval(REFRESH_S, self.refresh_history)
@@ -425,6 +448,8 @@ class ParleyTUI(App):
         if values is not None:
             self.settings = {**self.settings, **values}
             ts.save(self.s.home, self.settings)
+            if not self.settings.get("voice"):
+                self.apply_voice_later("")  # `0` on the voice row, or the default picked: parleyd follows
             if self.reader.started:
                 await self._mpv("set_property", "speed", float(self.settings["playback_speed"]))
 

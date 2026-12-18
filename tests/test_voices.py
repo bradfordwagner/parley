@@ -1,0 +1,79 @@
+"""Voice picker: grouping, the quotes, and parleyd's /voice."""
+
+import httpx
+
+from conftest import FakeLLM, FakeTTS
+from parley import voices
+from parley.config import Settings
+from parley.daemon import create_app
+
+
+def test_groups_follow_kokoro_naming_and_keep_american_first():
+    g = voices.groups(["bf_emma", "am_adam", "af_heart", "af_bella", "zf_xiaobei", "weird"])
+    assert [k for k, _ in g] == ["af", "am", "bf", "zf", "other"]
+    assert dict(g)["af"] == ["af_bella", "af_heart"]
+    assert voices.group_label("bf") == "British English, female"
+    assert voices.group_label("other") == "Other voices"
+    assert voices.voice_label("af_heart") == "heart" and voices.voice_label("weird") == "weird"
+
+
+def test_quotes_include_gollums_pockets_and_the_litany_against_fear_and_attribute_every_line():
+    assert any("pocketses" in text for text, _ in voices.QUOTES)
+    assert any(text.startswith("I must not fear") for text, _ in voices.QUOTES)
+    assert not any("precious" in text.lower() for text, _ in voices.QUOTES)
+    assert len(voices.QUOTES) >= 5 and all(text and who for text, who in voices.QUOTES)
+
+
+def make(tmp_path, tts=None):
+    s = Settings(home=tmp_path / "parley", port=0, ttl=90, notify_ttl=600)
+    app = create_app(s, tts or FakeTTS(), FakeLLM())
+    return app, httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t")
+
+
+async def test_pick_a_voice_lists_sets_and_survives_a_restart(tmp_path):
+    app, c = make(tmp_path)
+    r = (await c.get("/voice")).json()
+    assert r["voice"] == "af_heart" and "bm_george" in r["voices"]
+    r = await c.put("/voice", json={"voice": "bm_george"})
+    assert r.status_code == 200 and app.state.daemon.tts.voice == "bm_george"
+    assert (tmp_path / "parley" / "data" / "voice").read_text().strip() == "bm_george"
+    app2, _ = make(tmp_path)  # restart
+    assert app2.state.daemon.tts.voice == "bm_george" and app2.state.daemon.default_voice == "af_heart"
+
+
+async def test_unknown_voice_and_a_stopped_kokoro_are_refused(tmp_path):
+    app, c = make(tmp_path)
+    assert (await c.put("/voice", json={"voice": "nope"})).status_code == 409
+    assert app.state.daemon.tts.voice == "af_heart" and not (tmp_path / "parley" / "data" / "voice").exists()
+    _, down = make(tmp_path / "x", FakeTTS(up=False))
+    assert (await down.get("/voice")).json()["voices"] == []
+    assert (await down.put("/voice", json={"voice": "af_bella"})).status_code == 409
+
+
+def test_kokoro_voice_list_may_be_objects_or_names():
+    from parley.tts import parse_voices
+    got = parse_voices([{"id": "af_heart", "name": "af_heart", "overall_grade": "A", "target_quality": "A", "junk": 1},
+                        {"id": "am_adam"}, "bf_emma", {"name": "x"}, 3])
+    assert got == {"af_heart": {"overall_grade": "A", "target_quality": "A"}, "am_adam": {}, "bf_emma": {}}
+
+
+async def test_voice_list_carries_ratings_and_a_sample_speaks_in_the_asked_voice_without_picking_it(tmp_path):
+    tts = FakeTTS()
+    app, c = make(tmp_path, tts)
+    d = app.state.daemon
+    got = (await c.get("/voice")).json()
+    assert got["info"]["af_heart"]["overall_grade"] == "A" and got["info"]["bf_emma"] == {}
+    r = await c.post("/sample", json={"voice": "bm_george", "text": "My   precious."})
+    assert r.status_code == 200 and r.json()["text"] == "My precious."
+    assert tts.voices_used == ["bm_george"] and d.tts.voice == "af_heart"  # spoken in it, not picked
+    assert d.replays and d.replays[-1]["history_id"] == "announce" and d.held_until > 0
+    assert (await c.get(r.json()["audio_url"])).status_code == 200
+    assert (await c.post("/sample", json={"voice": "nope", "text": "x"})).status_code == 409
+    assert (await c.post("/sample", json={"voice": "af_heart", "text": "  "})).status_code == 422
+
+
+def test_rating_markup_shows_grade_quality_and_hours_or_says_unrated():
+    assert "A-" in voices.rating({"overall_grade": "A-", "target_quality": "A", "training_duration": "H hours"})
+    assert "target A" in voices.rating({"overall_grade": "A-", "target_quality": "A", "training_duration": "H hours"})
+    assert "trained H hours" in voices.rating({"overall_grade": "C", "training_duration": "H hours"})
+    assert "unrated" in voices.rating({})
