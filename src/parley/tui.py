@@ -78,7 +78,6 @@ class ParleyTUI(App):
         Binding("T", "threads", "all threads"),
         Binding("comma", "settings", "settings"),
         Binding("ctrl+g", "pick_model", "model", priority=True),
-        Binding("v", "pick_voice", "voice"),
         Binding("escape", "stop", "stop"),
         Binding("q", "quit_tui", "quit"),
     ]
@@ -161,45 +160,29 @@ class ParleyTUI(App):
         self.notify(f"live lines and new threads now use {m['label']}" + (f" via {m['host']}" if m["remote"] else ""))
         self.refresh_history()
 
-    @work(exclusive=True, group="voice")
-    async def action_pick_voice(self) -> None:
-        """Pick the Kokoro voice: a group (language and gender) first, then a voice in it."""
+    @work(group="voice")
+    async def apply_voice_later(self, name: str) -> None:
+        await self.apply_voice(name, quiet=True)  # the setting is the choice; parleyd may have been reset
+
+    async def apply_voice(self, name: str, quiet: bool = False) -> None:
+        """Make `name` the Kokoro voice ("" is parley's default, PARLEY_VOICE). parleyd keeps it too."""
         try:
-            r = await self.http.get("/voice", timeout=10)
-            r.raise_for_status()
-            v = r.json()
-        except (httpx.HTTPError, ValueError):
-            self.notify("parleyd couldn't list its voices", severity="warning")
-            return
-        if not v["voices"]:
-            self.notify("Kokoro isn't answering, so there are no voices to list (parley status)", severity="warning")
-            return
-        text, who = voices_mod.quote()
-        note = f"[i]“{escape(text)}”[/i]  [dim]{escape(who)}[/dim]"
-        groups = voices_mod.groups(v["voices"])
-        mine = voices_mod.group_of(v["voice"])
-        while True:
-            options = [(g, f"{'✓ ' if g == mine else '  '}{voices_mod.group_label(g)}  [dim]{len(vs)}[/dim]") for g, vs in groups]
-            group = await self.push_screen_wait(PickerModal("voice: pick a language", options, note=note))
-            if group is None:
-                return
-            members = dict(groups)[group]
-            options = [(name, f"{'✓ ' if name == v['voice'] else '  '}{escape(voices_mod.voice_label(name))}"
-                              f"{'  [dim]default[/dim]' if name == v['default'] else ''}") for name in members]
-            name = await self.push_screen_wait(PickerModal(f"voice: {voices_mod.group_label(group)}", options, note=note))
-            if name is not None:  # esc goes back to the groups
-                break
-        if name == v["voice"]:
-            return
-        try:
+            if not name:
+                r = await self.http.get("/voice", timeout=10)
+                r.raise_for_status()
+                name = r.json()["default"]
             r = await self.http.put("/voice", json={"voice": name}, timeout=10)
             r.raise_for_status()
         except (httpx.HTTPError, ValueError) as exc:
-            self.notify(f"Couldn't switch voices {error_detail(exc)}".strip(), severity="warning")
+            if not quiet:
+                self.notify(f"Couldn't switch voices {error_detail(exc)}".strip(), severity="warning")
             return
-        self.notify(f"voice is now {voices_mod.voice_label(name)}: new clips use it, played ones keep theirs")
+        if not quiet:
+            self.notify(f"voice is now {voices_mod.voice_label(name)}: new clips use it, played ones keep theirs")
 
     async def on_mount(self) -> None:
+        if self.settings.get("voice"):
+            self.apply_voice_later(self.settings["voice"])
         self.load_model()
         self.refresh_history()
         self.set_interval(REFRESH_S, self.refresh_history)

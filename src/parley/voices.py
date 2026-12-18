@@ -57,3 +57,8 @@ def groups(voices: list[str]) -> list[tuple[str, list[str]]]:
         by.setdefault(group_of(v), []).append(v)
     order = {code: i for i, code in enumerate(LANGUAGES)}
     return sorted(by.items(), key=lambda kv: (kv[0] == "other", order.get(kv[0][0], 99), kv[0]))
+
+
+def quote_index(pinned: str) -> int | None:
+    """Where a pinned quote sits in QUOTES; None for "" (random) or a quote that is no longer there."""
+    return next((i for i, (text, _) in enumerate(QUOTES) if text == pinned), None)
