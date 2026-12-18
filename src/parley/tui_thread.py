@@ -441,9 +441,10 @@ class PickerModal(ModalScreen[str | None]):
     PickerModal #filter { border: none; height: 1; padding: 0 1; margin-bottom: 1; }
     """
 
-    def __init__(self, title: str, options: list[tuple[str, str]], search: bool = False):
+    def __init__(self, title: str, options: list[tuple[str, str]], search: bool = False, note: str = ""):
         super().__init__()
         self.title_text = title
+        self.note = note  # a line of flavour under the title (the voice picker's quote)
         self.options = options
         self.search = search
         # What the filter matches: the row's text without markup or its [dim] notes (price, host,
@@ -455,6 +456,8 @@ class PickerModal(ModalScreen[str | None]):
     def compose(self) -> ComposeResult:
         with Vertical():
             yield Static(f"[b]{escape(self.title_text)}[/b]")
+            if self.note:
+                yield Static(self.note)
             if self.search:
                 yield WordInput(placeholder="type to filter", id="filter")
             yield ListView(*self._items(self.options))

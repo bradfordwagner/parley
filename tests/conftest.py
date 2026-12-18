@@ -15,6 +15,13 @@ class FakeTTS:
         self.up = up
         self.delay = delay
         self.calls: list[str] = []
+        self.voice = "af_heart"
+        self.voice_names = ["af_heart", "af_bella", "am_adam", "bf_emma", "bm_george"]
+
+    async def voices(self) -> list[str]:
+        if not self.up:
+            raise TTSError("connection refused")
+        return list(self.voice_names)
 
     @property
     def down(self) -> bool:

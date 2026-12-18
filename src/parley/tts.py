@@ -60,6 +60,16 @@ class Kokoro:
         except httpx.HTTPError:
             return False
 
+    async def voices(self) -> list[str]:
+        """The voices Kokoro has (`GET /v1/audio/voices`); raises TTSError if it can't say."""
+        try:
+            r = await self._client.get(f"{self.url}/v1/audio/voices", timeout=3)
+            r.raise_for_status()
+            names = r.json()["voices"]
+            return sorted(v for v in names if isinstance(v, str))
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            raise TTSError(f"{type(exc).__name__}: {exc}") from exc
+
     def _with_lead_in(self, text: str) -> str:
         text = " ".join(_PAUSE_TAG.sub(" ", text).split())  # only parley adds pauses
         return f"[pause:{self.lead_in:.2f}s]{text}" if self.lead_in > 0 else text

@@ -358,6 +358,29 @@ async def test_settings_panel_saves_to_the_parley_folder(stack):
         await pilot.press("q")
 
 
+async def test_voice_picker_drills_from_a_language_to_a_voice_and_esc_goes_back(stack):
+    settings, sock, log, _ = stack
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.press("v")
+        await wait_for(lambda: "PickerModal" in type(app.screen).__name__)
+        assert "language" in app.screen.title_text and app.screen.note  # the hobbit quote
+        groups = [name for name, _ in app.screen.options]
+        assert groups[0] == "af" and "bm" in groups
+        await pilot.press("down", "down", "down", "down")  # af, am, bf, bm
+        await pilot.press("enter")
+        await wait_for(lambda: "British English, male" in getattr(app.screen, "title_text", ""))
+        await pilot.press("escape")  # back to the groups, nothing changed
+        await wait_for(lambda: "language" in getattr(app.screen, "title_text", ""))
+        await pilot.press("down", "down", "down", "down", "enter")
+        await wait_for(lambda: "British English, male" in app.screen.title_text)
+        await pilot.press("enter")
+        await wait_for(lambda: app.on_history())
+        got = httpx.get(f"http://127.0.0.1:{settings.port}/voice").json()
+        assert got["voice"] == "bm_george"
+        await pilot.press("q")
+
+
 def test_fuzzy_score_matches_like_fzf():
     from parley.tui_thread import fuzzy_score
     assert fuzzy_score("", "anything") == 0

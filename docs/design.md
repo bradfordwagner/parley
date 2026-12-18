@@ -166,6 +166,8 @@ Only two writes fall outside it, because other tools fix the location: the hook 
 - Clips live in `~/.parley/data/audio/<id>.mp3` with `<id>.json` (sentence and timings). A clip is kept only when it played (`ok`); clips for lines that expire, fail or fall back to `say` are deleted at once. Played clips are pruned with history (`PARLEY_HISTORY_DAYS`).
 - Fallback: when Kokoro is unreachable, slow (15 s) or returns junk, the item goes out with no `audio_url` and the player uses macOS `say` (the system voice). parleyd then skips Kokoro for 15 s before trying again, so a stopped Kokoro costs one failed call, not one per line. `GET /health` reports `"tts": "up" | "down"` by asking Kokoro's own `/health` at that moment (0.5 s timeout).
 
+**Picking a voice.** `v` on the history screen opens the voice picker. It drills down: first a group (language and gender, as Kokoro names them: `af_heart` is American English, female, "heart"), then a voice in it; `Esc` in the second list goes back to the first, `Esc` in the first closes. Each list carries a line from *The Hobbit* or *The Lord of the Rings* (one at random from `voices.QUOTES`, and yes, one is about a precious). parleyd lists what Kokoro has (`GET /voice`, from Kokoro's `/v1/audio/voices`, so there is no voice list to maintain) and `PUT /voice` sets it for every clip made from then on: live lines, full-message reads, threads. It refuses a voice Kokoro doesn't list (409). The choice is kept in `~/.parley/data/voice` and beats `PARLEY_VOICE`. Clips already played keep their voice; a section or reply clip made with a non-default voice carries the voice in its cache key, so a new voice never replays an old clip.
+
 **Player protocol**
 
 | Endpoint | Caller | Behaviour |
@@ -237,7 +239,7 @@ The queue is a folder of files, not Redis: plenty for one machine and it survive
 - **Left pane:** played messages, newest first: time, repo, one-line summary. The list refreshes every 3 s, so new lines appear as they play.
 - **Right pane (the parley pane):** the spoken line (`said`) above the full message, split into sections by the same rule as a thread reply and marked with the same gutter (see "Deep-dive threads"). The current word is highlighted as it plays and the pane follows it; click a word to seek there. History and threads share this widget.
 - **Bottom bar:** play/pause, position, speed.
-- **Keys:** `Tab` moves focus between the list and the parley pane. List: `j`/`k` move, `Enter` replay the spoken line, `a` read the full message, `r` cycle the repo filter, `/` search, `t` thread, `T` all threads, `q` quit. Pane: `j`/`k` or `↓`/`↑` section, `h`/`←` fold to summary, `l`/`→` unfold, `s` speak a section's summary, `S` summarize every section now, `Enter` read the section, `a` read all, `f` follow, `zz` centre. Anywhere: `Space` pause, `<`/`>` seek 5 s, `[`/`]` speed (0.75× to 2×, remembered), `,` settings, `Esc` stop, `Z` maximize the focused pane (list or parley pane) within the screen and again to restore (`Tab` swaps which pane is maximized).
+- **Keys:** `Tab` moves focus between the list and the parley pane. List: `j`/`k` move, `Enter` replay the spoken line, `a` read the full message, `r` cycle the repo filter, `/` search, `t` thread, `T` all threads, `v` voice (see "Picking a voice"), `q` quit. Pane: `j`/`k` or `↓`/`↑` section, `h`/`←` fold to summary, `l`/`→` unfold, `s` speak a section's summary, `S` summarize every section now, `Enter` read the section, `a` read all, `f` follow, `zz` centre. Anywhere: `Space` pause, `<`/`>` seek 5 s, `[`/`]` speed (0.75× to 2×, remembered), `,` settings, `Esc` stop, `Z` maximize the focused pane (list or parley pane) within the screen and again to restore (`Tab` swaps which pane is maximized).
 
 **Playback:** the player loop owns the single `mpv` instance and is the only thing that calls `loadfile`. To replay, the TUI calls `POST /hold` (the live queue pauses once the current line ends), then `POST /replay/{id}` (`?full=true` for the full message); `/next` hands the player a `kind: "replay"` item ahead of everything, and the player loads it. The TUI sends seek, pause and speed straight to the IPC socket and follows mpv's `time-pos` to highlight the current word. When the clip ends, or on `Esc`, the TUI calls `POST /release` and live lines resume. A hold lapses after 30 s unless the TUI renews it (every 10 s), so a crashed TUI can't silence parley. Live lines and replays never overlap.
 
@@ -474,7 +476,7 @@ Hooks live in user-level settings so every repo gets them; everything else is co
 | `PARLEY_SUMMARY_TIMEOUT` | `4` | Seconds before falling back to plain trim |
 | `PARLEY_KOKORO_PORT` | `8890` | Port parley's own Kokoro listens on; the launchd agent, forwarder and `PARLEY_TTS_URL` all follow it |
 | `PARLEY_TTS_URL` | `http://forwarder:${PARLEY_KOKORO_PORT}` in Compose (`http://127.0.0.1:${PARLEY_KOKORO_PORT}` when parleyd runs outside a container, as with `scripts/dev.sh run`) | parley's own Kokoro-FastAPI |
-| `PARLEY_VOICE` | `af_heart` | Kokoro voice; fixed so every session sounds the same |
+| `PARLEY_VOICE` | `af_heart` | Kokoro voice until you pick another with `v` in the TUI (kept in `~/.parley/data/voice`); one voice for every session |
 | `PARLEY_VOICE_SPEED` | `1.0` | Kokoro speaking speed |
 | `PARLEY_LEAD_IN` | `0.35` | Seconds of silence Kokoro puts before the first word (a `[pause:…s]` tag; its word timings include it). Kokoro otherwise starts at the first sample and the opening `<repo>:` comes out swallowed. Pause tags in the text itself are removed |
 | `PARLEY_AUDIO_WAIT` | `0.5` | Seconds the player's mpv waits after opening the audio device (`--audio-wait-open`, with `--audio-stream-silence`), so devices that wake slowly, such as USB DACs, don't cut off the first word |
@@ -514,6 +516,7 @@ parley/
     tui_doc.py               # the parley pane (blocks, gutter, vim keys) and the reader that follows speech
     tui_thread.py            # thread screen, all-threads screen, permission/settings/context/conclusion panels
     tui_settings.py          # ~/.parley/settings.json
+    voices.py                # Kokoro voice names, picker groups, picker quotes
     player.py                # parley player: /next loop, one long-lived mpv, say fallback
     mpv.py                   # asyncio client for mpv's JSON IPC (player and TUI)
     cli.py                   # the parley command: models|bench, start|stop|restart|status|mute|unmute|say|flush, tui, roots

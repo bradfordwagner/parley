@@ -74,6 +74,10 @@ class NewThreadBody(BaseModel):
     model: str = ""               # backend: local | gateway:<model>; empty: the default
 
 
+class VoiceBody(BaseModel):
+    voice: str                    # a Kokoro voice name, as GET /voice lists them
+
+
 class ModelBody(BaseModel):
     model: str                    # local | gateway:<model>
     window_hint: int | None = None
@@ -270,6 +274,11 @@ class Daemon:
         self.stopping = False
         self.muted_file = settings.data / "muted"  # survives restarts
         self.model_file = settings.data / "model"  # parley's model (local, or gateway:<name>); survives restarts
+        self.voice_file = settings.data / "voice"  # the Kokoro voice picked in the TUI; survives restarts
+        self.default_voice = self.tts.voice
+        picked = self.picked_voice()
+        if picked:
+            self.tts.voice = picked
         self.history = History(settings.data)
         self.history.prune(settings.history_days)
         # A line handed out when parleyd stopped never reported back: its job is still queued (it plays
@@ -313,6 +322,14 @@ class Daemon:
         except roots.RootError as exc:
             print(f"parleyd: ignoring granted folders: {exc}", flush=True)
             return []
+
+    def picked_voice(self) -> str:
+        """The voice picked with `v` in the TUI, or "" when none (PARLEY_VOICE speaks)."""
+        try:
+            v = self.voice_file.read_text().strip()
+        except OSError:
+            return ""
+        return v if re.fullmatch(r"[A-Za-z0-9_.+-]{1,64}", v) else ""
 
     @property
     def model_spec(self) -> str:
@@ -900,6 +917,29 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         return {"model": spec, "label": out["label"], "remote": out["remote"], "host": out["host"],
                 "missing": out.get("missing", False), "models": choices}
 
+    @app.get("/voice")
+    async def get_voice() -> dict:
+        """The voice that speaks, and the voices Kokoro offers (empty when Kokoro is down)."""
+        try:
+            voices = await daemon.tts.voices()
+        except TTSError:
+            voices = []
+        return {"voice": daemon.tts.voice, "default": daemon.default_voice, "voices": voices}
+
+    @app.put("/voice")
+    async def set_voice(body: VoiceBody) -> dict:
+        """Pick the voice for every clip made from now on (live lines, replays of full messages, threads).
+        Clips already played keep the voice they had."""
+        try:
+            voices = await daemon.tts.voices()
+        except TTSError as exc:
+            raise HTTPException(409, f"Kokoro can't list its voices: {exc}") from exc
+        if body.voice not in voices:
+            raise HTTPException(409, f"Kokoro has no voice {body.voice!r}")
+        daemon.tts.voice = body.voice
+        daemon.voice_file.write_text(body.voice + "\n")
+        return {"voice": body.voice, "default": daemon.default_voice, "voices": voices}
+
     @app.get("/gateway")
     async def gateway_check() -> dict:
         """Whether parleyd reaches the gateway through gateway-relay (`parley status`)."""
@@ -1119,6 +1159,8 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         if body.voice_speed is not None and math.isfinite(body.voice_speed):
             speed = round(min(2.0, max(0.5, body.voice_speed)), 2)
         vs = "" if speed is None else f"-v{speed:g}"  # a different voice speed is a different clip
+        if daemon.tts.voice != daemon.default_voice:
+            vs += f"-{daemon.tts.voice}"  # and so is a different voice
         plan = []
         for part in body.parts:
             if part.kind == "said":
