@@ -2,6 +2,7 @@
 # Tests for host/parley-hook (M2: the hook only builds a job and POSTs it).
 # Usage: tests/hook_test.sh
 set -u
+unset CLAUDE_PROJECT_DIR  # set when the tests run from inside a Claude Code session
 here="$(cd "$(dirname "$0")/.." && pwd)"
 hook="$here/host/parley-hook"
 tmp="$(mktemp -d)"
@@ -38,6 +39,13 @@ done
 
 out="$(jq -n '{cwd:"/nonexistent/web"}' | job stop | jq -r .repo)"
 check "non-git cwd uses folder name" "web" "$out"
+
+# A session started in a folder of repos keeps that folder's name after a `cd` into one.
+ws="$tmp/ws"; mkdir -p "$ws/alpha"; git -C "$ws/alpha" init -q; git -C "$ws/alpha" remote add origin git@github.com:me/alpha.git
+out="$(jq -n --arg c "$ws/alpha" '{cwd:$c}' | CLAUDE_PROJECT_DIR="$ws" job stop | jq -c '{repo,cwd}')"
+check "name from CLAUDE_PROJECT_DIR, cwd kept" '{"repo":"ws","cwd":"'"$ws/alpha"'"}' "$out"
+out="$(jq -n --arg c "$ws" '{cwd:$c}' | CLAUDE_PROJECT_DIR="$ws/alpha" job stop | jq -r .repo)"
+check "started in a sub-repo keeps its name" "alpha" "$out"
 
 out="$(printf 'not json' | job stop)"
 check "garbage stdin sends nothing" "" "$out"

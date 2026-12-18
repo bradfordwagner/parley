@@ -71,6 +71,7 @@ def test_three_sessions_spoken_in_turn(tmp_path, kokoro_up):
         "PARLEY_BIN": str(Path(sys.executable).parent / "parley"),
         "FAKE_MPV_LOG": str(log),
     }
+    env.pop("CLAUDE_PROJECT_DIR", None)  # set inside a Claude Code session; would name every job after the checkout
 
     player = subprocess.Popen([str(ROOT / "host/parley-player")], env=env)
     try:
