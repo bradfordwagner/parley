@@ -329,7 +329,7 @@ class Daemon:
             return []
 
     def picked_voice(self) -> str:
-        """The voice picked with `v` in the TUI, or "" when none (PARLEY_VOICE speaks)."""
+        """The voice picked in the TUI, or "" when none (PARLEY_VOICE speaks)."""
         try:
             v = self.voice_file.read_text().strip()
         except OSError:
@@ -946,7 +946,10 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         if body.voice not in info:
             raise HTTPException(409, f"Kokoro has no voice {body.voice!r}")
         daemon.tts.voice = body.voice
-        daemon.voice_file.write_text(body.voice + "\n")
+        if body.voice == daemon.default_voice:  # back to PARLEY_VOICE: remember nothing, so a changed default follows
+            daemon.voice_file.unlink(missing_ok=True)
+        else:
+            daemon.voice_file.write_text(body.voice + "\n")
         return _voice_out(info)
 
     @app.get("/gateway")
@@ -1266,7 +1269,8 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         text = " ".join(body.text.split())[:300]
         if not text:
             raise HTTPException(422, "nothing to say")
-        key = "t-announce-" + hashlib.sha1(text.encode()).hexdigest()[:12]
+        # a different voice is a different clip (the same words are announced every time)
+        key = "t-announce-" + hashlib.sha1(f"{daemon.tts.voice}\n{text}".encode()).hexdigest()[:12]
         if await _clip(key, text) is None:
             raise HTTPException(503, "Kokoro is unavailable")
         daemon.hold()

@@ -256,20 +256,20 @@ class VoiceModal(ModalScreen[dict]):
                 return
             if mpv.connected:
                 await mpv.set("pause", False)  # a paused sample must not mute the next one
+            self.sampling = v  # before the request: closing the popup meanwhile must still stop and release
+            self.draw()
             r = await self.app.http.post("/sample", json={"voice": v, "text": voices.QUOTES[self.q][0]}, timeout=30)
             r.raise_for_status()
         except (httpx.HTTPError, ValueError, MPVError):
             self.app.notify("Couldn't play a sample (is Kokoro up?)", severity="warning")
             return
-        self.sampling = v
-        self.draw()
 
     async def _stop_sample(self) -> None:
         if self.sampling is None:
             return
         try:
-            if self.app.mpv.connected:
-                await self.app.mpv.command("stop")
+            if self.app.mpv.connected and not await self.app.mpv.get("idle-active"):
+                await self.app.mpv.command("stop")  # only while something plays: a live line must not be cut
             await self.app.http.post("/release")
         except (httpx.HTTPError, MPVError):
             pass
@@ -283,6 +283,9 @@ class VoiceModal(ModalScreen[dict]):
             self.run_worker(self._finish(v), exit_on_error=False)
 
     async def _finish(self, voice: str | None) -> None:
+        pending = [w for w in self.workers if w.group == "sample"]
+        if pending:
+            await self.workers.wait_for_complete(pending)  # a sample still being made would queue after the popup closed
         await self._stop_sample()
         self.dismiss({"voice": voice, "quote": self.pinned})
 
@@ -617,10 +620,9 @@ class PickerModal(ModalScreen[str | None]):
     PickerModal #filter { border: none; height: 1; padding: 0 1; margin-bottom: 1; }
     """
 
-    def __init__(self, title: str, options: list[tuple[str, str]], search: bool = False, note: str = ""):
+    def __init__(self, title: str, options: list[tuple[str, str]], search: bool = False):
         super().__init__()
         self.title_text = title
-        self.note = note  # a line of flavour under the title (the voice picker's quote)
         self.options = options
         self.search = search
         # What the filter matches: the row's text without markup or its [dim] notes (price, host,
@@ -632,8 +634,6 @@ class PickerModal(ModalScreen[str | None]):
     def compose(self) -> ComposeResult:
         with Vertical():
             yield Static(f"[b]{escape(self.title_text)}[/b]")
-            if self.note:
-                yield Static(self.note)
             if self.search:
                 yield WordInput(placeholder="type to filter", id="filter")
             yield ListView(*self._items(self.options))

@@ -1,7 +1,5 @@
 """Voice picker: grouping, the quotes, and parleyd's /voice."""
 
-import random
-
 import httpx
 
 from conftest import FakeLLM, FakeTTS
@@ -22,7 +20,6 @@ def test_groups_follow_kokoro_naming_and_keep_american_first():
 def test_quotes_include_the_precious_one_and_attribute_every_line():
     assert any("precious" in text.lower() for text, _ in voices.QUOTES)
     assert len(voices.QUOTES) >= 5 and all(text and who for text, who in voices.QUOTES)
-    assert voices.quote(random.Random(1)) in voices.QUOTES
 
 
 def make(tmp_path, tts=None):

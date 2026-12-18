@@ -448,6 +448,8 @@ class ParleyTUI(App):
         if values is not None:
             self.settings = {**self.settings, **values}
             ts.save(self.s.home, self.settings)
+            if not self.settings.get("voice"):
+                self.apply_voice_later("")  # `0` on the voice row, or the default picked: parleyd follows
             if self.reader.started:
                 await self._mpv("set_property", "speed", float(self.settings["playback_speed"]))
 

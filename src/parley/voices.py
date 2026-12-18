@@ -6,7 +6,6 @@ Kokoro names a voice `<language><gender>_<name>`: `af_heart` is American English
 
 from __future__ import annotations
 
-import random
 
 LANGUAGES = {
     "a": "American English", "b": "British English", "e": "Spanish", "f": "French", "h": "Hindi",
@@ -26,11 +25,6 @@ QUOTES = [
     ("There is some good in this world, Mr. Frodo, and it's worth fighting for.", "Sam"),
     ("I'm going on an adventure!", "Bilbo"),
 ]
-
-
-def quote(rng: random.Random | None = None) -> tuple[str, str]:
-    """A (text, speaker) pair for the picker header."""
-    return (rng or random).choice(QUOTES)
 
 
 def group_of(voice: str) -> str:
