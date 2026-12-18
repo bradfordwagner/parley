@@ -49,3 +49,9 @@ async def test_unknown_voice_and_a_stopped_kokoro_are_refused(tmp_path):
     _, down = make(tmp_path / "x", FakeTTS(up=False))
     assert (await down.get("/voice")).json()["voices"] == []
     assert (await down.put("/voice", json={"voice": "af_bella"})).status_code == 409
+
+
+def test_kokoro_voice_list_may_be_objects_or_names():
+    from parley.tts import parse_voices
+    assert parse_voices([{"id": "af_heart", "name": "af_heart", "overall_grade": "A"}, {"id": "am_adam"}, "bf_emma", {"name": "x"}, 3]) == \
+        ["af_heart", "am_adam", "bf_emma"]

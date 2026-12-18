@@ -65,8 +65,7 @@ class Kokoro:
         try:
             r = await self._client.get(f"{self.url}/v1/audio/voices", timeout=3)
             r.raise_for_status()
-            names = r.json()["voices"]
-            return sorted(v for v in names if isinstance(v, str))
+            return parse_voices(r.json()["voices"])
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
             raise TTSError(f"{type(exc).__name__}: {exc}") from exc
 
@@ -105,6 +104,14 @@ class Kokoro:
         self._down_until = 0.0
         timings = parse_timings(data.get("timestamps") if isinstance(data, dict) else None)
         return Speech(audio=audio, timings=timings or estimate_timings(text, len(audio)))
+
+
+def parse_voices(raw: object) -> list[str]:
+    """Voice names from Kokoro-FastAPI's list: objects with an `id` (this release), or plain names."""
+    if not isinstance(raw, list):
+        raise ValueError("voices is not a list")
+    names = {v if isinstance(v, str) else v.get("id") for v in raw if isinstance(v, (str, dict))}
+    return sorted(n for n in names if isinstance(n, str) and n)
 
 
 def parse_timings(raw: object) -> list[dict]:
