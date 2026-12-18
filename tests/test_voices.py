@@ -17,8 +17,10 @@ def test_groups_follow_kokoro_naming_and_keep_american_first():
     assert voices.voice_label("af_heart") == "heart" and voices.voice_label("weird") == "weird"
 
 
-def test_quotes_include_the_precious_one_and_attribute_every_line():
-    assert any("precious" in text.lower() for text, _ in voices.QUOTES)
+def test_quotes_include_gollums_pockets_and_the_litany_against_fear_and_attribute_every_line():
+    assert any("pocketses" in text for text, _ in voices.QUOTES)
+    assert any(text.startswith("I must not fear") for text, _ in voices.QUOTES)
+    assert not any("precious" in text.lower() for text, _ in voices.QUOTES)
     assert len(voices.QUOTES) >= 5 and all(text and who for text, who in voices.QUOTES)
 
 

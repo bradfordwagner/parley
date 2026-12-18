@@ -13,17 +13,23 @@ LANGUAGES = {
 }
 GENDERS = {"f": "female", "m": "male"}
 
-# Said when the voice picker opens; one at random.
+# Shown in the voice popup: The Hobbit, The Lord of the Rings, Dune.
 QUOTES = [
     ("All we have to decide is what to do with the time that is given us.", "Gandalf"),
     ("Not all those who wander are lost.", "Bilbo's riddle, on Strider"),
     ("It's a dangerous business, Frodo, going out your door.", "Bilbo"),
     ("I will not say: do not weep; for not all tears are an evil.", "Gandalf"),
     ("Even the smallest person can change the course of the future.", "Galadriel"),
-    ("My precious.", "Gollum"),
+    ("What has it gots in its pocketses?", "Gollum, Riddles in the Dark"),
+    ("Bless us and splash us!", "Gollum, Riddles in the Dark"),
     ("One does not simply walk into Mordor.", "Boromir"),
     ("There is some good in this world, Mr. Frodo, and it's worth fighting for.", "Sam"),
     ("I'm going on an adventure!", "Bilbo"),
+    ("I must not fear. Fear is the mind-killer. Fear is the little-death that brings total obliteration.", "Litany against fear, Dune"),
+    ("A beginning is a very delicate time.", "Princess Irulan, Dune"),
+    ("He who controls the spice controls the universe.", "Baron Harkonnen, Dune"),
+    ("The mystery of life isn't a problem to solve, but a reality to experience.", "Dune"),
+    ("The spice must flow.", "Dune"),
 ]
 
 
