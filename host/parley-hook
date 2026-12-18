@@ -8,6 +8,9 @@
 # always exits 0: if parleyd is down, the line is simply lost.
 #
 # Env:
+#   CLAUDE_PROJECT_DIR  set by Claude Code: the folder the session started in.
+#                       The name comes from here, since the payload's cwd follows
+#                       every `cd` and would name a sub-repo instead.
 #   PARLEY_PORT         parleyd port (default 7777)
 #   PARLEY_HOOK_PRINT   if set, print the job JSON instead of POSTing it (tests)
 
@@ -21,9 +24,11 @@ input="$(cat)"
 
 cwd="$(jq -r '.cwd // empty' <<<"$input" 2>/dev/null)"
 
-# Repo name: the origin remote's name (git@host:me/api.git and https://host/me/api
-# both give "api"), else the git root's folder name, else cwd's folder name.
-root="$(git -C "${cwd:-.}" rev-parse --show-toplevel 2>/dev/null)" || root="$cwd"
+# Repo name, from the session's start folder (cwd if Claude Code didn't say): the
+# origin remote's name (git@host:me/api.git and https://host/me/api both give
+# "api"), else the git root's folder name, else that folder's own name.
+name_dir="${CLAUDE_PROJECT_DIR:-$cwd}"
+root="$(git -C "${name_dir:-.}" rev-parse --show-toplevel 2>/dev/null)" || root="$name_dir"
 repo="$(git -C "${root:-.}" remote get-url origin 2>/dev/null)"
 repo="${repo%/}"; repo="${repo%.git}"; repo="${repo##*[/:]}"
 [ -z "$repo" ] && repo="$(basename "${root:-unknown}")"
