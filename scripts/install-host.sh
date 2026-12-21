@@ -12,6 +12,7 @@
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
+export UV_MANAGED_PYTHON=1  # venvs survive Homebrew removing a Python (see scripts/dev.sh)
 parley_home="${PARLEY_HOME:-$HOME/.parley}"
 agents=(daemon kokoro mlx-summary mlx-thread player)
 launch_agents="$HOME/Library/LaunchAgents"
@@ -91,11 +92,13 @@ if [ -n "${PARLEY_BASTION:-}" ]; then
 fi
 
 say "Kokoro voice"
-if [ -x "$parley_home/kokoro/.venv/bin/python" ]; then echo "already installed"; else "$repo/scripts/dev.sh" kokoro-install; fi
+if "$parley_home/kokoro/.venv/bin/python" -c "" 2>/dev/null; then echo "already installed"; else "$repo/scripts/dev.sh" kokoro-install; fi
 
 say "Summary model"
 cd "$repo" && uv sync -q
-if [ ! -x "$parley_home/mlx/bin/mlx_lm.server" ]; then
+# Check that the venv's Python runs, not just that the script exists: a venv whose
+# interpreter was removed still has an executable mlx_lm.server.
+if ! "$parley_home/mlx/bin/python" -c "" 2>/dev/null || [ ! -x "$parley_home/mlx/bin/mlx_lm.server" ]; then
   # Only the runtime here; the model is chosen and downloaded below.
   "$repo/scripts/dev.sh" mlx-install --runtime-only
 fi

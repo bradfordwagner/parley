@@ -30,6 +30,15 @@ if [ -f "$(dirname "$0")/parley-ca" ]; then
   parley_ca_env "$parley_home"
 fi
 
+# A venv links to its interpreter. When that Python is removed (e.g. `brew cleanup`
+# deleted an old Homebrew Python) the venv is dead; say so instead of "not installed".
+need_python() { # <venv python> <dev.sh install command>
+  if [ -L "$1" ] && [ ! -e "$1" ]; then
+    echo "parley-service: $1 points at $(readlink "$1"), which no longer exists; rebuild with: rm -rf $(dirname "$(dirname "$1")") && scripts/dev.sh $2" >&2
+    exit 1
+  fi
+}
+
 case "${1:-}" in
   kokoro)
     dir="$parley_home/kokoro"
@@ -41,6 +50,7 @@ case "${1:-}" in
       rocm) torch_device=cuda ;;  # PyTorch names ROCm GPUs "cuda"
       *) echo "parley-service: PARLEY_KOKORO_DEVICE must be mps, cpu, cuda or rocm (got: $device)" >&2; exit 2 ;;
     esac
+    need_python "$dir/.venv/bin/python" kokoro-install
     [ -x "$dir/.venv/bin/python" ] || { echo "parley-service: Kokoro is not installed (scripts/dev.sh kokoro-install)" >&2; exit 1; }
     gpu=true; [ "$device" = cpu ] && gpu=false
     cd "$dir"
@@ -53,6 +63,7 @@ case "${1:-}" in
     server="$parley_home/mlx/bin/mlx_lm.server"
     model="${PARLEY_MODEL:-mlx-community/Qwen3.5-4B-MLX-4bit}"
     port="${PARLEY_SUMMARY_PORT:-8891}"
+    need_python "$parley_home/mlx/bin/python" mlx-install
     [ -x "$server" ] || { echo "parley-service: MLX is not installed (scripts/dev.sh mlx-install)" >&2; exit 1; }
     echo "parley-service: summary model $model on 127.0.0.1:$port"
     # Offline: models were downloaded at install; the server never contacts Hugging Face.
@@ -63,6 +74,7 @@ case "${1:-}" in
     server="$parley_home/mlx/bin/mlx_lm.server"
     model="${PARLEY_THREAD_MODEL:-off}"
     port="${PARLEY_THREAD_PORT:-8892}"
+    need_python "$parley_home/mlx/bin/python" mlx-install
     [ -x "$server" ] || { echo "parley-service: MLX is not installed (scripts/dev.sh mlx-install)" >&2; exit 1; }
     [ "$model" != "off" ] || { echo "parley-service: PARLEY_THREAD_MODEL is off; threads are disabled" >&2; exit 1; }
     echo "parley-service: thread model $model on 127.0.0.1:$port"
