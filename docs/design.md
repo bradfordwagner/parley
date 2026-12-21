@@ -129,6 +129,7 @@ Only two writes fall outside it, because other tools fix the location: the hook 
 - Uses `last_assistant_message` from the Stop JSON (confirmed present at M0, Claude Code 2.1.332). If it is ever missing, sends an empty `text` and parleyd reads the last assistant turn from `transcript_path`.
 - Exits 0 immediately if `stop_hook_active` is true. Mute is handled by parleyd, not the hook.
 - Never calls a model or Kokoro itself.
+- The player keeps the hooks installed. Other tools rewrite `~/.claude/settings.json` and can drop them, so `parley player` checks at startup and every 60 s (between lines) and adds back a missing `Stop` or `Notification` hook, pointing at `~/.parley/bin/parley-hook`, with a backup in `settings.json.bak-parley` and a line in `player.log`. A `parley-hook` command counts as present while its script exists, so checkout hooks stay; one whose absolute path is gone (a deleted checkout or worktree) is replaced. It does nothing when parley-hook isn't installed or the file doesn't parse; `PARLEY_ENSURE_HOOKS=off` turns it off. parleyd can't do this: its container doesn't mount the file.
 
 **Job file** (written by parleyd on `/enqueue`, atomically: `tmp/` then `mv` into `queue/`)
 
@@ -488,6 +489,7 @@ Hooks live in user-level settings so every repo gets them; everything else is co
 | `PARLEY_REPO` | set by `install-host.sh` | The parley checkout; `parley start` and the login agent run Compose from it |
 | `PARLEY_CA_CERT` | empty | A TLS-inspecting proxy's CA: a PEM file, or `keychain`. Downloads and the image build trust it (see "Behind a TLS-inspecting proxy"); re-run the installer after changing it |
 | `PARLEY_BASTION` | empty (direct) | SSH destination that model downloads tunnel through (`ssh -D`), for networks that block Hugging Face. Install time only (see "Through an SSH bastion") |
+| `PARLEY_ENSURE_HOOKS` | `on` | `off` stops the player from adding back missing Claude Code hooks |
 | `PARLEY_HOOK_PATH` | `host/parley-hook` in the checkout | Hook path `scripts/dev.sh hooks` writes; the installer sets it to `~/.parley/bin/parley-hook` |
 
 **Repo layout**
@@ -505,6 +507,7 @@ parley/
     config.py                # PARLEY_* settings
     queue.py                 # spool: ordering, TTL, coalescing, roll-up
     strip.py                 # markdown/code/path stripper
+    hooks.py                 # the player restores missing Claude Code hooks
     llm.py                   # OpenAI-style chat client for the MLX servers
     models.py                # hardware detection, tiers, thread window hint
     bastion.py               # PARLEY_BASTION: model downloads through an ssh -D tunnel (install time only)
