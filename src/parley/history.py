@@ -132,11 +132,15 @@ class History:
         row = self.db.execute("SELECT * FROM history WHERE id=?", (id,)).fetchone()
         return self._entry(row) if row else None
 
-    def list(self, repo: str | None = None, query: str | None = None, limit: int = 100) -> list[Entry]:
+    def list(self, repo: str | None = None, query: str | None = None, limit: int = 100,
+             cwd: str | None = None) -> list[Entry]:
         sql, args = "SELECT * FROM history WHERE 1=1", []
         if repo:
             sql += " AND repo = ?"
             args.append(repo)
+        if cwd:
+            sql += " AND cwd = ?"
+            args.append(cwd)
         if query:
             sql += " AND (text LIKE ? OR original LIKE ?)"
             args += [f"%{query}%", f"%{query}%"]

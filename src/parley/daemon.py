@@ -770,8 +770,9 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         return entry
 
     @app.get("/history")
-    async def history(repo: str | None = None, q: str | None = None, limit: int = 100) -> list[dict]:
-        entries = daemon.history.list(repo=repo, query=q, limit=limit)
+    async def history(repo: str | None = None, q: str | None = None, limit: int = 100,
+                      cwd: str | None = None) -> list[dict]:
+        entries = daemon.history.list(repo=repo, query=q, limit=limit, cwd=cwd)
         counts = daemon.thread_store.counts([e.id for e in entries])
         return [{**e.summary(), "threads": counts.get(e.id, 0)} for e in entries]
 

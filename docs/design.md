@@ -229,7 +229,7 @@ The queue is a folder of files, not Redis: plenty for one machine and it survive
 
 | Endpoint | Returns |
 | --- | --- |
-| `GET /history?repo=&q=&limit=` | Played lines, newest first (`q` searches the spoken line and the original message) |
+| `GET /history?repo=&q=&cwd=&limit=` | Played lines, newest first (`q` searches the spoken line and the original message; `cwd` keeps one folder's lines) |
 | `GET /history/{id}` | One record, with the original message and timings |
 | `GET /history/{id}/audio` | The clip that was played (made on demand for a `say` line; 503 if Kokoro is down) |
 | `GET /history/{id}/timings` | The spoken sentence and its word list with start and end times |
@@ -241,7 +241,7 @@ The queue is a folder of files, not Redis: plenty for one machine and it survive
 - **Left pane:** played messages, newest first: time, repo, one-line summary. The list refreshes every 3 s, so new lines appear as they play.
 - **Right pane (the parley pane):** the spoken line (`said`) above the full message, split into sections by the same rule as a thread reply and marked with the same gutter (see "Deep-dive threads"). The current word is highlighted as it plays and the pane follows it; click a word to seek there. History and threads share this widget.
 - **Bottom bar:** play/pause, position, speed.
-- **Keys:** `Tab` moves focus between the list and the parley pane. List: `j`/`k` move, `Enter` replay the spoken line, `a` read the full message, `r` cycle the repo filter, `/` search, `t` thread, `T` all threads, `q` quit. Pane: `j`/`k` or `↓`/`↑` section, `h`/`←` fold to summary, `l`/`→` unfold, `s` speak a section's summary, `S` summarize every section now, `Enter` read the section, `a` read all, `f` follow, `zz` centre. Anywhere: `Space` pause, `<`/`>` seek 5 s, `[`/`]` speed (0.75× to 2×, remembered), `,` settings, `Esc` stop, `Z` maximize the focused pane (list or parley pane) within the screen and again to restore (`Tab` swaps which pane is maximized).
+- **Keys:** `Tab` moves focus between the list and the parley pane. List: `j`/`k` move, `Enter` replay the spoken line, `a` read the full message, `r` cycle the repo filter, `b` show only the highlighted line's folder (again for all), `/` search, `t` thread, `T` all threads, `q` quit. Pane: `j`/`k` or `↓`/`↑` section, `h`/`←` fold to summary, `l`/`→` unfold, `s` speak a section's summary, `S` summarize every section now, `Enter` read the section, `a` read all, `f` follow, `zz` centre. Anywhere: `Space` pause, `<`/`>` seek 5 s, `[`/`]` speed (0.75× to 2×, remembered), `,` settings, `Esc` stop, `Z` maximize the focused pane (list or parley pane) within the screen and again to restore (`Tab` swaps which pane is maximized).
 
 **Playback:** the player loop owns the single `mpv` instance and is the only thing that calls `loadfile`. To replay, the TUI calls `POST /hold` (the live queue pauses once the current line ends), then `POST /replay/{id}` (`?full=true` for the full message); `/next` hands the player a `kind: "replay"` item ahead of everything, and the player loads it. The TUI sends seek, pause and speed straight to the IPC socket and follows mpv's `time-pos` to highlight the current word. When the clip ends, or on `Esc`, the TUI calls `POST /release` and live lines resume. A hold lapses after 30 s unless the TUI renews it (every 10 s), so a crashed TUI can't silence parley. Live lines and replays never overlap.
 
@@ -270,20 +270,21 @@ A shell function of yours is named in the settings panel (`,`, `Callback` → `f
 The reverse of the callback: a script moves an open `parley tui` to a session's line.
 
 ```
-parley goto [--pane ID] [--dir FOLDER]
+parley goto [--pane ID] [--dir FOLDER] [--group]
 ```
 
-At least one of the two is required. The command writes `~/.parley/goto.json` atomically (`goto.py`) and exits; it calls nothing else:
+At least one of `--pane` and `--dir` is required. The command writes `~/.parley/goto.json` atomically (`goto.py`) and exits; it calls nothing else:
 
 ```json
-{"pane": "%7", "dir": "/path/to/api", "socket": "/private/tmp/tmux-501/default"}
+{"pane": "%7", "dir": "/path/to/api", "socket": "/private/tmp/tmux-501/default", "group": false}
 ```
 
 `dir` is made absolute. `socket` is the first comma field of the caller's `$TMUX`, set only with `--pane`. A value not given is empty.
 
 - **Watching:** the TUI checks the file's modification time every 0.25 s and ignores a request written before it started. Every open TUI follows it. If parleyd doesn't answer, the request is kept and tried again with the 3 s history refresh.
 - **Matching:** the newest 200 lines, ignoring the repo filter and search. The first of these wins, newest line first: pane and folder; folder (the line's `cwd` is it or below it); pane. The folder beats the pane because tmux reuses pane ids after a server restart. A pane never matches a line from a different tmux socket.
-- **Selecting:** the repo filter and search are cleared only if they hide the line. Selecting plays nothing and runs no callback (as with `j`/`k`, a replay of the previous line stops). With no match, the TUI shows a notice and stays put. On a thread screen or a panel, the request waits until the history screen is back.
+- **`--group`:** also narrows the list to the found line's folder (as `b` does), clearing the repo filter and search so all of that folder's lines show. A found line with no folder is selected as without `--group`, with a notice.
+- **Selecting:** without `--group`, the repo filter, search and folder group are cleared only if they hide the line. Selecting plays nothing and runs no callback (as with `j`/`k`, a replay of the previous line stops). With no match, the TUI shows a notice and stays put. On a thread screen or a panel, the request waits until the history screen is back.
 - **Pane options:** when the TUI runs in tmux (`$TMUX_PANE`), each new selection sets `@parley_dir` (the line's `cwd`) and `@parley_pane` (the line's tmux pane) on the TUI's own pane with `tmux set-option -p`; an empty value is unset, and quitting unsets both.
 
 ## Deep-dive threads (fully local)
@@ -635,6 +636,8 @@ Work through the milestones in order; each one ends in something you can hear or
 - [x] **M10: Callback on select and on new lines.** `PARLEY_CALLBACK` runs your shell function with the line's folder and tmux session and window as JSON. *Done when:* `Enter` or `Tab` from the history list runs a bash or zsh function with that JSON, moving through the list runs nothing, and with `run on new lines` on, the player runs it once for each live line.
 
 - [x] **M11: `parley goto`.** A script moves an open TUI to a session's line by tmux pane, folder or both, and the TUI notes its selected line on its own tmux pane. *Done when:* `parley goto` moves the selection, even out of a search, with no audio and no callback, and `@parley_dir` and `@parley_pane` follow the selection and are unset on quit.
+
+- [x] **M12: Folder groups.** `b` in the history list shows only the highlighted line's folder, and `parley goto --group` does the same for the line it finds. A group is the lines whose `cwd` is exactly that folder, across Claude sessions; roll-up lines have none. *Done when:* `b` narrows the list and restores it, and `parley goto --group` shows only the found line's folder, even out of a search.
 
 ## Open questions
 
