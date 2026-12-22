@@ -39,6 +39,7 @@ case "${1:-}" in
     (cd "$repo" && docker compose down 2>/dev/null) || true
     say "Removing hooks"
     "$repo/scripts/dev.sh" unhooks
+    rm -f "$parley_home/bin/parley-hook"   # or a later `parley player` would add the hooks back
     say "Removing the parley command"
     uv tool uninstall parley 2>/dev/null || true
     echo "Done. ~/.parley is kept (models, Kokoro, history); remove it with: rm -rf $parley_home"

@@ -135,6 +135,8 @@ Each line is written by the summary model (one sentence, under 20 words, startin
 
 `scripts/install-host.sh` re-points the hooks at the installed copy; `scripts/dev.sh unhooks` removes them.
 
+Once installed, the player adds the hooks back within a minute or two if something removes them. To turn that off, which you need if you want `unhooks` to stick, set `PARLEY_ENSURE_HOOKS=off` in `~/.parley/env` and run `parley restart player`.
+
 ### Deep-dive threads
 
 In `parley tui`, press `t` on a played line to ask a local model about it. The model reads the repo (read-only) and the session transcript; nothing goes back into Claude Code or off the Mac. The first time a thread needs a folder, parley asks out loud ("parley is requesting permission to read the api folder") and the grant is saved in `~/.parley/roots`. Put your own standing instructions for threads in `~/.parley/thread.md`, or `.parley/thread.md` in a repo.

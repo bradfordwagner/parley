@@ -14,15 +14,18 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import httpx
 
+from . import hooks
 from .config import Settings
 from .mpv import MPV, MPVError, socket_path
 
 POLL_S = 25
 PLAY_TIMEOUT_S = 600  # a clip longer than this is treated as stuck
+HOOK_CHECK_S = 60  # how often to make sure Claude Code still has parley's hooks
 
 
 def live_speed(home: Path) -> float:
@@ -138,8 +141,12 @@ class Player:
 
     async def run(self) -> None:
         backoff = 0
+        next_check = 0.0  # check at startup, then every HOOK_CHECK_S
         await self.ensure_mpv()
         while True:
+            if time.monotonic() >= next_check:
+                hooks.ensure(self.s.home)
+                next_check = time.monotonic() + HOOK_CHECK_S
             if await self.once():
                 backoff = 0
             else:
