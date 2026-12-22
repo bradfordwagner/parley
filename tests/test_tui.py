@@ -308,6 +308,52 @@ async def test_goto_group_takes_in_the_folders_below(stack):
         await pilot.press("q")
 
 
+async def test_goto_reaches_a_line_older_than_the_list(stack, monkeypatch):
+    settings, sock, log, _ = stack
+    monkeypatch.setattr("parley.tui.LIST_LIMIT", 1)
+    older = httpx.get(f"http://127.0.0.1:{settings.port}/history").json()[1]
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    async with app.run_test(size=(120, 30)) as pilot:
+        await wait_for(lambda: len(app.entries) == 1 and app.mpv.connected)
+        goto.write(settings.home, folder=older["cwd"])
+        await wait_for(lambda: app.selected["id"] == older["id"] and len(app.entries) == 2)
+        app.refresh_history()  # it stays in the list
+        await asyncio.sleep(0.5)
+        assert app.selected["id"] == older["id"] and len(app.entries) == 2
+
+        httpx.post(f"http://127.0.0.1:{settings.port}/enqueue",  # a new line goes on top of it
+                   json={"session": "d", "repo": "src", "kind": "stop", "text": "Newer.", "cwd": "/elsewhere"})
+        await wait_for(lambda: len(app.entries) == 3, timeout=20)
+        lv = app.query_one("#list", ListView)
+        await wait_for(lambda: lv.highlighted_child.entry["id"] == older["id"])
+        assert [c.entry["id"] for c in lv.children] == [e["id"] for e in app.entries]
+        assert [c.entry["id"] for c in lv.children if c.highlighted] == [older["id"]]
+
+        await pilot.press("b")  # still in view in its folder
+        await wait_for(lambda: [e["id"] for e in app.entries] == [older["id"]])
+        await pilot.press("q")
+
+
+async def test_a_recent_line_does_not_make_the_list_grow(stack, monkeypatch):
+    settings, sock, log, _ = stack
+    monkeypatch.setattr("parley.tui.LIST_LIMIT", 1)
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    async with app.run_test(size=(120, 30)) as pilot:
+        await wait_for(lambda: len(app.entries) == 1 and app.mpv.connected)
+        newest = app.entries[0]
+        goto.write(settings.home, folder=newest["cwd"])
+        await wait_for(lambda: app.goto_stamp == goto.stamp(settings.home) and app.goto_request is None)
+        assert app.keep_id is None
+
+        await pilot.press("b", "b")
+        await wait_for(lambda: app.group_dir is None and app.keep_id is None and len(app.entries) == 1)
+        httpx.post(f"http://127.0.0.1:{settings.port}/enqueue",
+                   json={"session": "d", "repo": "src", "kind": "stop", "text": "Newer.", "cwd": "/elsewhere"})
+        await wait_for(lambda: app.entries[0]["id"] != newest["id"], timeout=20)
+        assert len(app.entries) == 1
+        await pilot.press("q")
+
+
 async def test_speed_keys_leave_live_lines_alone_and_are_remembered(stack):
     from parley import tui_settings
     settings, sock, log, _ = stack

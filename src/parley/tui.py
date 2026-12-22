@@ -35,6 +35,8 @@ from .tui_doc import Block, escape, Doc, Reader, SummaryBar, current_word, pendi
 from .tui_thread import ConfirmModal, PickerModal, SettingsModal, WordInput, error_detail, model_options, ThreadScreen, ThreadsScreen, when
 
 REFRESH_S = 3.0
+LIST_LIMIT = 200  # lines in the list, unless `goto` picked an older one
+SEARCH_LIMIT = 10_000  # lines `goto` searches: all of history
 GOTO_POLL_S = 0.25
 PREPARE_DELAY_S = 0.8  # a line must stay selected this long before its sections are summarized ahead
 SPEEDS = ts.SPEEDS
@@ -105,6 +107,7 @@ class ParleyTUI(App):
         self.query: str | None = None
         self.group_dir: str | None = None  # show only the lines from this folder
         self.group_below = False  # and from the folders below it (`goto --dir --group`)
+        self.keep_id: str | None = None  # the list reaches back at least to this line
         self.selected: dict | None = None
         self.parley_model: dict = {}  # GET /model: what makes live lines and summaries
         self.billed_hint = False  # told once that S summarizes history on a gateway
@@ -249,7 +252,7 @@ class ParleyTUI(App):
     async def find_goto(self) -> str | None:
         """The id of the line the pending request means, clearing filters that would hide it."""
         request = self.goto_request
-        r = await self.http.get("/history", params={"limit": 200})
+        r = await self.http.get("/history", params={"limit": SEARCH_LIMIT})
         r.raise_for_status()
         entry = goto.match(r.json(), request)
         if entry is None:
@@ -258,6 +261,7 @@ class ParleyTUI(App):
                 self.notify(f"goto: no line for {request['dir'] or 'pane ' + request['pane']}",
                             severity="warning", markup=False)
             return None
+        self.keep_id = entry["id"]  # it may be older than the list usually goes
         folder = entry.get("cwd") if request["group"] else None
         if folder:  # all of that folder's lines: the other filters would hide some
             self.repo_filter = self.query = None
@@ -279,7 +283,8 @@ class ParleyTUI(App):
         """What the list asks parleyd for: the newest lines that pass the filters."""
         filters = {"repo": self.repo_filter, "q": self.query,
                    "under" if self.group_below else "cwd": self.group_dir}
-        return {"limit": 200, **{k: v for k, v in filters.items() if v}}
+        filters["through"] = self.keep_id
+        return {"limit": LIST_LIMIT, **{k: v for k, v in filters.items() if v}}
 
     @work(exclusive=True, group="history")
     async def refresh_history(self) -> None:
@@ -297,6 +302,8 @@ class ParleyTUI(App):
         except (httpx.HTTPError, ValueError):
             self.sub_title = "parleyd isn't answering (parley start)"
             return
+        if len(entries) <= LIST_LIMIT:
+            self.keep_id = None  # within the usual list: kept, it would grow with every new line
         # The folder goes last: a long path is cut off by the header, and the gateway note must not be.
         folder_label = "folder and below" if self.group_below else "folder"
         self.sub_title = f"{len(entries)} lines" + (f" in {self.repo_filter}" if self.repo_filter else "") + (
@@ -304,14 +311,22 @@ class ParleyTUI(App):
             f" · {folder_label} {short_folder(self.group_dir)}" if self.group_dir else "")
         lv = self.query_one("#list", ListView)
         # The row count too: a search resets self.entries, and no match must still empty the list.
-        if len(lv.children) == len(entries) and [(e["id"], e.get("threads")) for e in entries] == [
-                (e["id"], e.get("threads")) for e in self.entries]:
+        old = [(e["id"], e.get("threads")) for e in self.entries]
+        new = [(e["id"], e.get("threads")) for e in entries]
+        if len(lv.children) == len(entries) and new == old:
             self.go_to(lv, target, request)
             return
+        # A list reaching back to an old line only grows at the top: rebuilding thousands of
+        # rows for each new line would freeze the screen.
+        added = len(new) - len(old)
+        grew = bool(old) and added > 0 and len(lv.children) == len(old) and new[added:] == old
         self.entries = entries
         keep = self.selected["id"] if self.selected else None
-        await lv.clear()
-        await lv.extend([EntryItem(e) for e in entries])
+        if grew:
+            await lv.insert(0, [EntryItem(e) for e in entries[:added]])
+        else:
+            await lv.clear()
+            await lv.extend([EntryItem(e) for e in entries])
         index = next((i for i, e in enumerate(entries) if e["id"] == keep), 0 if entries else None)
         if index is not None:
             lv.index = index
@@ -661,20 +676,22 @@ class ParleyTUI(App):
         repos = sorted({e.get("repo") or "parley" for e in self.entries} | ({self.repo_filter} if self.repo_filter else set()))
         cycle = [None, *repos]
         self.repo_filter = cycle[(cycle.index(self.repo_filter) + 1) % len(cycle)]
+        self.keep_id = None
         self.entries = []
         self.refresh_history()
 
     def action_group(self) -> None:
         """b: only the lines from the highlighted line's folder; again for all of them."""
+        item = self.query_one("#list", ListView).highlighted_child
         if self.group_dir:
             self.group_dir, self.group_below = None, False
         else:
-            item = self.query_one("#list", ListView).highlighted_child
             folder = item.entry.get("cwd") if isinstance(item, EntryItem) else None
             if not folder:
                 self.notify("This line has no folder to group by")
                 return
             self.group_dir, self.group_below = folder, False
+        self.keep_id = item.entry["id"] if isinstance(item, EntryItem) else None  # stays in view
         self.entries = []
         self.refresh_history()
 
@@ -688,6 +705,7 @@ class ParleyTUI(App):
     @on(Input.Submitted, "#search")
     def _search(self, event: Input.Submitted) -> None:
         self.query = event.value.strip() or None
+        self.keep_id = None
         event.input.remove_class("open")
         self.show_pane("#list")
         self.query_one("#list", ListView).focus()
