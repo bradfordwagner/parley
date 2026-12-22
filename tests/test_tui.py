@@ -25,7 +25,7 @@ from parley import goto
 from parley.config import Settings
 from parley.daemon import create_app
 from parley.mpv import MPV
-from parley.tui import ParleyTUI, current_word, transcript_markup
+from parley.tui import ParleyTUI, current_word, short_folder, transcript_markup
 from parley.tui_thread import PermissionModal, ThreadScreen, ThreadsScreen
 from test_threads import FakeModel
 
@@ -234,6 +234,13 @@ async def test_goto_moves_the_selection_without_playing_or_calling_back(stack, m
         assert not ran and not app.reader.active and log.read_text() == played
         await pilot.press("q")
     assert tags[-1] == ""  # unset on quit
+
+
+def test_short_folder():
+    home = Path.home()
+    assert short_folder(str(home)) == "~"
+    assert short_folder(str(home / "src" / "api")) == "~/src/api"
+    assert short_folder("/srv/api") == "/srv/api"
 
 
 async def test_folder_group_from_the_b_key_and_from_goto(stack):

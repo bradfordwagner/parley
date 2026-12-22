@@ -283,8 +283,8 @@ At least one of `--pane` and `--dir` is required. The command writes `~/.parley/
 
 - **Watching:** the TUI checks the file's modification time every 0.25 s and ignores a request written before it started. Every open TUI follows it. If parleyd doesn't answer, the request is kept and tried again with the 3 s history refresh.
 - **Matching:** the newest 200 lines, ignoring the repo filter and search. The first of these wins, newest line first: pane and folder; folder (the line's `cwd` is it or below it); pane. The folder beats the pane because tmux reuses pane ids after a server restart. A pane never matches a line from a different tmux socket.
-- **`--group`:** also narrows the list to the found line's folder (as `b` does), clearing the repo filter and search so all of that folder's lines show. A found line with no folder is selected, with a notice.
-- **Selecting:** the repo filter, search and folder group are cleared only if they hide the line (without `--group`). Selecting plays nothing and runs no callback (as with `j`/`k`, a replay of the previous line stops). With no match, the TUI shows a notice and stays put. On a thread screen or a panel, the request waits until the history screen is back.
+- **`--group`:** also narrows the list to the found line's folder (as `b` does), clearing the repo filter and search so all of that folder's lines show. A found line with no folder is selected as without `--group`, with a notice.
+- **Selecting:** without `--group`, the repo filter, search and folder group are cleared only if they hide the line. Selecting plays nothing and runs no callback (as with `j`/`k`, a replay of the previous line stops). With no match, the TUI shows a notice and stays put. On a thread screen or a panel, the request waits until the history screen is back.
 - **Pane options:** when the TUI runs in tmux (`$TMUX_PANE`), each new selection sets `@parley_dir` (the line's `cwd`) and `@parley_pane` (the line's tmux pane) on the TUI's own pane with `tmux set-option -p`; an empty value is unset, and quitting unsets both.
 
 ## Deep-dive threads (fully local)

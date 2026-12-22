@@ -50,7 +50,7 @@ class EntryItem(ListItem):
 
 def short_folder(folder: str) -> str:
     path = Path(folder)
-    return f"~/{path.relative_to(Path.home())}" if path.is_relative_to(Path.home()) else folder
+    return str("~" / path.relative_to(Path.home())) if path.is_relative_to(Path.home()) else folder
 
 
 class ParleyTUI(App):
@@ -257,12 +257,14 @@ class ParleyTUI(App):
                 self.notify(f"goto: no line for {request['dir'] or 'pane ' + request['pane']}",
                             severity="warning", markup=False)
             return None
-        if request["group"]:  # all of that folder's lines: the other filters would hide some
+        folder = entry.get("cwd") if request["group"] else None
+        if folder:  # all of that folder's lines: the other filters would hide some
             self.repo_filter = self.query = None
-            self.group_dir = entry.get("cwd") or None
-            if not self.group_dir:
-                self.notify("goto: that line has no folder to group by", severity="warning")
-        elif self.repo_filter or self.query or self.group_dir:
+            self.group_dir = folder
+            return entry["id"]
+        if request["group"]:
+            self.notify("goto: that line has no folder to group by", severity="warning")
+        if self.repo_filter or self.query or self.group_dir:
             r = await self.http.get("/history", params=self.history_params())
             r.raise_for_status()
             if entry["id"] not in [e["id"] for e in r.json()]:
@@ -290,9 +292,10 @@ class ParleyTUI(App):
         except (httpx.HTTPError, ValueError):
             self.sub_title = "parleyd isn't answering (parley start)"
             return
+        # The folder goes last: a long path is cut off by the header, and the gateway note must not be.
         self.sub_title = f"{len(entries)} lines" + (f" in {self.repo_filter}" if self.repo_filter else "") + (
-            f" matching '{self.query}'" if self.query else "") + (
-            f" · folder {short_folder(self.group_dir)}" if self.group_dir else "") + self.model_note()
+            f" matching '{self.query}'" if self.query else "") + self.model_note() + (
+            f" · folder {short_folder(self.group_dir)}" if self.group_dir else "")
         lv = self.query_one("#list", ListView)
         # The row count too: a search resets self.entries, and no match must still empty the list.
         if len(lv.children) == len(entries) and [(e["id"], e.get("threads")) for e in entries] == [
@@ -308,7 +311,7 @@ class ParleyTUI(App):
             lv.index = index
         self.go_to(lv, target, request)
 
-    def go_to(self, lv: ListView, target: str | None, request: dict[str, str] | None) -> None:
+    def go_to(self, lv: ListView, target: str | None, request: dict | None) -> None:
         """Select the line a request found. Only selects: no audio, no callback."""
         if target is None or not self.on_history():
             return
