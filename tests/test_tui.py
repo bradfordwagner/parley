@@ -82,8 +82,11 @@ def stack(tmp_path, monkeypatch):
         yield settings, sock, log, model
     finally:
         player.terminate()
-        player.wait(timeout=5)
-        server.should_exit = True
+        try:
+            player.wait(timeout=5)
+        finally:
+            player.kill()  # no-op once it has exited
+            server.should_exit = True
 
 
 def _play_two_lines(port, repo, notes):
@@ -91,11 +94,11 @@ def _play_two_lines(port, repo, notes):
     for sid, text, cwd in (("a", "## Done\nFixed the pager. Then refactored the helpers too.", repo),
                            ("b", "Second line.", notes)):
         httpx.post(f"http://127.0.0.1:{port}/enqueue", json={"session": sid, "repo": "api", "kind": "stop", "text": text, "cwd": str(cwd)})
-    deadline = time.time() + 10
+    deadline = time.time() + 20
     # A line is in history while it plays, so wait for both to finish (the spool empties on /played).
-    while time.time() < deadline + 10 and (
-            len(httpx.get(f"http://127.0.0.1:{port}/history").json()) < 2
-            or httpx.get(f"http://127.0.0.1:{port}/health").json()["queued"]):
+    while (len(httpx.get(f"http://127.0.0.1:{port}/history").json()) < 2
+           or httpx.get(f"http://127.0.0.1:{port}/health").json()["queued"]):
+        assert time.time() < deadline, "the two setup lines never finished playing"
         time.sleep(0.1)
 
 

@@ -17,6 +17,7 @@ import sys
 import time
 import urllib.request
 
+PARENT = os.getppid()  # read first thing: a parent that dies later is then noticed
 LOG = os.environ.get("FAKE_MPV_LOG")
 SECONDS = float(os.environ.get("FAKE_MPV_SECONDS", "0.3"))
 
@@ -118,17 +119,18 @@ async def handle(reader, writer):
     finally:
         clients.discard(writer)
         observers.pop(writer, None)
+        writer.close()
 
 
 async def main():
     sock = next(a.split("=", 1)[1] for a in sys.argv if a.startswith("--input-ipc-server="))
     if os.path.exists(sock):
         os.unlink(sock)
-    parent = os.getppid()
     server = await asyncio.start_unix_server(handle, path=sock)
-    async with server:
-        while os.getppid() == parent:
-            await asyncio.sleep(0.5)
+    while PARENT != 1 and os.getppid() == PARENT:  # 1: orphaned before this file ran
+        await asyncio.sleep(0.5)
+    # No wait_closed() (nor "async with server"): since 3.12 it waits for every client to leave.
+    server.close()
 
 
 if __name__ == "__main__":

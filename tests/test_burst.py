@@ -94,8 +94,11 @@ def test_three_sessions_spoken_in_turn(tmp_path, kokoro_up):
             time.sleep(0.05)
     finally:
         player.terminate()
-        player.wait(timeout=5)
-        server.should_exit = True
+        try:
+            player.wait(timeout=5)
+        finally:
+            player.kill()  # no-op once it has exited
+            server.should_exit = True
 
     events = [line.split(" ", 2) for line in log.read_text().splitlines()]
     kinds = [e[0] for e in events]
