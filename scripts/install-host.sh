@@ -20,6 +20,12 @@ yes=""
 
 say() { printf '\n==> %s\n' "$*"; }
 die() { echo "install-host: $*" >&2; exit 1; }
+# True when a venv's Python runs and is one uv manages (same check as scripts/dev.sh): a venv
+# from an older install still on Homebrew's Python is rebuilt, so `brew cleanup` cannot break it.
+managed_python() {
+  local base; base="$("$1" -c 'import sys; print(sys.base_prefix)' 2>/dev/null)" || return 1
+  case "$base" in "$(uv python dir)"/*) return 0 ;; *) return 1 ;; esac
+}
 
 case "${1:-}" in
   --yes | -y) yes=1 ;;
@@ -92,13 +98,13 @@ if [ -n "${PARLEY_BASTION:-}" ]; then
 fi
 
 say "Kokoro voice"
-if "$parley_home/kokoro/.venv/bin/python" -c "" 2>/dev/null; then echo "already installed"; else "$repo/scripts/dev.sh" kokoro-install; fi
+if managed_python "$parley_home/kokoro/.venv/bin/python"; then echo "already installed"; else "$repo/scripts/dev.sh" kokoro-install; fi
 
 say "Summary model"
 cd "$repo" && uv sync -q
-# Check that the venv's Python runs, not just that the script exists: a venv whose
-# interpreter was removed still has an executable mlx_lm.server.
-if ! "$parley_home/mlx/bin/python" -c "" 2>/dev/null || [ ! -x "$parley_home/mlx/bin/mlx_lm.server" ]; then
+# Check that the venv's Python runs and is uv-managed, not just that the script exists: a venv
+# whose interpreter was removed still has an executable mlx_lm.server.
+if ! managed_python "$parley_home/mlx/bin/python" || [ ! -x "$parley_home/mlx/bin/mlx_lm.server" ]; then
   # Only the runtime here; the model is chosen and downloaded below.
   "$repo/scripts/dev.sh" mlx-install --runtime-only
 fi
