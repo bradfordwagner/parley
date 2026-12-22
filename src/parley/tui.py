@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 import httpx
@@ -24,7 +25,7 @@ from textual.containers import Horizontal, Vertical
 from textual.widget import Widget
 from textual.widgets import Footer, Header, Input, Label, ListItem, ListView, Static
 
-from . import callback, control
+from . import callback, control, goto
 from . import tui_settings as ts
 from .config import Settings
 from . import voices as voices_mod
@@ -33,6 +34,7 @@ from .tui_doc import Block, escape, Doc, Reader, SummaryBar, current_word, pendi
 from .tui_thread import ConfirmModal, PickerModal, SettingsModal, WordInput, error_detail, model_options, ThreadScreen, ThreadsScreen, when
 
 REFRESH_S = 3.0
+GOTO_POLL_S = 0.25
 PREPARE_DELAY_S = 0.8  # a line must stay selected this long before its sections are summarized ahead
 SPEEDS = ts.SPEEDS
 
@@ -97,6 +99,10 @@ class ParleyTUI(App):
         self.selected: dict | None = None
         self.parley_model: dict = {}  # GET /model: what makes live lines and summaries
         self.billed_hint = False  # told once that S summarizes history on a gateway
+        self.goto_stamp = goto.stamp(s.home)  # a request from before this TUI started is ignored
+        self.goto_request: dict[str, str] | None = None  # `parley goto`, not applied yet
+        self.goto_tried = False  # one try at once; after that the history refresh retries it
+        self.tagger = ThreadPoolExecutor(max_workers=1)  # tmux calls, in order, off the event loop
 
     # --- layout ----------------------------------------------------------------------
 
@@ -189,6 +195,7 @@ class ParleyTUI(App):
         self.refresh_history()
         self.set_interval(REFRESH_S, self.refresh_history)
         self.set_interval(0.1, self.tick)
+        self.set_interval(GOTO_POLL_S, self.check_goto)
         self.connect_mpv()
 
     @work(exclusive=True, group="mpv")
@@ -219,8 +226,47 @@ class ParleyTUI(App):
 
     # --- data ----------------------------------------------------------------------
 
+    def check_goto(self) -> None:
+        """Take a new `parley goto` request; apply it once the history screen is showing."""
+        stamp = goto.stamp(self.s.home)
+        if stamp != self.goto_stamp:
+            self.goto_stamp = stamp
+            self.goto_request = goto.read(self.s.home)
+            self.goto_tried = False
+        if self.goto_request and not self.goto_tried and self.on_history():
+            self.goto_tried = True
+            self.refresh_history()
+
+    async def find_goto(self) -> str | None:
+        """The id of the line the pending request means, clearing filters that would hide it."""
+        request = self.goto_request
+        r = await self.http.get("/history", params={"limit": 200})
+        r.raise_for_status()
+        entry = goto.match(r.json(), request)
+        if entry is None:
+            if self.goto_request is request:
+                self.goto_request = None
+                self.notify(f"goto: no line for {request['dir'] or 'pane ' + request['pane']}",
+                            severity="warning", markup=False)
+            return None
+        if self.repo_filter or self.query:
+            params = {"limit": 200, **({"repo": self.repo_filter} if self.repo_filter else {}),
+                      **({"q": self.query} if self.query else {})}
+            r = await self.http.get("/history", params=params)
+            r.raise_for_status()
+            if entry["id"] not in [e["id"] for e in r.json()]:
+                self.repo_filter = self.query = None
+        return entry["id"]
+
     @work(exclusive=True, group="history")
     async def refresh_history(self) -> None:
+        request = self.goto_request if self.on_history() else None
+        target = None
+        if request:
+            try:
+                target = await self.find_goto()
+            except (httpx.HTTPError, ValueError):
+                pass  # still pending: tried again
         params = {"limit": 200}
         if self.repo_filter:
             params["repo"] = self.repo_filter
@@ -239,6 +285,7 @@ class ParleyTUI(App):
         # The row count too: a search resets self.entries, and no match must still empty the list.
         if len(lv.children) == len(entries) and [(e["id"], e.get("threads")) for e in entries] == [
                 (e["id"], e.get("threads")) for e in self.entries]:
+            self.go_to(lv, target, request)
             return
         self.entries = entries
         keep = self.selected["id"] if self.selected else None
@@ -247,6 +294,19 @@ class ParleyTUI(App):
         index = next((i for i, e in enumerate(entries) if e["id"] == keep), 0 if entries else None)
         if index is not None:
             lv.index = index
+        self.go_to(lv, target, request)
+
+    def go_to(self, lv: ListView, target: str | None, request: dict[str, str] | None) -> None:
+        """Select the line a request found. Only selects: no audio, no callback."""
+        if target is None or not self.on_history():
+            return
+        index = next((i for i, e in enumerate(self.entries) if e["id"] == target), None)
+        if index is None:
+            return
+        lv.index = index
+        self.call_after_refresh(lv.scroll_to_widget, lv.children[index], animate=False)
+        if self.goto_request is request:  # a newer one may have arrived meanwhile
+            self.goto_request = None
 
     @on(ListView.Highlighted, "#list")
     def _picked(self, event: ListView.Highlighted) -> None:
@@ -255,7 +315,13 @@ class ParleyTUI(App):
         if self.selected and self.selected["id"] == event.item.entry["id"]:
             return
         self.selected = event.item.entry
+        self.tagger.submit(goto.tag_pane, self.selected.get("cwd") or "",
+                           (self.selected.get("tmux") or {}).get("pane") or "")
         self.load_entry()
+
+    def on_unmount(self) -> None:
+        self.tagger.submit(goto.tag_pane)  # unset: this pane is no longer a TUI
+        self.tagger.shutdown()  # waits for it
 
     @on(ListView.Selected, "#list")
     def _enter(self, event: ListView.Selected) -> None:

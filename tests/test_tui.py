@@ -18,13 +18,15 @@ from pathlib import Path
 import httpx
 import pytest
 import uvicorn
+from textual.widgets import ListView
 
 from conftest import FakeLLM, FakeTTS
+from parley import goto
 from parley.config import Settings
 from parley.daemon import create_app
 from parley.mpv import MPV
 from parley.tui import ParleyTUI, current_word, transcript_markup
-from parley.tui_thread import PermissionModal, ThreadScreen
+from parley.tui_thread import PermissionModal, ThreadScreen, ThreadsScreen
 from test_threads import FakeModel
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -193,6 +195,45 @@ async def test_click_word_without_replay_starts_it(stack):
         await app.action_seek_to(0.4, "said")  # used to raise TypeError (awaiting a worker)
         await wait_for(lambda: app.reader.started, timeout=15)
         await pilot.press("q")
+
+
+async def test_goto_moves_the_selection_without_playing_or_calling_back(stack, monkeypatch):
+    settings, sock, log, _ = stack
+    goto.write(settings.home, folder=str(settings.home))  # before the TUI started: ignored
+    ran, tags = [], []
+    monkeypatch.setattr(ParleyTUI, "run_callback", lambda self, entry, event: ran.append(event))
+    monkeypatch.setattr(goto, "tag_pane", lambda folder="", pane="": tags.append(folder))
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    async with app.run_test(size=(120, 30)) as pilot:
+        await wait_for(lambda: len(app.entries) == 2 and app.mpv.connected)
+        older = app.entries[1]
+        await wait_for(lambda: app.selected and app.selected["id"] == app.entries[0]["id"])
+        assert app.goto_request is None
+        played = log.read_text()
+
+        app.query, app.entries = "Second", []  # a search that hides the line asked for
+        app.refresh_history()
+        await wait_for(lambda: len(app.entries) == 1)
+        goto.write(settings.home, folder=older["cwd"])
+        await wait_for(lambda: app.selected["id"] == older["id"])
+        assert app.query is None and app.query_one("#list", ListView).index == 1
+        await wait_for(lambda: tags[-1:] == [older["cwd"]])  # tagged off the event loop
+
+        goto.write(settings.home, folder="/no/such/folder")
+        await wait_for(lambda: any("goto" in n.message for n in app._notifications))
+        assert app.selected["id"] == older["id"] and app.goto_request is None
+
+        await app.push_screen(ThreadsScreen())  # kept until the history screen is back
+        goto.write(settings.home, folder=app.entries[0]["cwd"])
+        await wait_for(lambda: app.goto_request is not None)
+        await asyncio.sleep(0.5)
+        assert app.selected["id"] == older["id"]
+        await app.pop_screen()
+        await wait_for(lambda: app.selected["id"] == app.entries[0]["id"])
+
+        assert not ran and not app.reader.active and log.read_text() == played
+        await pilot.press("q")
+    assert tags[-1] == ""  # unset on quit
 
 
 async def test_speed_keys_leave_live_lines_alone_and_are_remembered(stack):
