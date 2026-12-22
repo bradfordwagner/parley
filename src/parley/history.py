@@ -157,7 +157,7 @@ class History:
             row = self.db.execute(f"SELECT played_at {where} AND id = ?", [*args, through]).fetchone()
             if row:
                 newer = self.db.execute(f"SELECT COUNT(*) {where} AND played_at >= ?", [*args, row["played_at"]])
-                limit = max(limit, newer.fetchone()[0])
+                limit = max(limit, min(newer.fetchone()[0], MAX_LIMIT))
         rows = self.db.execute(f"SELECT * {where} ORDER BY played_at DESC LIMIT ?", [*args, limit])
         return [self._entry(r) for r in rows]
 

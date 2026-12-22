@@ -302,6 +302,8 @@ class ParleyTUI(App):
         except (httpx.HTTPError, ValueError):
             self.sub_title = "parleyd isn't answering (parley start)"
             return
+        if len(entries) <= LIST_LIMIT:
+            self.keep_id = None  # within the usual list: kept, it would grow with every new line
         # The folder goes last: a long path is cut off by the header, and the gateway note must not be.
         folder_label = "folder and below" if self.group_below else "folder"
         self.sub_title = f"{len(entries)} lines" + (f" in {self.repo_filter}" if self.repo_filter else "") + (
@@ -309,14 +311,22 @@ class ParleyTUI(App):
             f" · {folder_label} {short_folder(self.group_dir)}" if self.group_dir else "")
         lv = self.query_one("#list", ListView)
         # The row count too: a search resets self.entries, and no match must still empty the list.
-        if len(lv.children) == len(entries) and [(e["id"], e.get("threads")) for e in entries] == [
-                (e["id"], e.get("threads")) for e in self.entries]:
+        old = [(e["id"], e.get("threads")) for e in self.entries]
+        new = [(e["id"], e.get("threads")) for e in entries]
+        if len(lv.children) == len(entries) and new == old:
             self.go_to(lv, target, request)
             return
+        # A list reaching back to an old line only grows at the top: rebuilding thousands of
+        # rows for each new line would freeze the screen.
+        added = len(new) - len(old)
+        grew = bool(old) and added > 0 and len(lv.children) == len(old) and new[added:] == old
         self.entries = entries
         keep = self.selected["id"] if self.selected else None
-        await lv.clear()
-        await lv.extend([EntryItem(e) for e in entries])
+        if grew:
+            await lv.insert(0, [EntryItem(e) for e in entries[:added]])
+        else:
+            await lv.clear()
+            await lv.extend([EntryItem(e) for e in entries])
         index = next((i for i, e in enumerate(entries) if e["id"] == keep), 0 if entries else None)
         if index is not None:
             lv.index = index
@@ -672,17 +682,16 @@ class ParleyTUI(App):
 
     def action_group(self) -> None:
         """b: only the lines from the highlighted line's folder; again for all of them."""
-        current = self.query_one("#list", ListView).highlighted_child
-        self.keep_id = current.entry["id"] if isinstance(current, EntryItem) else None
+        item = self.query_one("#list", ListView).highlighted_child
         if self.group_dir:
             self.group_dir, self.group_below = None, False
         else:
-            item = self.query_one("#list", ListView).highlighted_child
             folder = item.entry.get("cwd") if isinstance(item, EntryItem) else None
             if not folder:
                 self.notify("This line has no folder to group by")
                 return
             self.group_dir, self.group_below = folder, False
+        self.keep_id = item.entry["id"] if isinstance(item, EntryItem) else None  # stays in view
         self.entries = []
         self.refresh_history()
 
