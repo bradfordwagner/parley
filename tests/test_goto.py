@@ -39,6 +39,14 @@ def test_pane_never_matches_another_tmux_server():
     assert goto.match(entries[:1], ask("%1", "/x"))["id"] == "other"  # on the folder alone
 
 
+def test_folder_matches_in_any_case_where_the_disk_ignores_case(tmp_path):
+    (tmp_path / "Api" / "sub").mkdir(parents=True)
+    if not (tmp_path / "api").exists():
+        pytest.skip("case-sensitive filesystem")
+    entries = [line("sub", str(tmp_path / "Api" / "sub"))]
+    assert goto.match(entries, ask(folder=str(tmp_path / "api")))["id"] == "sub"
+
+
 def test_cli_round_trip(tmp_path, monkeypatch):
     monkeypatch.setenv("PARLEY_HOME", str(tmp_path))
     monkeypatch.setenv("TMUX", "/private/tmp/tmux-1/default,123,0")

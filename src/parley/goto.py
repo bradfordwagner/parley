@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import tempfile
+from functools import cache
 from pathlib import Path
 
 
@@ -53,6 +54,13 @@ def read(home: Path) -> dict[str, str] | None:
     return request if request["pane"] or request["dir"] else None
 
 
+def _same(a: Path, b: str) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
 def match(entries: list[dict], request: dict[str, str]) -> dict | None:
     """The line to select from `entries` (newest first): pane and folder, else folder, else pane.
 
@@ -61,9 +69,15 @@ def match(entries: list[dict], request: dict[str, str]) -> dict | None:
     pane, socket = request["pane"], request["socket"]
     folder = os.path.realpath(request["dir"]) if request["dir"] else ""
 
+    @cache
+    def below(cwd: str) -> bool:
+        real = Path(os.path.realpath(cwd))
+        # samefile too: macOS ignores case, and $PWD keeps the case that was typed.
+        return real.is_relative_to(folder) or any(_same(p, folder) for p in (real, *real.parents))
+
     def in_folder(entry: dict) -> bool:
         cwd = entry.get("cwd") or ""
-        return bool(folder and cwd) and Path(os.path.realpath(cwd)).is_relative_to(folder)
+        return bool(folder and cwd) and below(cwd)
 
     def in_pane(entry: dict) -> bool:
         tmux = entry.get("tmux") or {}

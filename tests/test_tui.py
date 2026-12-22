@@ -217,7 +217,7 @@ async def test_goto_moves_the_selection_without_playing_or_calling_back(stack, m
         goto.write(settings.home, folder=older["cwd"])
         await wait_for(lambda: app.selected["id"] == older["id"])
         assert app.query is None and app.query_one("#list", ListView).index == 1
-        assert tags[-1] == older["cwd"]
+        await wait_for(lambda: tags[-1:] == [older["cwd"]])  # tagged off the event loop
 
         goto.write(settings.home, folder="/no/such/folder")
         await wait_for(lambda: any("goto" in n.message for n in app._notifications))

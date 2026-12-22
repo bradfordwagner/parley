@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 import httpx
@@ -100,7 +101,8 @@ class ParleyTUI(App):
         self.billed_hint = False  # told once that S summarizes history on a gateway
         self.goto_stamp = goto.stamp(s.home)  # a request from before this TUI started is ignored
         self.goto_request: dict[str, str] | None = None  # `parley goto`, not applied yet
-        self.goto_worker = None
+        self.goto_tried = False  # one try at once; after that the history refresh retries it
+        self.tagger = ThreadPoolExecutor(max_workers=1)  # tmux calls, in order, off the event loop
 
     # --- layout ----------------------------------------------------------------------
 
@@ -230,9 +232,10 @@ class ParleyTUI(App):
         if stamp != self.goto_stamp:
             self.goto_stamp = stamp
             self.goto_request = goto.read(self.s.home)
-        idle = self.goto_worker is None or self.goto_worker.is_finished
-        if self.goto_request and self.on_history() and idle:
-            self.goto_worker = self.refresh_history()
+            self.goto_tried = False
+        if self.goto_request and not self.goto_tried and self.on_history():
+            self.goto_tried = True
+            self.refresh_history()
 
     async def find_goto(self) -> str | None:
         """The id of the line the pending request means, clearing filters that would hide it."""
@@ -312,11 +315,13 @@ class ParleyTUI(App):
         if self.selected and self.selected["id"] == event.item.entry["id"]:
             return
         self.selected = event.item.entry
-        goto.tag_pane(self.selected.get("cwd") or "", (self.selected.get("tmux") or {}).get("pane") or "")
+        self.tagger.submit(goto.tag_pane, self.selected.get("cwd") or "",
+                           (self.selected.get("tmux") or {}).get("pane") or "")
         self.load_entry()
 
     def on_unmount(self) -> None:
-        goto.tag_pane()  # unset: this pane is no longer a TUI
+        self.tagger.submit(goto.tag_pane)  # unset: this pane is no longer a TUI
+        self.tagger.shutdown()  # waits for it
 
     @on(ListView.Selected, "#list")
     def _enter(self, event: ListView.Selected) -> None:
