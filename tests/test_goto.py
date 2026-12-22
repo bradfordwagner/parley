@@ -10,6 +10,7 @@ import subprocess
 import pytest
 
 from parley import cli, goto
+from parley.history import History
 
 
 def line(id, cwd="", pane="", socket="/s/a"):
@@ -45,6 +46,34 @@ def test_folder_matches_in_any_case_where_the_disk_ignores_case(tmp_path):
         pytest.skip("case-sensitive filesystem")
     entries = [line("sub", str(tmp_path / "Api" / "sub"))]
     assert goto.match(entries, ask(folder=str(tmp_path / "api")))["id"] == "sub"
+
+
+def test_group_root_is_spelled_as_history_has_it(tmp_path):
+    (tmp_path / "api" / "sub").mkdir(parents=True)
+    (tmp_path / "api-v2").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "api")
+    api, sub = str(tmp_path / "api"), str(tmp_path / "api" / "sub")
+    assert goto.group_root(sub, api) == api == goto.group_root(api, api)
+    assert goto.group_root(sub, str(tmp_path / "link")) == api
+    assert goto.group_root(str(tmp_path / "link" / "sub"), api) == str(tmp_path / "link")
+    assert goto.group_root(str(tmp_path / "api-v2"), api) is None
+    assert goto.group_root(sub, "") is None
+    assert goto.group_root("/gone/api/sub", "/gone/api") == "/gone/api"  # deleted since
+
+
+def test_history_under_a_folder(tmp_path):
+    history = History(tmp_path)
+    folders = ["/a/api", "/a/api/sub/deep", "/a/api-v2", "/a/API/sub", "/a/a_i", "/a/a_i/x", "/a/abi/x",
+               "/a/100%", "/a/100%/x", "/a/1000/x", ""]
+    for n, cwd in enumerate(folders):
+        history.record(id=str(n), repo="api", session="s", kind="stop", via="trim", voice="say", text="t",
+                       original="o", audio=None, cwd=cwd)
+    under = lambda folder: sorted(e.cwd for e in history.list(under=folder))
+    assert under("/a/api") == ["/a/api", "/a/api/sub/deep"]
+    assert under("/a/a_i") == ["/a/a_i", "/a/a_i/x"]
+    assert under("/a/100%") == ["/a/100%", "/a/100%/x"]
+    assert len(under("/")) == len(folders) - 1
+    assert [e.cwd for e in history.list(cwd="/a/api")] == ["/a/api"]
 
 
 def test_cli_round_trip(tmp_path, monkeypatch):

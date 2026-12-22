@@ -104,6 +104,7 @@ class ParleyTUI(App):
         self.repo_filter: str | None = None
         self.query: str | None = None
         self.group_dir: str | None = None  # show only the lines from this folder
+        self.group_below = False  # and from the folders below it (`goto --dir --group`)
         self.selected: dict | None = None
         self.parley_model: dict = {}  # GET /model: what makes live lines and summaries
         self.billed_hint = False  # told once that S summarizes history on a gateway
@@ -260,7 +261,9 @@ class ParleyTUI(App):
         folder = entry.get("cwd") if request["group"] else None
         if folder:  # all of that folder's lines: the other filters would hide some
             self.repo_filter = self.query = None
-            self.group_dir = folder
+            # --dir and everything below it; a line found by its pane alone keeps to its folder.
+            root = goto.group_root(folder, request["dir"])
+            self.group_dir, self.group_below = root or folder, root is not None
             return entry["id"]
         if request["group"]:
             self.notify("goto: that line has no folder to group by", severity="warning")
@@ -269,11 +272,13 @@ class ParleyTUI(App):
             r.raise_for_status()
             if entry["id"] not in [e["id"] for e in r.json()]:
                 self.repo_filter = self.query = self.group_dir = None
+                self.group_below = False
         return entry["id"]
 
     def history_params(self) -> dict:
         """What the list asks parleyd for: the newest lines that pass the filters."""
-        filters = {"repo": self.repo_filter, "q": self.query, "cwd": self.group_dir}
+        filters = {"repo": self.repo_filter, "q": self.query,
+                   "under" if self.group_below else "cwd": self.group_dir}
         return {"limit": 200, **{k: v for k, v in filters.items() if v}}
 
     @work(exclusive=True, group="history")
@@ -295,7 +300,8 @@ class ParleyTUI(App):
         # The folder goes last: a long path is cut off by the header, and the gateway note must not be.
         self.sub_title = f"{len(entries)} lines" + (f" in {self.repo_filter}" if self.repo_filter else "") + (
             f" matching '{self.query}'" if self.query else "") + self.model_note() + (
-            f" · folder {short_folder(self.group_dir)}" if self.group_dir else "")
+            f" · folder {short_folder(self.group_dir)}" + (" and below" if self.group_below else "")
+            if self.group_dir else "")
         lv = self.query_one("#list", ListView)
         # The row count too: a search resets self.entries, and no match must still empty the list.
         if len(lv.children) == len(entries) and [(e["id"], e.get("threads")) for e in entries] == [
@@ -661,14 +667,14 @@ class ParleyTUI(App):
     def action_group(self) -> None:
         """b: only the lines from the highlighted line's folder; again for all of them."""
         if self.group_dir:
-            self.group_dir = None
+            self.group_dir, self.group_below = None, False
         else:
             item = self.query_one("#list", ListView).highlighted_child
             folder = item.entry.get("cwd") if isinstance(item, EntryItem) else None
             if not folder:
                 self.notify("This line has no folder to group by")
                 return
-            self.group_dir = folder
+            self.group_dir, self.group_below = folder, False
         self.entries = []
         self.refresh_history()
 

@@ -282,6 +282,32 @@ async def test_folder_group_from_the_b_key_and_from_goto(stack):
         await pilot.press("q")
 
 
+async def test_goto_group_takes_in_the_folders_below(stack):
+    settings, sock, log, _ = stack
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    async with app.run_test(size=(120, 30)) as pilot:
+        await wait_for(lambda: len(app.entries) == 2 and app.mpv.connected)
+        notes, api = app.entries
+        root = str(Path(api["cwd"]).parent)  # src, holding api and notes
+        httpx.post(f"http://127.0.0.1:{settings.port}/enqueue",
+                   json={"session": "d", "repo": "src", "kind": "stop", "text": "At the root.", "cwd": root})
+        await wait_for(lambda: len(app.entries) == 3, timeout=20)
+
+        app.query, app.entries = "pager", []
+        app.refresh_history()
+        await wait_for(lambda: len(app.entries) == 1)
+        goto.write(settings.home, folder=root, group=True)
+        await wait_for(lambda: len(app.entries) == 3 and app.group_dir == root and "and below" in app.sub_title)
+
+        goto.write(settings.home, folder=api["cwd"], group=True)  # siblings are out
+        await wait_for(lambda: [e["id"] for e in app.entries] == [api["id"]])
+
+        await pilot.press("b")
+        await wait_for(lambda: len(app.entries) == 3)
+        assert app.group_dir is None and not app.group_below
+        await pilot.press("q")
+
+
 async def test_speed_keys_leave_live_lines_alone_and_are_remembered(stack):
     from parley import tui_settings
     settings, sock, log, _ = stack
