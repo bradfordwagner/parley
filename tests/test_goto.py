@@ -52,13 +52,15 @@ def test_cli_round_trip(tmp_path, monkeypatch):
     monkeypatch.setenv("TMUX", "/private/tmp/tmux-1/default,123,0")
     monkeypatch.chdir(tmp_path)
     cli.main(["goto", "--pane", "%7", "--dir", "api"])
-    assert goto.read(tmp_path) == {"pane": "%7", "dir": str(tmp_path / "api"), "socket": "/private/tmp/tmux-1/default"}
-    cli.main(["goto", "--dir", "/src"])
-    assert json.loads(goto.path(tmp_path).read_text()) == {"pane": "", "dir": "/src", "socket": ""}
+    assert goto.read(tmp_path) == {"pane": "%7", "dir": str(tmp_path / "api"), "socket": "/private/tmp/tmux-1/default",
+                                  "group": False}
+    cli.main(["goto", "--dir", "/src", "--group"])
+    assert json.loads(goto.path(tmp_path).read_text()) == {"pane": "", "dir": "/src", "socket": "", "group": True}
     assert not list(tmp_path.glob("*.tmp"))
-    with pytest.raises(SystemExit) as exit_:
-        cli.main(["goto"])
-    assert exit_.value.code == 2
+    for args in (["goto"], ["goto", "--group"]):  # --group alone names no line
+        with pytest.raises(SystemExit) as exit_:
+            cli.main(args)
+        assert exit_.value.code == 2
 
 
 @pytest.mark.skipif(not shutil.which("tmux"), reason="no tmux")

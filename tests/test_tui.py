@@ -236,6 +236,36 @@ async def test_goto_moves_the_selection_without_playing_or_calling_back(stack, m
     assert tags[-1] == ""  # unset on quit
 
 
+async def test_folder_group_from_the_b_key_and_from_goto(stack):
+    settings, sock, log, _ = stack
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    async with app.run_test(size=(120, 30)) as pilot:
+        await wait_for(lambda: len(app.entries) == 2 and app.mpv.connected)
+        newer, older = app.entries
+        await wait_for(lambda: app.selected and app.selected["id"] == newer["id"])
+        played = log.read_text()
+
+        await pilot.press("b")
+        await wait_for(lambda: [e["id"] for e in app.entries] == [newer["id"]] and "folder " in app.sub_title)
+        await pilot.press("b")
+        await wait_for(lambda: len(app.entries) == 2)
+
+        await pilot.press("b")
+        await wait_for(lambda: len(app.entries) == 1)
+        goto.write(settings.home, folder=older["cwd"])  # without --group: the group gives way
+        await wait_for(lambda: app.selected["id"] == older["id"] and len(app.entries) == 2)
+        assert app.group_dir is None
+
+        app.query, app.entries = "pager", []
+        app.refresh_history()
+        await wait_for(lambda: len(app.entries) == 1)
+        goto.write(settings.home, folder=newer["cwd"], group=True)
+        await wait_for(lambda: [e["id"] for e in app.entries] == [newer["id"]] and app.selected["id"] == newer["id"])
+        assert app.group_dir == newer["cwd"] and app.query is None
+        assert not app.reader.active and log.read_text() == played
+        await pilot.press("q")
+
+
 async def test_speed_keys_leave_live_lines_alone_and_are_remembered(stack):
     from parley import tui_settings
     settings, sock, log, _ = stack

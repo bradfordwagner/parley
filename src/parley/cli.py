@@ -4,7 +4,7 @@
     parley restart [PIECE]
     parley status                                  one row per piece; exits non-zero if anything is down
     parley mute | unmute | flush | say TEXT
-    parley goto [--pane ID] [--dir FOLDER]         move an open TUI to that session's line
+    parley goto [--pane ID] [--dir FOLDER] [--group]   move an open TUI to that session's line
 
     parley models                                  this Mac, the recommended tier, models in use and on disk
     parley models use --summary REPO [--thread REPO|off]   download if needed, save to ~/.parley/env
@@ -338,7 +338,8 @@ def main(argv: list[str] | None = None) -> None:
     pg = sub.add_parser("goto", help="move an open TUI to a session's line (by tmux pane, folder or both)")
     pg.add_argument("--pane", metavar="ID", default="", help="tmux pane id, such as %%7")
     pg.add_argument("--dir", metavar="FOLDER", default="", help="the session's folder, or one above it")
-    pg.set_defaults(fn=lambda args, s: goto.write(s.home, args.pane, args.dir))
+    pg.add_argument("--group", action="store_true", help="also show only the lines from that line's folder")
+    pg.set_defaults(fn=lambda args, s: goto.write(s.home, args.pane, args.dir, args.group))
     pp = sub.add_parser("player", help="run the player loop (the launchd agent runs this)")
     pp.set_defaults(fn=lambda args, s: __import__("parley.player", fromlist=["main"]).main(s))
     pr = sub.add_parser("roots", help="folders deep-dive threads may read (read-only)")

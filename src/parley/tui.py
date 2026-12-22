@@ -16,6 +16,7 @@ import asyncio
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from pathlib import Path
 
 import httpx
 from textual import on, work
@@ -45,6 +46,11 @@ class EntryItem(ListItem):
         repo = entry.get("repo") or "parley"
         mark = f"[#ff8a4c]◆{entry['threads']}[/] " if entry.get("threads") else ""
         super().__init__(Label(f"[dim]{when(entry['played_at'])}[/dim] [b]{escape(repo)}[/b] {mark} {escape(entry['text'])}"))
+
+
+def short_folder(folder: str) -> str:
+    path = Path(folder)
+    return f"~/{path.relative_to(Path.home())}" if path.is_relative_to(Path.home()) else folder
 
 
 class ParleyTUI(App):
@@ -77,6 +83,7 @@ class ParleyTUI(App):
         Binding("f", "follow", "follow", show=False),
         Binding("Z", "maximize", "maximize"),
         Binding("r", "repo", "repo filter"),
+        Binding("b", "group", "folder group"),
         Binding("slash", "search", "search"),
         Binding("t", "thread", "thread"),
         Binding("T", "threads", "all threads"),
@@ -96,11 +103,12 @@ class ParleyTUI(App):
         self.entries: list[dict] = []
         self.repo_filter: str | None = None
         self.query: str | None = None
+        self.group_dir: str | None = None  # show only the lines from this folder
         self.selected: dict | None = None
         self.parley_model: dict = {}  # GET /model: what makes live lines and summaries
         self.billed_hint = False  # told once that S summarizes history on a gateway
         self.goto_stamp = goto.stamp(s.home)  # a request from before this TUI started is ignored
-        self.goto_request: dict[str, str] | None = None  # `parley goto`, not applied yet
+        self.goto_request: dict | None = None  # `parley goto`, not applied yet
         self.goto_tried = False  # one try at once; after that the history refresh retries it
         self.tagger = ThreadPoolExecutor(max_workers=1)  # tmux calls, in order, off the event loop
 
@@ -249,14 +257,22 @@ class ParleyTUI(App):
                 self.notify(f"goto: no line for {request['dir'] or 'pane ' + request['pane']}",
                             severity="warning", markup=False)
             return None
-        if self.repo_filter or self.query:
-            params = {"limit": 200, **({"repo": self.repo_filter} if self.repo_filter else {}),
-                      **({"q": self.query} if self.query else {})}
-            r = await self.http.get("/history", params=params)
+        if request["group"]:  # all of that folder's lines: the other filters would hide some
+            self.repo_filter = self.query = None
+            self.group_dir = entry.get("cwd") or None
+            if not self.group_dir:
+                self.notify("goto: that line has no folder to group by", severity="warning")
+        elif self.repo_filter or self.query or self.group_dir:
+            r = await self.http.get("/history", params=self.history_params())
             r.raise_for_status()
             if entry["id"] not in [e["id"] for e in r.json()]:
-                self.repo_filter = self.query = None
+                self.repo_filter = self.query = self.group_dir = None
         return entry["id"]
+
+    def history_params(self) -> dict:
+        """What the list asks parleyd for: the newest lines that pass the filters."""
+        filters = {"repo": self.repo_filter, "q": self.query, "cwd": self.group_dir}
+        return {"limit": 200, **{k: v for k, v in filters.items() if v}}
 
     @work(exclusive=True, group="history")
     async def refresh_history(self) -> None:
@@ -267,20 +283,16 @@ class ParleyTUI(App):
                 target = await self.find_goto()
             except (httpx.HTTPError, ValueError):
                 pass  # still pending: tried again
-        params = {"limit": 200}
-        if self.repo_filter:
-            params["repo"] = self.repo_filter
-        if self.query:
-            params["q"] = self.query
         try:
-            r = await self.http.get("/history", params=params)
+            r = await self.http.get("/history", params=self.history_params())
             r.raise_for_status()
             entries = r.json()
         except (httpx.HTTPError, ValueError):
             self.sub_title = "parleyd isn't answering (parley start)"
             return
         self.sub_title = f"{len(entries)} lines" + (f" in {self.repo_filter}" if self.repo_filter else "") + (
-            f" matching '{self.query}'" if self.query else "") + self.model_note()
+            f" matching '{self.query}'" if self.query else "") + (
+            f" · folder {short_folder(self.group_dir)}" if self.group_dir else "") + self.model_note()
         lv = self.query_one("#list", ListView)
         # The row count too: a search resets self.entries, and no match must still empty the list.
         if len(lv.children) == len(entries) and [(e["id"], e.get("threads")) for e in entries] == [
@@ -598,7 +610,7 @@ class ParleyTUI(App):
 
     def check_action(self, action: str, parameters: tuple) -> bool | None:
         # History-only keys do nothing on a thread screen (which has its own for the rest).
-        if action in ("thread", "threads", "repo", "search", "read", "read_all", "summary", "cursor", "toggle_focus", "quit_tui", "pick_model", "maximize"):
+        if action in ("thread", "threads", "repo", "search", "group", "read", "read_all", "summary", "cursor", "toggle_focus", "quit_tui", "pick_model", "maximize"):
             return self.on_history()
         return True
 
@@ -640,6 +652,20 @@ class ParleyTUI(App):
         repos = sorted({e.get("repo") or "parley" for e in self.entries} | ({self.repo_filter} if self.repo_filter else set()))
         cycle = [None, *repos]
         self.repo_filter = cycle[(cycle.index(self.repo_filter) + 1) % len(cycle)]
+        self.entries = []
+        self.refresh_history()
+
+    def action_group(self) -> None:
+        """b: only the lines from the highlighted line's folder; again for all of them."""
+        if self.group_dir:
+            self.group_dir = None
+        else:
+            item = self.query_one("#list", ListView).highlighted_child
+            folder = item.entry.get("cwd") if isinstance(item, EntryItem) else None
+            if not folder:
+                self.notify("This line has no folder to group by")
+                return
+            self.group_dir = folder
         self.entries = []
         self.refresh_history()
 

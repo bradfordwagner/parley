@@ -19,13 +19,14 @@ def path(home: Path) -> Path:
     return home / "goto.json"
 
 
-def write(home: Path, pane: str = "", folder: str = "") -> None:
+def write(home: Path, pane: str = "", folder: str = "", group: bool = False) -> None:
     """Write the request in one step, so the TUI never reads half of one."""
     request = {
         "pane": pane,
         "dir": os.path.abspath(os.path.expanduser(folder)) if folder else "",
         # Pane ids are only unique within one tmux server.
         "socket": os.environ.get("TMUX", "").split(",")[0] if pane else "",
+        "group": group,  # show only the lines from the found line's folder
     }
     home.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=home, prefix="goto.", suffix=".tmp")
@@ -45,10 +46,11 @@ def stamp(home: Path) -> int | None:
         return None
 
 
-def read(home: Path) -> dict[str, str] | None:
+def read(home: Path) -> dict | None:
     try:
         data = json.loads(path(home).read_text())
         request = {k: str(data.get(k) or "") for k in ("pane", "dir", "socket")}
+        request["group"] = data.get("group") is True
     except (OSError, ValueError, AttributeError):
         return None
     return request if request["pane"] or request["dir"] else None
@@ -61,7 +63,7 @@ def _same(a: Path, b: str) -> bool:
         return False
 
 
-def match(entries: list[dict], request: dict[str, str]) -> dict | None:
+def match(entries: list[dict], request: dict) -> dict | None:
     """The line to select from `entries` (newest first): pane and folder, else folder, else pane.
 
     The folder beats the pane because tmux reuses pane ids after a server restart.
