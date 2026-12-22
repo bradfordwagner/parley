@@ -26,7 +26,7 @@ def write(home: Path, pane: str = "", folder: str = "", group: bool = False) -> 
         "dir": os.path.abspath(os.path.expanduser(folder)) if folder else "",
         # Pane ids are only unique within one tmux server.
         "socket": os.environ.get("TMUX", "").split(",")[0] if pane else "",
-        "group": group,  # show only the lines from the found line's folder
+        "group": group,  # show only the folder's lines: with dir, subfolders too
     }
     home.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=home, prefix="goto.", suffix=".tmp")
@@ -61,6 +61,20 @@ def _same(a: Path, b: str) -> bool:
         return os.path.samefile(a, b)
     except OSError:
         return False
+
+
+def group_root(cwd: str, folder: str) -> str | None:
+    """`cwd` or the parent of it that is `folder`, spelled as history has it; None if neither is.
+
+    The request may spell the folder differently (case on macOS, a symlink), and parleyd
+    compares the stored text.
+    """
+    if not cwd or not folder:
+        return None
+    real = os.path.realpath(folder)
+    path = Path(cwd)
+    return next((str(p) for p in (path, *path.parents)
+                 if os.path.realpath(p) == real or _same(p, real)), None)
 
 
 def match(entries: list[dict], request: dict) -> dict | None:

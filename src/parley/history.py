@@ -133,7 +133,7 @@ class History:
         return self._entry(row) if row else None
 
     def list(self, repo: str | None = None, query: str | None = None, limit: int = 100,
-             cwd: str | None = None) -> list[Entry]:
+             cwd: str | None = None, under: str | None = None) -> list[Entry]:
         sql, args = "SELECT * FROM history WHERE 1=1", []
         if repo:
             sql += " AND repo = ?"
@@ -141,6 +141,13 @@ class History:
         if cwd:
             sql += " AND cwd = ?"
             args.append(cwd)
+        if under:
+            # That folder or below it. Compared as text, not with LIKE: "_" and "%" are
+            # ordinary in paths, and the "/" keeps /a/api from matching /a/api-v2.
+            under = under.rstrip("/") or "/"  # a trailing "/" must not lose the folder itself
+            inside = under.rstrip("/") + "/"
+            sql += " AND (cwd = ? OR substr(cwd, 1, length(?)) = ?)"
+            args += [under, inside, inside]
         if query:
             sql += " AND (text LIKE ? OR original LIKE ?)"
             args += [f"%{query}%", f"%{query}%"]

@@ -216,7 +216,7 @@ The other direction: a script moves an open `parley tui` to a session's line.
 parley goto --pane "$TMUX_PANE" --dir "$PWD"
 ```
 
-Give `--pane`, `--dir` or both. Add `--group` to also show only the lines from that line's folder. The folder wins over the pane, and a line in a folder below `--dir` counts. The TUI only selects the line: nothing plays and no callback runs.
+Give `--pane`, `--dir` or both. Add `--group` to also show only that folder's lines: with `--dir`, the folder and everything below it; with `--pane` alone, the line's exact folder. `b` shows all lines again. The folder wins over the pane, and a line in a folder below `--dir` counts. The TUI only selects the line: nothing plays and no callback runs.
 
 In tmux, the TUI also sets `@parley_dir` and `@parley_pane` on its own pane to match the selected line, so a script can read them with `tmux display-message -p -t <pane> '#{@parley_dir}'`.
 

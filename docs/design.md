@@ -229,7 +229,7 @@ The queue is a folder of files, not Redis: plenty for one machine and it survive
 
 | Endpoint | Returns |
 | --- | --- |
-| `GET /history?repo=&q=&cwd=&limit=` | Played lines, newest first (`q` searches the spoken line and the original message; `cwd` keeps one folder's lines) |
+| `GET /history?repo=&q=&cwd=&under=&limit=` | Played lines, newest first (`q` searches the spoken line and the original message; `cwd` keeps one folder's lines; `under` keeps a folder's and those below it) |
 | `GET /history/{id}` | One record, with the original message and timings |
 | `GET /history/{id}/audio` | The clip that was played (made on demand for a `say` line; 503 if Kokoro is down) |
 | `GET /history/{id}/timings` | The spoken sentence and its word list with start and end times |
@@ -283,7 +283,7 @@ At least one of `--pane` and `--dir` is required. The command writes `~/.parley/
 
 - **Watching:** the TUI checks the file's modification time every 0.25 s and ignores a request written before it started. Every open TUI follows it. If parleyd doesn't answer, the request is kept and tried again with the 3 s history refresh.
 - **Matching:** the newest 200 lines, ignoring the repo filter and search. The first of these wins, newest line first: pane and folder; folder (the line's `cwd` is it or below it); pane. The folder beats the pane because tmux reuses pane ids after a server restart. A pane never matches a line from a different tmux socket.
-- **`--group`:** also narrows the list to the found line's folder (as `b` does), clearing the repo filter and search so all of that folder's lines show. A found line with no folder is selected as without `--group`, with a notice.
+- **`--group`:** also narrows the list, clearing the repo filter and search so all of the group's lines show. With `--dir`, the group is that folder and everything below it, since one session moves between its root and subfolders; it is filtered by the spelling history has (the found line's `cwd`, or the parent of it that is the same folder as `--dir`). Without `--dir`, or when the line was found by its pane alone outside `--dir`, the group is the line's exact folder, as with `b`. The header names the grouped folder, and `b` clears the group. A found line with no folder is selected as without `--group`, with a notice.
 - **Selecting:** without `--group`, the repo filter, search and folder group are cleared only if they hide the line. Selecting plays nothing and runs no callback (as with `j`/`k`, a replay of the previous line stops). With no match, the TUI shows a notice and stays put. On a thread screen or a panel, the request waits until the history screen is back.
 - **Pane options:** when the TUI runs in tmux (`$TMUX_PANE`), each new selection sets `@parley_dir` (the line's `cwd`) and `@parley_pane` (the line's tmux pane) on the TUI's own pane with `tmux set-option -p`; an empty value is unset, and quitting unsets both.
 
@@ -637,7 +637,7 @@ Work through the milestones in order; each one ends in something you can hear or
 
 - [x] **M11: `parley goto`.** A script moves an open TUI to a session's line by tmux pane, folder or both, and the TUI notes its selected line on its own tmux pane. *Done when:* `parley goto` moves the selection, even out of a search, with no audio and no callback, and `@parley_dir` and `@parley_pane` follow the selection and are unset on quit.
 
-- [x] **M12: Folder groups.** `b` in the history list shows only the highlighted line's folder, and `parley goto --group` does the same for the line it finds. A group is the lines whose `cwd` is exactly that folder, across Claude sessions; roll-up lines have none. *Done when:* `b` narrows the list and restores it, and `parley goto --group` shows only the found line's folder, even out of a search.
+- [x] **M12: Folder groups.** `b` in the history list shows only the highlighted line's folder, and `parley goto --group` does the same for the line it finds. A group is the lines whose `cwd` is exactly that folder, across Claude sessions; `parley goto --dir F --group` takes in `F` and the folders below it. Roll-up lines have no folder. *Done when:* `b` narrows the list and restores it, and `parley goto --group` shows only that group, even out of a search, with subfolders of `--dir` in it and sibling folders out.
 
 ## Open questions
 

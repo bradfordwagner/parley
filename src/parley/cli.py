@@ -338,7 +338,7 @@ def main(argv: list[str] | None = None) -> None:
     pg = sub.add_parser("goto", help="move an open TUI to a session's line (by tmux pane, folder or both)")
     pg.add_argument("--pane", metavar="ID", default="", help="tmux pane id, such as %%7")
     pg.add_argument("--dir", metavar="FOLDER", default="", help="the session's folder, or one above it")
-    pg.add_argument("--group", action="store_true", help="also show only the lines from that line's folder")
+    pg.add_argument("--group", action="store_true", help="also show only that folder's lines (with --dir, its subfolders too)")
     pg.set_defaults(fn=lambda args, s: goto.write(s.home, args.pane, args.dir, args.group))
     pp = sub.add_parser("player", help="run the player loop (the launchd agent runs this)")
     pp.set_defaults(fn=lambda args, s: __import__("parley.player", fromlist=["main"]).main(s))
