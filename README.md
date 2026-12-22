@@ -37,7 +37,7 @@ brew install mpv jq uv espeak-ng
 
 - `mpv`: plays every clip through one instance.
 - `jq`: parses hook JSON in `parley-hook`.
-- `uv`: Python 3.12+ toolchain for the CLI, TUI and the MLX model servers.
+- `uv`: Python 3.12+ toolchain for the CLI, TUI and the MLX model servers. It downloads its own Python (once, into `uv python dir`), so parley neither needs nor uses a Homebrew Python, and `brew upgrade` can't break it.
 - `espeak-ng`: phonemizer that Kokoro needs.
 
 parley runs its own Kokoro-FastAPI instance, separate from any other local Kokoro (for example VoiceMode's on port 8880). `scripts/install-host.sh` sets it up, installs MLX in its own environment, recommends Qwen models for your Mac's memory and downloads them from Hugging Face into `~/.parley/models`. Run `parley bench` to measure them on your machine.
