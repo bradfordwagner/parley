@@ -5,6 +5,9 @@ loadfile fetches the URL (or reads the file), appends "start <t> <content>" to
 $FAKE_MPV_LOG, "plays" for $FAKE_MPV_SECONDS (default 0.3), appends "end <t>", and
 emits start-file / end-file. Properties time-pos, pause, speed and duration are kept
 and reported to observers. seek, set_property and stop work.
+
+It exits when the process that started it dies, so a killed player or test run
+leaves nothing behind.
 """
 
 import asyncio
@@ -121,9 +124,11 @@ async def main():
     sock = next(a.split("=", 1)[1] for a in sys.argv if a.startswith("--input-ipc-server="))
     if os.path.exists(sock):
         os.unlink(sock)
+    parent = os.getppid()
     server = await asyncio.start_unix_server(handle, path=sock)
     async with server:
-        await server.serve_forever()
+        while os.getppid() == parent:
+            await asyncio.sleep(0.5)
 
 
 if __name__ == "__main__":
