@@ -69,7 +69,7 @@ def test_history_under_a_folder(tmp_path):
         history.record(id=str(n), repo="api", session="s", kind="stop", via="trim", voice="say", text="t",
                        original="o", audio=None, cwd=cwd)
     under = lambda folder: sorted(e.cwd for e in history.list(under=folder))
-    assert under("/a/api") == ["/a/api", "/a/api/sub/deep"]
+    assert under("/a/api") == ["/a/api", "/a/api/sub/deep"] == under("/a/api/")
     assert under("/a/a_i") == ["/a/a_i", "/a/a_i/x"]
     assert under("/a/100%") == ["/a/100%", "/a/100%/x"]
     assert len(under("/")) == len(folders) - 1

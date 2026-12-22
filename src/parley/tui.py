@@ -298,10 +298,10 @@ class ParleyTUI(App):
             self.sub_title = "parleyd isn't answering (parley start)"
             return
         # The folder goes last: a long path is cut off by the header, and the gateway note must not be.
+        folder_label = "folder and below" if self.group_below else "folder"
         self.sub_title = f"{len(entries)} lines" + (f" in {self.repo_filter}" if self.repo_filter else "") + (
             f" matching '{self.query}'" if self.query else "") + self.model_note() + (
-            f" · folder {short_folder(self.group_dir)}" + (" and below" if self.group_below else "")
-            if self.group_dir else "")
+            f" · {folder_label} {short_folder(self.group_dir)}" if self.group_dir else "")
         lv = self.query_one("#list", ListView)
         # The row count too: a search resets self.entries, and no match must still empty the list.
         if len(lv.children) == len(entries) and [(e["id"], e.get("threads")) for e in entries] == [

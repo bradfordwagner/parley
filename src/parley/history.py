@@ -144,6 +144,7 @@ class History:
         if under:
             # That folder or below it. Compared as text, not with LIKE: "_" and "%" are
             # ordinary in paths, and the "/" keeps /a/api from matching /a/api-v2.
+            under = under.rstrip("/") or "/"  # a trailing "/" must not lose the folder itself
             inside = under.rstrip("/") + "/"
             sql += " AND (cwd = ? OR substr(cwd, 1, length(?)) = ?)"
             args += [under, inside, inside]

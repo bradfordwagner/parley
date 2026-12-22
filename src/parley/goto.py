@@ -26,7 +26,7 @@ def write(home: Path, pane: str = "", folder: str = "", group: bool = False) -> 
         "dir": os.path.abspath(os.path.expanduser(folder)) if folder else "",
         # Pane ids are only unique within one tmux server.
         "socket": os.environ.get("TMUX", "").split(",")[0] if pane else "",
-        "group": group,  # show only the lines from the found line's folder
+        "group": group,  # show only the folder's lines: with dir, subfolders too
     }
     home.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=home, prefix="goto.", suffix=".tmp")
