@@ -76,6 +76,19 @@ def test_history_under_a_folder(tmp_path):
     assert [e.cwd for e in history.list(cwd="/a/api")] == ["/a/api"]
 
 
+def test_history_through_reaches_back_to_a_line(tmp_path):
+    history = History(tmp_path)
+    for n in range(10):
+        history.record(id=str(n), repo="web" if n % 2 else "api", session="s", kind="stop", via="trim",
+                       voice="say", text="t", original="o", audio=None, played_at=1000 + n)
+    ids = lambda **kw: [e.id for e in history.list(limit=3, **kw)]
+    assert ids(through="4") == ["9", "8", "7", "6", "5", "4"]
+    assert ids(through="8") == ["9", "8", "7"]  # already there
+    assert ids(through="2", repo="api") == ["8", "6", "4", "2"]
+    assert ids(through="1", repo="api") == ["8", "6", "4"]  # filtered out: no reason to reach back
+    assert ids(through="gone") == ["9", "8", "7"]
+
+
 def test_cli_round_trip(tmp_path, monkeypatch):
     monkeypatch.setenv("PARLEY_HOME", str(tmp_path))
     monkeypatch.setenv("TMUX", "/private/tmp/tmux-1/default,123,0")

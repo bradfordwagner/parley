@@ -229,7 +229,7 @@ The queue is a folder of files, not Redis: plenty for one machine and it survive
 
 | Endpoint | Returns |
 | --- | --- |
-| `GET /history?repo=&q=&cwd=&under=&limit=` | Played lines, newest first (`q` searches the spoken line and the original message; `cwd` keeps one folder's lines; `under` keeps a folder's and those below it) |
+| `GET /history?repo=&q=&cwd=&under=&limit=&through=` | Played lines, newest first (`q` searches the spoken line and the original message; `cwd` keeps one folder's lines; `under` keeps a folder's and those below it; `through` goes back past `limit` as far as that line, if it passes the filters; `limit` is at most 10,000) |
 | `GET /history/{id}` | One record, with the original message and timings |
 | `GET /history/{id}/audio` | The clip that was played (made on demand for a `say` line; 503 if Kokoro is down) |
 | `GET /history/{id}/timings` | The spoken sentence and its word list with start and end times |
@@ -282,7 +282,7 @@ At least one of `--pane` and `--dir` is required. The command writes `~/.parley/
 `dir` is made absolute. `socket` is the first comma field of the caller's `$TMUX`, set only with `--pane`. A value not given is empty.
 
 - **Watching:** the TUI checks the file's modification time every 0.25 s and ignores a request written before it started. Every open TUI follows it. If parleyd doesn't answer, the request is kept and tried again with the 3 s history refresh.
-- **Matching:** the newest 200 lines, ignoring the repo filter and search. The first of these wins, newest line first: pane and folder; folder (the line's `cwd` is it or below it); pane. The folder beats the pane because tmux reuses pane ids after a server restart. A pane never matches a line from a different tmux socket.
+- **Matching:** all of history (up to 10,000 lines), ignoring the repo filter and search. The first of these wins, newest line first: pane and folder; folder (the line's `cwd` is it or below it); pane. The folder beats the pane because tmux reuses pane ids after a server restart. A pane never matches a line from a different tmux socket. The list shows the newest 200 lines and reaches further back when the found line is older, until the repo filter or search changes.
 - **`--group`:** also narrows the list, clearing the repo filter and search so all of the group's lines show. With `--dir`, the group is that folder and everything below it, since one session moves between its root and subfolders; it is filtered by the spelling history has (the found line's `cwd`, or the parent of it that is the same folder as `--dir`). Without `--dir`, or when the line was found by its pane alone outside `--dir`, the group is the line's exact folder, as with `b`. The header names the grouped folder, and `b` clears the group. A found line with no folder is selected as without `--group`, with a notice.
 - **Selecting:** without `--group`, the repo filter, search and folder group are cleared only if they hide the line. Selecting plays nothing and runs no callback (as with `j`/`k`, a replay of the previous line stops). With no match, the TUI shows a notice and stays put. On a thread screen or a panel, the request waits until the history screen is back.
 - **Pane options:** when the TUI runs in tmux (`$TMUX_PANE`), each new selection sets `@parley_dir` (the line's `cwd`) and `@parley_pane` (the line's tmux pane) on the TUI's own pane with `tmux set-option -p`; an empty value is unset, and quitting unsets both.

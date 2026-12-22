@@ -308,6 +308,24 @@ async def test_goto_group_takes_in_the_folders_below(stack):
         await pilot.press("q")
 
 
+async def test_goto_reaches_a_line_older_than_the_list(stack, monkeypatch):
+    settings, sock, log, _ = stack
+    monkeypatch.setattr("parley.tui.LIST_LIMIT", 1)
+    older = httpx.get(f"http://127.0.0.1:{settings.port}/history").json()[1]
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    async with app.run_test(size=(120, 30)) as pilot:
+        await wait_for(lambda: len(app.entries) == 1 and app.mpv.connected)
+        goto.write(settings.home, folder=older["cwd"])
+        await wait_for(lambda: app.selected["id"] == older["id"] and len(app.entries) == 2)
+        app.refresh_history()  # it stays in the list
+        await asyncio.sleep(0.5)
+        assert app.selected["id"] == older["id"] and len(app.entries) == 2
+
+        await pilot.press("b")  # still in view in its folder
+        await wait_for(lambda: [e["id"] for e in app.entries] == [older["id"]])
+        await pilot.press("q")
+
+
 async def test_speed_keys_leave_live_lines_alone_and_are_remembered(stack):
     from parley import tui_settings
     settings, sock, log, _ = stack

@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 MAX_ORIGINAL_CHARS = 20_000
+MAX_LIMIT = 10_000  # lines in one answer; `parley goto` searches this many
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS history (
@@ -133,27 +134,32 @@ class History:
         return self._entry(row) if row else None
 
     def list(self, repo: str | None = None, query: str | None = None, limit: int = 100,
-             cwd: str | None = None, under: str | None = None) -> list[Entry]:
-        sql, args = "SELECT * FROM history WHERE 1=1", []
+             cwd: str | None = None, under: str | None = None, through: str | None = None) -> list[Entry]:
+        where, args = "FROM history WHERE 1=1", []
         if repo:
-            sql += " AND repo = ?"
+            where += " AND repo = ?"
             args.append(repo)
         if cwd:
-            sql += " AND cwd = ?"
+            where += " AND cwd = ?"
             args.append(cwd)
         if under:
             # That folder or below it. Compared as text, not with LIKE: "_" and "%" are
             # ordinary in paths, and the "/" keeps /a/api from matching /a/api-v2.
             under = under.rstrip("/") or "/"  # a trailing "/" must not lose the folder itself
             inside = under.rstrip("/") + "/"
-            sql += " AND (cwd = ? OR substr(cwd, 1, length(?)) = ?)"
+            where += " AND (cwd = ? OR substr(cwd, 1, length(?)) = ?)"
             args += [under, inside, inside]
         if query:
-            sql += " AND (text LIKE ? OR original LIKE ?)"
+            where += " AND (text LIKE ? OR original LIKE ?)"
             args += [f"%{query}%", f"%{query}%"]
-        sql += " ORDER BY played_at DESC LIMIT ?"
-        args.append(max(1, min(limit, 1000)))
-        return [self._entry(r) for r in self.db.execute(sql, args)]
+        limit = max(1, min(limit, MAX_LIMIT))
+        if through:  # long enough a list to hold this line too, if it passes the filters
+            row = self.db.execute(f"SELECT played_at {where} AND id = ?", [*args, through]).fetchone()
+            if row:
+                newer = self.db.execute(f"SELECT COUNT(*) {where} AND played_at >= ?", [*args, row["played_at"]])
+                limit = max(limit, newer.fetchone()[0])
+        rows = self.db.execute(f"SELECT * {where} ORDER BY played_at DESC LIMIT ?", [*args, limit])
+        return [self._entry(r) for r in rows]
 
     def audio_path(self, entry: Entry) -> Path | None:
         if entry.audio is None:
