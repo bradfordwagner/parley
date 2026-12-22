@@ -13,6 +13,7 @@ Esc (or the end of the reading) releases the hold, and live lines resume.
 from __future__ import annotations
 
 import asyncio
+import sys
 from datetime import datetime
 
 import httpx
@@ -23,12 +24,13 @@ from textual.containers import Horizontal, Vertical
 from textual.widget import Widget
 from textual.widgets import Footer, Header, Input, Label, ListItem, ListView, Static
 
+from . import callback, control
 from . import tui_settings as ts
 from .config import Settings
 from . import voices as voices_mod
 from .mpv import MPV, MPVError, socket_path
 from .tui_doc import Block, escape, Doc, Reader, SummaryBar, current_word, pending_sections, prepare_sections, transcript_markup  # noqa: F401  (re-exported for tests)
-from .tui_thread import PickerModal, SettingsModal, WordInput, error_detail, model_options, ThreadScreen, ThreadsScreen, when
+from .tui_thread import ConfirmModal, PickerModal, SettingsModal, WordInput, error_detail, model_options, ThreadScreen, ThreadsScreen, when
 
 REFRESH_S = 3.0
 PREPARE_DELAY_S = 0.8  # a line must stay selected this long before its sections are summarized ahead
@@ -233,10 +235,12 @@ class ParleyTUI(App):
             return
         self.sub_title = f"{len(entries)} lines" + (f" in {self.repo_filter}" if self.repo_filter else "") + (
             f" matching '{self.query}'" if self.query else "") + self.model_note()
-        if [(e["id"], e.get("threads")) for e in entries] == [(e["id"], e.get("threads")) for e in self.entries]:
+        lv = self.query_one("#list", ListView)
+        # The row count too: a search resets self.entries, and no match must still empty the list.
+        if len(lv.children) == len(entries) and [(e["id"], e.get("threads")) for e in entries] == [
+                (e["id"], e.get("threads")) for e in self.entries]:
             return
         self.entries = entries
-        lv = self.query_one("#list", ListView)
         keep = self.selected["id"] if self.selected else None
         await lv.clear()
         await lv.extend([EntryItem(e) for e in entries])
@@ -257,6 +261,18 @@ class ParleyTUI(App):
     def _enter(self, event: ListView.Selected) -> None:
         # The focused list takes Enter as its own "select", so play from here.
         self.play_said()
+        if isinstance(event.item, EntryItem):
+            self.run_callback(event.item.entry, "enter")
+
+    @work(group="callback")
+    async def run_callback(self, entry: dict, event: str) -> None:
+        s = callback.configured(self.s)
+        if not s.callback:
+            return
+        error = await callback.run(s, callback.payload(entry, event))
+        if error:
+            self.notify(f"{s.callback}: {error} (see ~/.parley/logs/callback.log)",
+                        severity="warning", markup=False)
 
     @work(exclusive=True, group="entry")
     async def load_entry(self) -> None:
@@ -446,12 +462,63 @@ class ParleyTUI(App):
     async def open_settings(self) -> None:
         values = await self.push_screen_wait(SettingsModal(self.settings))
         if values is not None:
+            changed = any(values.get(k) != self.settings.get(k) for k in ("callback", "callback_new"))
             self.settings = {**self.settings, **values}
             ts.save(self.s.home, self.settings)
+            if changed:
+                await self.callback_changed()
             if not self.settings.get("voice"):
                 self.apply_voice_later("")  # `0` on the voice row, or the default picked: parleyd follows
             if self.reader.started:
                 await self._mpv("set_property", "speed", float(self.settings["playback_speed"]))
+
+    async def callback_changed(self) -> None:
+        """Say whether the new callback setting applies now; offer the restart if it doesn't."""
+        why = callback.player_needs_restart(self.s)
+        if not why:
+            if callback.configured(self.s).callback:
+                self.notify("Callback set: it applies from the next line, no restart needed")
+            return
+        live = callback.player_pid(self.s)
+        # A player launchd didn't start (scripts/dev.sh run) is not ours to restart: the agent's
+        # player would run beside it, and both would speak every line.
+        if not control.agent_installed("player") or (live and live != control.agent_pid("player")):
+            self.notify(f"{why} Restart the player (or scripts/dev.sh run) to run it on new lines.",
+                        severity="warning", timeout=10, markup=False)
+            return
+        if not await self.push_screen_wait(ConfirmModal(f"{why} The player needs a restart. Restart it now?")):
+            self.notify("Not restarted: run `parley restart player` to run the callback on new lines",
+                        severity="warning", timeout=10)
+            return
+        self.notify("Restarting the player…")
+        await self.reader.stop()  # its mpv goes away: no end of clip would ever release the hold
+        if await self.restart_player():
+            await self.mpv.close()  # the new player started a new mpv
+            self.connect_mpv()
+            if callback.player_needs_restart(self.s):  # it read another PARLEY_CALLBACK than we did
+                self.notify("Player restarted, but its PARLEY_CALLBACK differs from this TUI's: set it in "
+                            "~/.parley/env, or type the function in the settings panel",
+                            severity="warning", timeout=10)
+            else:
+                self.notify("Player restarted: the callback runs on new lines")
+        else:
+            self.notify("The player didn't come back: check `parley status` and ~/.parley/logs/player.log",
+                        severity="error", timeout=10)
+
+    async def restart_player(self, timeout: float = 15.0) -> bool:
+        """`parley restart player`, then wait until the new player is up."""
+        old = callback.player_pid(self.s)
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "parley.cli", "restart", "player",
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        if await proc.wait() != 0:
+            return False
+        end = asyncio.get_running_loop().time() + timeout
+        while callback.player_pid(self.s) in (None, old):
+            if asyncio.get_running_loop().time() > end:
+                return False
+            await asyncio.sleep(0.25)
+        return True
 
     @work(group="settings")
     async def action_settings(self) -> None:
@@ -474,6 +541,10 @@ class ParleyTUI(App):
         if to_list:
             self.query_one("#list", ListView).focus()
         else:
+            lv = self.query_one("#list", ListView)
+            # The highlighted item, not self.selected: that outlives its line when a search empties the list.
+            if self.focused is lv and isinstance(lv.highlighted_child, EntryItem):
+                self.run_callback(lv.highlighted_child.entry, "tab")  # tabbing into a line selects it
             self.doc.focus()
         self.show_pane("#list" if to_list else "#right")
 

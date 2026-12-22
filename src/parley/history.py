@@ -30,7 +30,8 @@ CREATE TABLE IF NOT EXISTS history (
     audio       TEXT,               -- clip file name in audio/, or NULL
     timings     TEXT,               -- JSON [{"word","start","end"}], or NULL
     cwd         TEXT NOT NULL DEFAULT '',            -- the session's folder (threads find the repo)
-    transcript_path TEXT NOT NULL DEFAULT ''         -- the session transcript (thread seed)
+    transcript_path TEXT NOT NULL DEFAULT '',        -- the session transcript (thread seed)
+    tmux        TEXT NOT NULL DEFAULT ''             -- JSON: tmux session, window, pane (TUI callback)
 );
 CREATE INDEX IF NOT EXISTS history_played_at ON history (played_at DESC);
 CREATE INDEX IF NOT EXISTS history_repo ON history (repo, played_at DESC);
@@ -52,6 +53,7 @@ class Entry:
     timings: list[dict] | None
     cwd: str = ""
     transcript_path: str = ""
+    tmux: dict[str, str] | None = None
 
     def summary(self) -> dict:
         """The list view: everything except the (long) original message and timings."""
@@ -76,7 +78,7 @@ class History:
     def _migrate(self) -> None:
         """Add columns that newer versions record; older rows get empty values."""
         have = {r["name"] for r in self.db.execute("PRAGMA table_info(history)")}
-        for col in ("cwd", "transcript_path"):  # M8
+        for col in ("cwd", "transcript_path", "tmux"):  # M8, M10
             if col not in have:
                 self.db.execute(f"ALTER TABLE history ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
 
@@ -86,7 +88,7 @@ class History:
     def record(
         self, *, id: str, repo: str, session: str, kind: str, via: str, voice: str,
         text: str, original: str, audio: Path | None, played_at: float | None = None,
-        cwd: str = "", transcript_path: str = "",
+        cwd: str = "", transcript_path: str = "", tmux: dict[str, str] | None = None,
     ) -> Entry:
         timings = None
         if audio is not None:
@@ -100,13 +102,14 @@ class History:
             via=via, voice=voice, text=text, original=(original or "")[:MAX_ORIGINAL_CHARS],
             audio=audio.name if audio is not None else None, timings=timings,
             cwd=cwd or "", transcript_path=transcript_path or "",
+            tmux=tmux or None,
         )
         self.db.execute(
             "INSERT OR REPLACE INTO history (id, played_at, repo, session, kind, via, voice, text, original,"
-            " audio, timings, cwd, transcript_path) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " audio, timings, cwd, transcript_path, tmux) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (entry.id, entry.played_at, entry.repo, entry.session, entry.kind, entry.via, entry.voice,
              entry.text, entry.original, entry.audio, json.dumps(timings) if timings is not None else None,
-             entry.cwd, entry.transcript_path),
+             entry.cwd, entry.transcript_path, json.dumps(entry.tmux) if entry.tmux else ""),
         )
         self.db.commit()
         return entry
@@ -122,6 +125,7 @@ class History:
     def _entry(self, row: sqlite3.Row) -> Entry:
         d = dict(row)
         d["timings"] = json.loads(d["timings"]) if d["timings"] else None
+        d["tmux"] = json.loads(d["tmux"]) if d["tmux"] else None
         return Entry(**d)
 
     def get(self, id: str) -> Entry | None:

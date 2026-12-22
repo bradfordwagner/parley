@@ -48,6 +48,9 @@ class Settings:
     gateway_host: str = ""         # set in Compose when gateway_url points at the relay: the real host
     gateway_max_window: int = 131_072
 
+    callback: str = ""        # shell function the TUI runs when a line is selected; empty: off
+    callback_shell: str = ""  # the shell that defines it; empty: $SHELL
+
     @property
     def threads_local(self) -> bool:
         """A local thread model is configured (its own server, or shared with summaries)."""
@@ -97,6 +100,8 @@ class Settings:
             gateway_proxy=(os.environ.get("PARLEY_GATEWAY_PROXY") or "").strip(),
             gateway_host=(os.environ.get("PARLEY_GATEWAY_HOST") or "").strip(),
             gateway_max_window=_int("PARLEY_GATEWAY_MAX_WINDOW", 131_072),
+            callback=(os.environ.get("PARLEY_CALLBACK") or "").strip(),
+            callback_shell=(os.environ.get("PARLEY_CALLBACK_SHELL") or "").strip(),
         )
 
     @property

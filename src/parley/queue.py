@@ -36,6 +36,7 @@ class Job:
     cwd: str = ""
     transcript_path: str = ""
     text: str = ""
+    tmux: dict[str, str] = field(default_factory=dict)  # where the session runs, for the TUI's callback
     path: Path | None = field(default=None, compare=False, repr=False)
 
     @property
@@ -52,6 +53,7 @@ class Job:
                 "cwd": self.cwd,
                 "transcript_path": self.transcript_path,
                 "text": self.text,
+                "tmux": self.tmux,
             }
         )
 
@@ -66,6 +68,7 @@ class Job:
             cwd=str(data.get("cwd", "")),
             transcript_path=str(data.get("transcript_path", "")),
             text=str(data.get("text", "")),
+            tmux={str(k): str(v) for k, v in data["tmux"].items()} if isinstance(data.get("tmux"), dict) else {},
             path=path,
         )
         if job.kind not in KINDS:

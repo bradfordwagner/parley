@@ -124,6 +124,7 @@ Only two writes fall outside it, because other tools fix the location: the hook 
 
 - Registered for `Stop` (turn finished) and `Notification` (needs approval or input). Not for `SubagentStop`, so subagents stay silent.
 - `Notification` is registered only for permission and input prompts, not the idle "waiting for your input" reminder (the Stop line already covered that turn). This uses a hook matcher on the notification type; the values (`permission_prompt|elicitation_dialog`) are still unconfirmed (see Open questions).
+- Inside tmux (`$TMUX_PANE` set), adds `tmux` to the job: session, window name and index, pane, socket (see "Callback on select and on new lines"). If tmux doesn't answer, the job goes without it.
 - Reads `session_id`, `cwd`, `transcript_path`, `stop_hook_active`, `last_assistant_message` (Stop) or `message` (Notification).
 - Computes `repo` itself, since parleyd can't run git on host paths it hasn't mounted. It names the folder the session started in, `$CLAUDE_PROJECT_DIR` (set by Claude Code for hooks), falling back to the payload's `cwd`; the payload's `cwd` follows every `cd` Claude runs, so it would name whichever sub-repo the last command was in. The name is that of the `origin` remote with `.git` dropped (`git@github.com:me/api.git` and `https://github.com/me/api` both give `api`). With no `origin`, the basename of the git root (`git -C "$dir" rev-parse --show-toplevel`); outside git, the basename of the folder. Folder names often carry local prefixes, so the remote name wins. A session started in a folder that holds several repos (but is not one itself) is named after that folder; parley does not guess which sub-repo a turn touched. The job still carries the real `cwd`, which threads use to find the repo and its `CLAUDE.md` files.
 - Uses `last_assistant_message` from the Stop JSON (confirmed present at M0, Claude Code 2.1.332). If it is ever missing, sends an empty `text` and parleyd reads the last assistant turn from `transcript_path`.
@@ -134,7 +135,7 @@ Only two writes fall outside it, because other tools fix the location: the hook 
 **Job file** (written by parleyd on `/enqueue`, atomically: `tmp/` then `mv` into `queue/`)
 
 ```json
-{"ts": 1764287000123, "session": "abc123", "repo": "api", "kind": "stop", "cwd": "/path/to/api", "transcript_path": "/path/to/transcript.jsonl", "text": "<raw last message>"}
+{"ts": 1764287000123, "session": "abc123", "repo": "api", "kind": "stop", "cwd": "/path/to/api", "transcript_path": "/path/to/transcript.jsonl", "text": "<raw last message>", "tmux": {"session": "work", "window": "api", "window_index": "2", "pane": "%7", "socket": "/path/to/socket"}}
 ```
 
 `repo` comes from the hook (above). `kind` = `stop` or `notify`. File name = `<epoch_ms>-<session_id>.json`, with `session_id` cut to 64 characters and anything outside `[A-Za-z0-9_-]` replaced by `_`. A second job from the same session in the same millisecond gets a `~0001` suffix (then `~0002`, …), which sorts after the first.
@@ -243,6 +244,26 @@ The queue is a folder of files, not Redis: plenty for one machine and it survive
 - **Keys:** `Tab` moves focus between the list and the parley pane. List: `j`/`k` move, `Enter` replay the spoken line, `a` read the full message, `r` cycle the repo filter, `/` search, `t` thread, `T` all threads, `q` quit. Pane: `j`/`k` or `↓`/`↑` section, `h`/`←` fold to summary, `l`/`→` unfold, `s` speak a section's summary, `S` summarize every section now, `Enter` read the section, `a` read all, `f` follow, `zz` centre. Anywhere: `Space` pause, `<`/`>` seek 5 s, `[`/`]` speed (0.75× to 2×, remembered), `,` settings, `Esc` stop, `Z` maximize the focused pane (list or parley pane) within the screen and again to restore (`Tab` swaps which pane is maximized).
 
 **Playback:** the player loop owns the single `mpv` instance and is the only thing that calls `loadfile`. To replay, the TUI calls `POST /hold` (the live queue pauses once the current line ends), then `POST /replay/{id}` (`?full=true` for the full message); `/next` hands the player a `kind: "replay"` item ahead of everything, and the player loads it. The TUI sends seek, pause and speed straight to the IPC socket and follows mpv's `time-pos` to highlight the current word. When the clip ends, or on `Esc`, the TUI calls `POST /release` and live lines resume. A hold lapses after 30 s unless the TUI renews it (every 10 s), so a crashed TUI can't silence parley. Live lines and replays never overlap.
+
+## Callback on select and on new lines
+
+A shell function of yours is named in the settings panel (`,`, `Callback` → `function`), or by `PARLEY_CALLBACK`; the panel's wins, and an empty one falls back to the variable. `parley tui` runs it when you select a line in the history list: `Enter` on it (which also replays it; clicking a line does the same), or `Tab` from the list into its pane. Moving with `j`/`k`, `Tab` back to the list, and the thread screens run nothing. Unset, nothing runs.
+
+**On new lines (opt-in).** The settings panel's `run on new lines` (off by default) also runs it for every live line, with `event` `new`. The player does this, so it works with the TUI closed and runs once per line: as it takes the line, before speaking it, without delaying speech. It reads `/history/{id}` for the folder and tmux values. Replays and thread clips don't run it, and neither do muted or expired lines, which never reach the player. A name set in the panel applies to the next line; the player reads `PARLEY_CALLBACK` only when it starts, so `parley restart player` after changing that. A failure is logged to `player.log`.
+
+**Restarts.** The player writes `~/.parley/player.json` (its pid and the `PARLEY_CALLBACK` it started with) once it is up. When you save a changed callback setting, the TUI says it applies from the next line, unless the running player can't run it: it started before callbacks existed, or before `PARLEY_CALLBACK` changed. Then the TUI says so and offers to run `parley restart player` (only when the launchd agent is installed and the running player is its own; with `scripts/dev.sh run`, restart that yourself). A reading in the TUI is stopped first.
+
+- **How it runs** (`callback.py`): `$SHELL -i -c 'set +m; <function> "$1"'`, so a function from `~/.zshrc` or `~/.bashrc` is found. `PARLEY_CALLBACK_SHELL` names another shell; bash and zsh are supported. It runs in the TUI process (or, for new lines, the player) on the host, never in parleyd, and blocks neither: after 10 s, or when the TUI quits or the player stops, it is killed along with the commands it is running (`set +m` keeps them in the shell's process group). The JSON is an argument and stdin, never part of the command line. Output goes to `~/.parley/logs/callback.log`; a failure also shows a notice.
+- **The JSON:**
+
+```json
+{"event": "enter", "id": "1764287000123-abc123", "repo": "api", "dir": "/path/to/api", "kind": "stop",
+ "text": "api: tests pass.", "claude_session": "abc123",
+ "tmux": {"session": "work", "window": "api", "window_index": "2", "pane": "%7", "socket": "/private/tmp/tmux-501/default"}}
+```
+
+- `event` is `enter`, `tab` or `new`. `dir` is the session's `cwd`, empty for a roll-up. `tmux` is `null` outside tmux, for roll-ups and for lines recorded before M10.
+- **tmux values** are read by `parley-hook` when the line is made (`tmux display-message` on the session's `$TMUX_PANE`), then travel with the job into history. A window renamed or moved since keeps its old name there; `pane` still finds it.
 
 ## Deep-dive threads (fully local)
 
@@ -367,6 +388,8 @@ Thread tools may only read folders listed in `~/.parley/roots`, one per line. Th
 | Show thinking | live | live, collapsed, hidden |
 | Thinking budget | 4096 tokens | |
 | Reply length | 1536 tokens | |
+| Callback function | empty (`PARLEY_CALLBACK`) | a function or command; `Enter` to type |
+| Run callback on new lines | off | |
 
 **Bringing decisions back, when you choose:** `Ctrl+Y` (or `y` in the parley section) asks the thread's model for a short conclusion (one completion, no tools, thinking off). It reads only what was said: the developer's and the model's messages, newest first, up to 6000 tokens; tool results and repo snapshots stay out, since the replies already cite the `file:line` they found (the full 32k window ran the 9B out of GPU memory). One conclusion per thread runs at a time (a second request gets 409), and the status bar shows a spinner and the time while it drafts; a failure names its cause, for example a crashed MLX thread server and the `parley restart mlx-thread` that fixes it. It states what was decided in the thread, each decision with its `file:line` evidence, then anything still open. Decisions come only from the conversation, mostly your own messages; if nothing was decided, the note says "No decision yet." and gives the key findings instead. It opens for you to edit, with its length and the model that drafted it, and `Ctrl+S` copies it to the clipboard with `pbcopy` in the TUI process on the host. You paste it into the main session if and when you want; nothing is sent automatically.
 
@@ -489,6 +512,8 @@ Hooks live in user-level settings so every repo gets them; everything else is co
 | `PARLEY_REPO` | set by `install-host.sh` | The parley checkout; `parley start` and the login agent run Compose from it |
 | `PARLEY_CA_CERT` | empty | A TLS-inspecting proxy's CA: a PEM file, or `keychain`. Downloads and the image build trust it (see "Behind a TLS-inspecting proxy"); re-run the installer after changing it |
 | `PARLEY_BASTION` | empty (direct) | SSH destination that model downloads tunnel through (`ssh -D`), for networks that block Hugging Face. Install time only (see "Through an SSH bastion") |
+| `PARLEY_CALLBACK` | empty (off) | Shell function run with JSON when you select a line in the TUI, and on new lines if set (see "Callback on select and on new lines") |
+| `PARLEY_CALLBACK_SHELL` | `$SHELL` | The bash or zsh that defines it |
 | `PARLEY_ENSURE_HOOKS` | `on` | `off` stops the player from adding back missing Claude Code hooks |
 | `PARLEY_HOOK_PATH` | `host/parley-hook` in the checkout | Hook path `scripts/dev.sh hooks` writes; the installer sets it to `~/.parley/bin/parley-hook` |
 
@@ -522,6 +547,7 @@ parley/
     tui_thread.py            # thread screen, all-threads screen, permission/settings/context/conclusion panels
     tui_settings.py          # ~/.parley/settings.json
     voices.py                # Kokoro voice names, picker groups, picker quotes
+    callback.py              # PARLEY_CALLBACK: run your shell function when a line is selected
     player.py                # parley player: /next loop, one long-lived mpv, say fallback
     mpv.py                   # asyncio client for mpv's JSON IPC (player and TUI)
     cli.py                   # the parley command: models|bench, start|stop|restart|status|mute|unmute|say|flush, tui, roots
@@ -583,6 +609,8 @@ Work through the milestones in order; each one ends in something you can hear or
 - [x] **M7: History and replay TUI.** History records, timings, endpoints, `mpv` control, `parley tui`. *Done when:* you can pick yesterday's line, scrub it, click a word to jump there, and open the full message.
 - [x] **M8: Deep-dive threads.** Seed builder, read-only tool loop, thread store, egress lockdown, TUI thread pane. *Done when:* pressing `t` on a played line opens a thread that answers from the repo and transcript, and a packet capture shows no traffic leaving the Mac.
 - [x] **M9: Threads UX and AI gateway.** Opt-in AI gateway backend (LiteLLM-compatible) with a model switch (`Ctrl+G`) per thread and for parley as a whole, prices in the picker, the model in the thread header, summaries from the thread's own model, the gateway relay and status rows; conclusion as decisions with `Ctrl+Y`; the last reply as the starting block when a thread opens; background summaries with a progress bar; `zz` to centre the current line. *Done when:* a thread switched to a LiteLLM model answers, is summarized and concludes through `gateway-relay`, parleyd itself still has no route out, the gateway test matrix passes, and `scripts/litellm-local.sh check` passes.
+
+- [x] **M10: Callback on select and on new lines.** `PARLEY_CALLBACK` runs your shell function with the line's folder and tmux session and window as JSON. *Done when:* `Enter` or `Tab` from the history list runs a bash or zsh function with that JSON, moving through the list runs nothing, and with `run on new lines` on, the player runs it once for each live line.
 
 ## Open questions
 

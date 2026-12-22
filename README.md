@@ -169,6 +169,41 @@ parleyd still has no route out of its own: a `gateway-relay` container reaches o
 
 `Ctrl+Y` in a thread drafts a conclusion of what the thread decided, ready to paste into the main session.
 
+### Callback for a line
+
+`parley tui` can run a shell function of yours when you press `Enter` on a line, or `Tab` from the list into it. Define it in `~/.zshrc` or `~/.bashrc`. This one jumps to the tmux pane the line came from:
+
+```sh
+parley_jump() {
+  local pane socket
+  pane=$(jq -r '.tmux.pane // empty' <<<"$1")
+  socket=$(jq -r '.tmux.socket // empty' <<<"$1")
+  [ -z "$pane" ] || tmux -S "$socket" switch-client -t "$pane"
+}
+```
+
+Then open the settings panel in `parley tui` (`,`), go to `Callback` → `function`, press `Enter` and type `parley_jump`. It applies to the next line, with no restart. (`export PARLEY_CALLBACK=parley_jump` in `~/.parley/env` works too; the panel's value wins.) If you installed parley before callbacks existed, run `scripts/install-host.sh` again first, so the hook records tmux details and `parleyd` keeps them.
+
+The function gets this JSON as `$1` and on stdin:
+
+```json
+{"event": "enter", "id": "1764287000123-abc123", "repo": "api", "dir": "/path/to/api", "kind": "stop",
+ "text": "api: tests pass.", "claude_session": "abc123",
+ "tmux": {"session": "work", "window": "api", "window_index": "2", "pane": "%7", "socket": "/private/tmp/tmux-501/default"}}
+```
+
+- `event` is `enter`, `tab` or `new`.
+- `dir` is the session's folder; it is empty for a roll-up line.
+- `tmux` is `null` outside tmux, for roll-up lines and for lines recorded before callbacks existed.
+
+To run it automatically for every new line, open the settings panel (`,`) and turn `Callback` → `run on new lines` on (off by default). The player then runs it with `"event": "new"`, with the TUI open or closed. If the running player needs a restart first, the TUI says so when you save and offers to restart it. The sample above would then switch panes each time a session finishes; to jump only when you select a line, add this as its first line:
+
+```sh
+  [ "$(jq -r .event <<<"$1")" = new ] && return
+```
+
+The function runs in an interactive `$SHELL` (bash or zsh; `PARLEY_CALLBACK_SHELL` names another) and is stopped after 10 s. Output and errors go to `~/.parley/logs/callback.log`.
+
 ### Where Kokoro runs
 
 Kokoro runs on the Apple Silicon GPU by default. `PARLEY_KOKORO_DEVICE` picks another device; the names are PyTorch's:
