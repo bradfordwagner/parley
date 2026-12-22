@@ -14,6 +14,10 @@
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
+# Build every venv on a uv-managed Python. A venv links to its interpreter, and
+# `brew upgrade` / `brew cleanup` delete old Homebrew Pythons, which leaves the
+# venv (and the launchd service on it) dead with "bad interpreter".
+export UV_MANAGED_PYTHON=1
 settings="$HOME/.claude/settings.json"
 hook="${PARLEY_HOOK_PATH:-$repo/host/parley-hook}"   # the installer points hooks at ~/.parley/bin instead
 
@@ -72,6 +76,13 @@ fetch_model() {
 
 need() { command -v "$1" >/dev/null || { echo "missing: $1 (see README, Requirements)" >&2; exit 1; }; }
 
+# True when a venv's Python runs and is one uv manages. A venv built before UV_MANAGED_PYTHON
+# still links to Homebrew's Python and is rebuilt, so `brew cleanup` cannot break it later.
+managed_python() {
+  local base; base="$("$1" -c 'import sys; print(sys.base_prefix)' 2>/dev/null)" || return 1
+  case "$base" in "$(uv python dir)"/*) return 0 ;; *) return 1 ;; esac
+}
+
 # Remove parley-hook commands from a hook event's matcher groups. Other hooks in the
 # same group are kept; a group is dropped only once nothing is left in it.
 drop='def drop: map(if (.hooks | type) == "array"
@@ -115,7 +126,7 @@ case "${1:-}" in
     [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || { echo "MLX needs a Mac with Apple Silicon" >&2; exit 1; }
     parley_ca_build "$parley_home"; parley_ca_env "$parley_home"
     echo "Installing mlx-lm $mlx_version into $mlx_dir..."
-    [ -x "$mlx_dir/bin/python" ] || uv venv -q --python 3.12 "$mlx_dir"
+    managed_python "$mlx_dir/bin/python" || uv venv -q --clear --python 3.12 "$mlx_dir"
     VIRTUAL_ENV="$mlx_dir" uv pip install -q "mlx-lm==$mlx_version"
     if [ "${2:-}" = --runtime-only ]; then echo "MLX installed (no model downloaded)"; exit 0; fi
     echo "Downloading $summary_model into $HF_HOME (about 3 GB for the default)..."
