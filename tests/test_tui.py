@@ -77,20 +77,29 @@ def stack(tmp_path, monkeypatch):
     env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "PARLEY_PORT": str(port), "PARLEY_HOME": str(home),
            "PARLEY_MPV_SOCKET": str(sock), "FAKE_MPV_LOG": str(log), "FAKE_MPV_SECONDS": "3.0"}
     player = subprocess.Popen([str(Path(sys.executable).parent / "parley"), "player"], env=env)
+    try:  # a setup that fails must still stop the player
+        _play_two_lines(port, repo, host / "src" / "notes")
+        yield settings, sock, log, model
+    finally:
+        player.terminate()
+        try:
+            player.wait(timeout=5)
+        finally:
+            player.kill()  # no-op once it has exited
+            server.should_exit = True
+
+
+def _play_two_lines(port, repo, notes):
     # Two lines play live first, so there is history to replay.
     for sid, text, cwd in (("a", "## Done\nFixed the pager. Then refactored the helpers too.", repo),
-                           ("b", "Second line.", host / "src" / "notes")):
+                           ("b", "Second line.", notes)):
         httpx.post(f"http://127.0.0.1:{port}/enqueue", json={"session": sid, "repo": "api", "kind": "stop", "text": text, "cwd": str(cwd)})
-    deadline = time.time() + 10
+    deadline = time.time() + 20
     # A line is in history while it plays, so wait for both to finish (the spool empties on /played).
-    while time.time() < deadline + 10 and (
-            len(httpx.get(f"http://127.0.0.1:{port}/history").json()) < 2
-            or httpx.get(f"http://127.0.0.1:{port}/health").json()["queued"]):
+    while (len(httpx.get(f"http://127.0.0.1:{port}/history").json()) < 2
+           or httpx.get(f"http://127.0.0.1:{port}/health").json()["queued"]):
+        assert time.time() < deadline, "the two setup lines never finished playing"
         time.sleep(0.1)
-    yield settings, sock, log, model
-    player.terminate()
-    player.wait(timeout=5)
-    server.should_exit = True
 
 
 async def wait_for(cond, timeout=10.0):
