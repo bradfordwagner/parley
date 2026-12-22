@@ -63,6 +63,7 @@ class EnqueueBody(BaseModel):
     cwd: str = ""
     transcript_path: str = ""
     text: str = ""
+    tmux: dict[str, str] = {}
 
 
 class NewThreadBody(BaseModel):
@@ -672,6 +673,7 @@ class Daemon:
                 # A roll-up covers several sessions, so it has no one folder or transcript.
                 cwd="" if item.pick.rollup else job.cwd,
                 transcript_path="" if item.pick.rollup else job.transcript_path,
+                tmux={} if item.pick.rollup else job.tmux,
             )
             if time.monotonic() - self._pruned_at > 3600:
                 trim_logs(self.settings.logs)  # first: it handles its own errors, so a failed prune can't skip it

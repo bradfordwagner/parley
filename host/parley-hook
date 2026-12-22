@@ -35,14 +35,26 @@ repo="${repo%/}"; repo="${repo%.git}"; repo="${repo##*[/:]}"
 
 if [ "$kind" = notify ]; then text_field=message; else text_field=last_assistant_message; fi
 
-job="$(jq -c --arg repo "$repo" --arg kind "$kind" --arg field "$text_field" '{
+# Where the session runs in tmux, for the TUI's callback (PARLEY_CALLBACK). The window
+# name goes last: it is the only one of these that may itself contain ':'.
+tmux_json=null
+if [ -n "${TMUX_PANE:-}" ]; then
+  if IFS=: read -r t_session t_index t_pane t_window <<<"$(tmux display-message -p -t "$TMUX_PANE" \
+    '#{session_name}:#{window_index}:#{pane_id}:#{window_name}' 2>/dev/null)" && [ -n "$t_pane" ]; then
+    tmux_json="$(jq -cn --arg session "$t_session" --arg window "$t_window" --arg window_index "$t_index" \
+      --arg pane "$t_pane" --arg socket "${TMUX%%,*}" \
+      '{session: $session, window: $window, window_index: $window_index, pane: $pane, socket: $socket}')"
+  fi
+fi
+
+job="$(jq -c --arg repo "$repo" --arg kind "$kind" --arg field "$text_field" --argjson tmux "${tmux_json:-null}" '{
   session: (.session_id // "unknown"),
   repo: $repo,
   kind: $kind,
   cwd: (.cwd // ""),
   transcript_path: (.transcript_path // ""),
   text: (.[$field] // "")
-}' <<<"$input" 2>/dev/null)" || exit 0
+} + (if $tmux then {tmux: $tmux} else {} end)' <<<"$input" 2>/dev/null)" || exit 0
 
 if [ -n "${PARLEY_HOOK_PRINT:-}" ]; then
   printf '%s\n' "$job"

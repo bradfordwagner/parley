@@ -226,6 +226,119 @@ async def test_enter_on_another_line_stops_the_current_replay(stack):
         await pilot.press("q")
 
 
+async def test_enter_or_tab_from_the_list_runs_the_callback(stack, tmp_path, monkeypatch):
+    import dataclasses
+    import json
+    settings, sock, _, _ = stack
+    monkeypatch.setenv("HOME", str(tmp_path))
+    out = tmp_path / "picked"
+    (tmp_path / ".bashrc").write_text(f'on_pick() {{ echo "$1" >> "{out}"; }}\n')
+    settings = dataclasses.replace(settings, callback="on_pick", callback_shell="/bin/bash")
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    picked = lambda: [json.loads(line) for line in out.read_text().splitlines()] if out.exists() else []
+    async with app.run_test(size=(120, 30)) as pilot:
+        await wait_for(lambda: len(app.entries) == 2 and app.mpv.connected and app.selected)
+        await pilot.press("j")
+        await wait_for(lambda: app.selected["text"] == "api: Fixed the pager.")
+        await asyncio.sleep(0.5)
+        assert not picked()  # moving through the list selects nothing
+        await pilot.press("enter")
+        await wait_for(lambda: len(picked()) == 1)
+        await pilot.press("tab")  # list to pane
+        await wait_for(lambda: len(picked()) == 2)
+        await pilot.press("tab")  # back to the list
+        await asyncio.sleep(0.5)
+        assert [p["event"] for p in picked()] == ["enter", "tab"]
+        assert picked()[0]["dir"].endswith("src/api") and picked()[0]["tmux"] is None
+        app.query = "nothing matches this"
+        app.entries = []
+        app.refresh_history()
+        await wait_for(lambda: "0 lines" in app.sub_title)
+        await pilot.pause()
+        await pilot.press("tab")  # an empty list has no line to select
+        await asyncio.sleep(0.5)
+        assert len(picked()) == 2
+        await pilot.press("tab")
+        await pilot.press("q")
+
+
+async def test_callback_function_is_set_in_the_settings_panel(stack, tmp_path, monkeypatch):
+    import dataclasses
+    from parley import tui_settings
+    settings, sock, _, _ = stack
+    monkeypatch.setenv("HOME", str(tmp_path))
+    out = tmp_path / "picked"
+    (tmp_path / ".bashrc").write_text(f'mine() {{ echo ran >> "{out}"; }}\n')
+    settings = dataclasses.replace(settings, callback_shell="/bin/bash")  # no PARLEY_CALLBACK
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    async with app.run_test(size=(120, 40)) as pilot:
+        await wait_for(lambda: len(app.entries) == 2 and app.mpv.connected and app.selected)
+        await pilot.press("comma")
+        await wait_for(lambda: "SettingsModal" in type(app.screen).__name__)
+        for _ in range([r.key for r in tui_settings.ROWS].index("callback")):
+            await pilot.press("j")
+        await pilot.press("enter")
+        await wait_for(lambda: "TextModal" in type(app.screen).__name__)
+        await pilot.press(*"mine", "enter")
+        await wait_for(lambda: "SettingsModal" in type(app.screen).__name__)
+        await pilot.press("escape")  # save and close
+        await wait_for(lambda: tui_settings.load(settings.home)["callback"] == "mine")
+        await pilot.press("enter")
+        await wait_for(out.exists)
+        await pilot.press("q")
+
+
+@pytest.mark.parametrize("answer, restarts", [("y", 1), ("n", 0)])
+async def test_a_stale_player_is_offered_a_restart(stack, monkeypatch, answer, restarts):
+    from parley import control, tui_settings
+    settings, sock, _, _ = stack
+    (settings.home / "player.json").unlink(missing_ok=True)  # as a player from before callbacks
+    tui_settings.save(settings.home, {**tui_settings.load(settings.home), "callback": "mine"})
+    monkeypatch.setattr(control, "agent_installed", lambda name: True)  # never touch this Mac's launchd
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    done = []
+
+    async def restart_player():
+        assert not app.reader.active  # a reading is stopped first, or its hold would never lapse
+        done.append(True)
+        return True
+
+    app.restart_player = restart_player
+    async with app.run_test(size=(120, 40)) as pilot:
+        await wait_for(lambda: len(app.entries) == 2 and app.mpv.connected)
+        await pilot.press("comma")
+        await wait_for(lambda: "SettingsModal" in type(app.screen).__name__)
+        for _ in range([r.key for r in tui_settings.ROWS].index("callback_new")):
+            await pilot.press("j")
+        await pilot.press("h", "escape")  # on, save and close
+        await wait_for(lambda: "ConfirmModal" in type(app.screen).__name__)
+        app.reader.active = answer == "y"
+        await pilot.press(answer)
+        await wait_for(lambda: "ConfirmModal" not in type(app.screen).__name__)
+        await asyncio.sleep(0.5)
+        assert len(done) == restarts
+        await pilot.press("q")
+
+
+async def test_restart_waits_for_the_new_player_not_for_matching_settings(tmp_path, monkeypatch):
+    """A TUI whose PARLEY_CALLBACK differs from the player's still sees the restart finish."""
+    from parley import callback
+
+    s = Settings(home=tmp_path, port=1, ttl=90, notify_ttl=600, callback="only_in_this_shell")
+    pids = iter([None, None, 42])  # the old player had no mark; the new one writes it after a while
+    monkeypatch.setattr(callback, "player_pid", lambda settings: next(pids))
+
+    class Done:
+        async def wait(self):
+            return 0
+
+    async def spawn(*args, **kw):
+        return Done()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    assert await ParleyTUI(s).restart_player(timeout=2)
+
+
 # --- M8: the parley pane and threads ---------------------------------------------------------
 
 

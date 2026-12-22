@@ -2,7 +2,7 @@
 # Tests for host/parley-hook (M2: the hook only builds a job and POSTs it).
 # Usage: tests/hook_test.sh
 set -u
-unset CLAUDE_PROJECT_DIR  # set when the tests run from inside a Claude Code session
+unset CLAUDE_PROJECT_DIR TMUX TMUX_PANE  # set when the tests run inside Claude Code or tmux
 here="$(cd "$(dirname "$0")/.." && pwd)"
 hook="$here/host/parley-hook"
 tmp="$(mktemp -d)"
@@ -46,6 +46,14 @@ out="$(jq -n --arg c "$ws/alpha" '{cwd:$c}' | CLAUDE_PROJECT_DIR="$ws" job stop 
 check "name from CLAUDE_PROJECT_DIR, cwd kept" '{"repo":"ws","cwd":"'"$ws/alpha"'"}' "$out"
 out="$(jq -n --arg c "$ws" '{cwd:$c}' | CLAUDE_PROJECT_DIR="$ws/alpha" job stop | jq -r .repo)"
 check "started in a sub-repo keeps its name" "alpha" "$out"
+
+# In tmux, the job says where: a stand-in tmux answers as display-message would.
+mkdir -p "$tmp/bin"; printf '#!/bin/sh\necho "work:2:%%7:api: tests"\n' >"$tmp/bin/tmux"; chmod +x "$tmp/bin/tmux"
+out="$(jq -n --arg c "$repo_dir" '{cwd:$c}' | PATH="$tmp/bin:$PATH" TMUX="/tmp/sock,1,0" TMUX_PANE="%7" job stop | jq -c .tmux)"
+check "tmux session and window" '{"session":"work","window":"api: tests","window_index":"2","pane":"%7","socket":"/tmp/sock"}' "$out"
+printf '#!/bin/sh\nexit 1\n' >"$tmp/bin/tmux"
+out="$(jq -n --arg c "$repo_dir" '{cwd:$c}' | PATH="$tmp/bin:$PATH" TMUX_PANE="%7" job stop | jq -c 'has("tmux")')"
+check "tmux failing still sends the job" "false" "$out"
 
 out="$(printf 'not json' | job stop)"
 check "garbage stdin sends nothing" "" "$out"

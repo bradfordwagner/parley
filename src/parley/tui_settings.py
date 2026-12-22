@@ -1,7 +1,7 @@
 """The TUI's own settings: ~/.parley/settings.json, written by the `,` panel.
 
 The TUI sends the thread ones with each request, so parleyd needs no restart; the
-player reads `live_speed` and `playback_speed` before each live line.
+player reads `live_speed`, `playback_speed`, `callback` and `callback_new` before each live line.
 """
 
 from __future__ import annotations
@@ -44,6 +44,8 @@ ROWS = [
     Row("show_thinking", "show thinking", "Thread model", "live", choices=("live", "collapsed", "hidden")),
     Row("thinking_budget", "thinking budget", "Thread model", 4096, lo=256, hi=32768, step=256, help="tokens; then it must answer"),
     Row("reply_tokens", "reply length", "Thread model", 1536, lo=128, hi=8192, step=128, help="tokens"),
+    Row("callback", "function", "Callback", "", popup=True, help="enter to type · empty: PARLEY_CALLBACK"),
+    Row("callback_new", "run on new lines", "Callback", False, choices=(True, False), help="the player runs it"),
 ]
 BY_KEY = {r.key: r for r in ROWS}
 
@@ -103,6 +105,8 @@ def show(key: str, value) -> str:
         return f"{float(value):g}×"
     if key == "voice":
         return voices.voice_label(value) if value else "default"
+    if key == "callback":
+        return (value if len(value) <= 15 else value[:14] + "…") if value else "default"
     if key == "voice_quote":
         i = voices.quote_index(value)
         return "random" if i is None else voices.QUOTES[i][0][:24].rstrip(" ,.") + "…"

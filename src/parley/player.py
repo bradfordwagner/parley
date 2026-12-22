@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -19,7 +20,7 @@ from pathlib import Path
 
 import httpx
 
-from . import hooks
+from . import callback, hooks
 from .config import Settings
 from .mpv import MPV, MPVError, socket_path
 
@@ -45,6 +46,8 @@ class Player:
         self.mpv = MPV(self.sock)
         self.http = httpx.AsyncClient(timeout=httpx.Timeout(POLL_S + 20, connect=2))
         self.audio_wait = float(os.environ.get("PARLEY_AUDIO_WAIT") or 0.5)
+        self.callbacks: set[asyncio.Task] = set()  # running beside playback, never waited for
+        self.called_for = ""  # the last line that ran one: parleyd hands a line out again if unreported
 
     # --- mpv ------------------------------------------------------------------------
 
@@ -111,6 +114,35 @@ class Player:
         proc = await asyncio.create_subprocess_exec("say", "--", text)
         return await proc.wait() == 0
 
+    # --- callback -------------------------------------------------------------------
+
+    def on_new_line(self, item: dict) -> None:
+        """Start the callback for a live line, if the TUI's settings ask for it."""
+        from . import tui_settings  # small and pure; no Textual import
+
+        # A replay is the TUI's own reading, not a new line.
+        if item.get("kind") == "replay" or not tui_settings.load(self.s.home)["callback_new"]:
+            return
+        s = callback.configured(self.s)
+        if not s.callback or item["id"] == self.called_for:
+            return
+        self.called_for = item["id"]
+        task = asyncio.create_task(self.run_callback(s, item))
+        self.callbacks.add(task)
+        task.add_done_callback(self.callbacks.discard)
+
+    async def run_callback(self, s: Settings, item: dict) -> None:
+        entry = item
+        try:  # parleyd records a line as it hands it out; the record has the folder and tmux
+            r = await self.http.get(f"{self.base}/history/{item['id']}", timeout=5)
+            r.raise_for_status()
+            entry = r.json()
+        except (httpx.HTTPError, ValueError):
+            pass  # still tell the callback, with what /next gave
+        error = await callback.run(s, callback.payload(entry, "new"))
+        if error:
+            print(f"parley-player: callback {s.callback}: {error}", file=sys.stderr, flush=True)
+
     async def once(self) -> bool:
         """Handle one /next poll. Returns False when parleyd isn't answering."""
         try:
@@ -127,6 +159,7 @@ class Player:
         except (ValueError, KeyError, TypeError):
             return False  # not parleyd on this port?
         text, audio_url = item.get("text", ""), item.get("audio_url", "")
+        self.on_new_line(item)
         if audio_url and await self.play(self.base + audio_url):
             status = "ok"
         elif await self.say(text):
@@ -143,6 +176,7 @@ class Player:
         backoff = 0
         next_check = 0.0  # check at startup, then every HOOK_CHECK_S
         await self.ensure_mpv()
+        callback.mark_player(self.s)  # after mpv: the TUI reconnects once this appears
         while True:
             if time.monotonic() >= next_check:
                 hooks.ensure(self.s.home)
@@ -160,11 +194,18 @@ class Player:
             self.proc.terminate()
 
 
+async def serve(player: Player) -> None:
+    """Run until stopped. SIGTERM (launchd, scripts/dev.sh) cancels, so a running callback is
+    killed too: it has its own process session, which the signal doesn't reach."""
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
+    await player.run()
+
+
 def main(s: Settings) -> None:
     player = Player(s)
     try:
-        asyncio.run(player.run())
-    except KeyboardInterrupt:
+        asyncio.run(serve(player))
+    except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:
         if player.proc and player.proc.poll() is None:

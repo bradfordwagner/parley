@@ -99,10 +99,11 @@ class SettingsModal(ModalScreen[dict | None]):
 
     def draw(self) -> None:
         out, group = [], None
+        gap = "\n" if self.app.size.height >= 26 else ""  # a short terminal drops the blank lines
         for i, r in enumerate(ts.ROWS):
             if r.group != group:
                 group = r.group
-                out.append(f"\n[b #ff8a4c]{group}[/]")
+                out.append(f"{gap}[b #ff8a4c]{group}[/]")
             mark = "[#ff8a4c]▌[/]" if i == self.i else " "
             line = f"{mark}{r.label:<28}[b]{escape(ts.show(r.key, self.values[r.key])):<16}[/b][dim]{escape(r.help)}[/dim]"
             out.append(f"[reverse]{line}[/reverse]" if i == self.i else line)
@@ -121,7 +122,12 @@ class SettingsModal(ModalScreen[dict | None]):
     async def action_open(self) -> None:
         """Enter on a row that opens a popup: the voice tree, or the list of quotes."""
         key = ts.ROWS[self.i].key
-        if key == "voice_quote":
+        if key == "callback":
+            got = await self.app.push_screen_wait(TextModal("callback: a shell function of yours", self.values[key]))
+            if got is not None:
+                self.values[key] = got.strip()
+                self.draw()
+        elif key == "voice_quote":
             options = [("", "  random")] + [(t, f"{'✓ ' if t == self.values['voice_quote'] else '  '}{escape(t)}  [dim]{escape(w)}[/dim]")
                                             for t, w in voices.QUOTES]
             got = await self.app.push_screen_wait(PickerModal("voice quote", options))
@@ -153,6 +159,58 @@ class SettingsModal(ModalScreen[dict | None]):
 
     def action_close(self) -> None:
         self.dismiss(self.values)
+
+
+class TextModal(ModalScreen[str | None]):
+    """One line of text: Enter keeps it, Esc leaves the setting as it was."""
+
+    BINDINGS = [Binding("escape", "close", "back")]
+    DEFAULT_CSS = """
+    TextModal { align: center middle; }
+    TextModal > Vertical { width: 70; height: auto; border: round $accent; padding: 0 1; background: $surface; }
+    """
+
+    def __init__(self, title: str, value: str):
+        super().__init__()
+        self.title_, self.value = title, value
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static(f"[b]{escape(self.title_)}[/b]")
+            yield WordInput(value=self.value, placeholder="empty: PARLEY_CALLBACK")
+            yield Static("[b]enter[/b] keep   [b]esc[/b] back")
+
+    def on_mount(self) -> None:
+        self.query_one(WordInput).focus()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        self.dismiss(event.value)
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
+class ConfirmModal(ModalScreen[bool]):
+    """A yes/no question."""
+
+    BINDINGS = [Binding("y", "answer(True)", "yes"), Binding("n,escape", "answer(False)", "no")]
+    DEFAULT_CSS = """
+    ConfirmModal { align: center middle; }
+    ConfirmModal > Vertical { width: 70; height: auto; border: round $warning; padding: 0 1; background: $surface; }
+    """
+
+    def __init__(self, question: str):
+        super().__init__()
+        self.question = question
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static(escape(self.question))
+            yield Static("[b]y[/b] yes   [b]n[/b] not now")
+
+    def action_answer(self, yes: bool) -> None:
+        self.dismiss(yes)
 
 
 class VoiceModal(ModalScreen[dict]):
