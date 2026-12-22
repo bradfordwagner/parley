@@ -1,0 +1,78 @@
+"""`parley goto`: the request file, which line it means, and the TUI pane's tmux options."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+
+import pytest
+
+from parley import cli, goto
+
+
+def line(id, cwd="", pane="", socket="/s/a"):
+    return {"id": id, "cwd": cwd, "tmux": {"pane": pane, "socket": socket} if pane else None}
+
+
+def ask(pane="", folder="", socket="/s/a"):
+    return {"pane": pane, "dir": folder, "socket": socket if pane else ""}
+
+
+def test_match_order():
+    entries = [line("pane-only", "/x", "%1"), line("folder-only", "/src/api/sub", "%2"), line("both", "/src/api", "%1")]
+    pick = lambda r: (goto.match(entries, r) or {}).get("id")
+    assert pick(ask("%1", "/src/api")) == "both"
+    assert pick(ask("%9", "/src/api")) == "folder-only"  # newest in or below the folder
+    assert pick(ask("%1", "/elsewhere")) == "pane-only"
+    assert pick(ask(folder="/src")) == "folder-only"
+    assert pick(ask("%2")) == "folder-only"
+    assert pick(ask(folder="/src/ap")) is None  # a name prefix is not a folder
+    assert pick(ask("%9")) is None
+
+
+def test_pane_never_matches_another_tmux_server():
+    entries = [line("other", "/x", "%1", "/s/b"), line("same", "/y", "%1")]
+    assert goto.match(entries, ask("%1"))["id"] == "same"
+    assert goto.match(entries[:1], ask("%1")) is None
+    assert goto.match(entries[:1], ask("%1", "/x"))["id"] == "other"  # on the folder alone
+
+
+def test_cli_round_trip(tmp_path, monkeypatch):
+    monkeypatch.setenv("PARLEY_HOME", str(tmp_path))
+    monkeypatch.setenv("TMUX", "/private/tmp/tmux-1/default,123,0")
+    monkeypatch.chdir(tmp_path)
+    cli.main(["goto", "--pane", "%7", "--dir", "api"])
+    assert goto.read(tmp_path) == {"pane": "%7", "dir": str(tmp_path / "api"), "socket": "/private/tmp/tmux-1/default"}
+    cli.main(["goto", "--dir", "/src"])
+    assert json.loads(goto.path(tmp_path).read_text()) == {"pane": "", "dir": "/src", "socket": ""}
+    assert not list(tmp_path.glob("*.tmp"))
+    with pytest.raises(SystemExit) as exit_:
+        cli.main(["goto"])
+    assert exit_.value.code == 2
+
+
+@pytest.mark.skipif(not shutil.which("tmux"), reason="no tmux")
+def test_pane_options_on_an_isolated_tmux(monkeypatch):
+    server = ["tmux", "-L", f"parley-test-{os.getpid()}", "-f", "/dev/null"]
+
+    def tmux(*args):
+        return subprocess.run([*server, *args], capture_output=True, text=True, check=True).stdout.rstrip("\n")
+
+    tmux("new-session", "-d")
+    try:
+        socket, pane = tmux("display-message", "-p", "#{socket_path} #{pane_id}").rsplit(" ", 1)
+        monkeypatch.setenv("TMUX", f"{socket},1,0")
+        monkeypatch.setenv("TMUX_PANE", pane)
+        options = lambda: tmux("display-message", "-p", "-t", pane, "#{@parley_dir}|#{@parley_pane}")
+
+        goto.tag_pane("/src/my api;", "%3")
+        assert options() == "/src/my api;|%3"
+        goto.tag_pane("/src/web", "")
+        assert options() == "/src/web|"
+        assert "@parley_pane" not in tmux("show-options", "-p", "-t", pane)
+        goto.tag_pane()
+        assert "@parley" not in tmux("show-options", "-p", "-t", pane)
+    finally:
+        subprocess.run([*server, "kill-server"], capture_output=True)

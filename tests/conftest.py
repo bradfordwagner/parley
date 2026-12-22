@@ -4,8 +4,16 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from parley.llm import LLMError
 from parley.tts import Speech, TTSError
+
+
+@pytest.fixture(autouse=True)
+def _not_in_tmux(monkeypatch):
+    """A TUI under test must not tag the pane pytest runs in."""
+    monkeypatch.delenv("TMUX_PANE", raising=False)
 
 
 class FakeTTS:

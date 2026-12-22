@@ -265,6 +265,27 @@ A shell function of yours is named in the settings panel (`,`, `Callback` → `f
 - `event` is `enter`, `tab` or `new`. `dir` is the session's `cwd`, empty for a roll-up. `tmux` is `null` outside tmux, for roll-ups and for lines recorded before M10.
 - **tmux values** are read by `parley-hook` when the line is made (`tmux display-message` on the session's `$TMUX_PANE`), then travel with the job into history. A window renamed or moved since keeps its old name there; `pane` still finds it.
 
+## Steering the TUI from outside (`parley goto`)
+
+The reverse of the callback: a script moves an open `parley tui` to a session's line.
+
+```
+parley goto [--pane ID] [--dir FOLDER]
+```
+
+At least one of the two is required. The command writes `~/.parley/goto.json` atomically (`goto.py`) and exits; it calls nothing else:
+
+```json
+{"pane": "%7", "dir": "/path/to/api", "socket": "/private/tmp/tmux-501/default"}
+```
+
+`dir` is made absolute. `socket` is the first comma field of the caller's `$TMUX`, set only with `--pane`. A value not given is empty.
+
+- **Watching:** the TUI checks the file's modification time every 0.25 s and ignores a request written before it started. Every open TUI follows it.
+- **Matching:** the newest 200 lines, ignoring the repo filter and search. The first of these wins, newest line first: pane and folder; folder (the line's `cwd` is it or below it); pane. The folder beats the pane because tmux reuses pane ids after a server restart. A pane never matches a line from a different tmux socket.
+- **Selecting:** the repo filter and search are cleared only if they hide the line. Selecting plays nothing and runs no callback (as with `j`/`k`, a replay of the previous line stops). With no match, the TUI shows a notice and stays put. On a thread screen or a panel, the request waits until the history screen is back.
+- **Pane options:** when the TUI runs in tmux (`$TMUX_PANE`), each new selection sets `@parley_dir` (the line's `cwd`) and `@parley_pane` (the line's tmux pane) on the TUI's own pane with `tmux set-option -p`; an empty value is unset, and quitting unsets both.
+
 ## Deep-dive threads (fully local)
 
 From any played message, press `t` in the TUI to open a side thread with a local model. It sees that message, the session's recent transcript and the repo (read-only); nothing in it goes back into Claude Code or off the machine. Every reply is heard the way live lines are: a one-line spoken summary first, then as much detail as you ask for.
@@ -548,9 +569,10 @@ parley/
     tui_settings.py          # ~/.parley/settings.json
     voices.py                # Kokoro voice names, picker groups, picker quotes
     callback.py              # PARLEY_CALLBACK: run your shell function when a line is selected
+    goto.py                  # parley goto: request file, line matching, the TUI pane's tmux options
     player.py                # parley player: /next loop, one long-lived mpv, say fallback
     mpv.py                   # asyncio client for mpv's JSON IPC (player and TUI)
-    cli.py                   # the parley command: models|bench, start|stop|restart|status|mute|unmute|say|flush, tui, roots
+    cli.py                   # the parley command: models|bench, start|stop|restart|status|mute|unmute|say|flush, tui, goto, roots
     control.py               # start/stop/status over launchd and Docker Compose; disk use for status
     roots.py                 # ~/.parley/roots: validation, tool-path checks, compose.override.yaml (mounts, gateway relay)
     gateway_relay.py         # gateway-relay: parleyd's only route to an opt-in AI gateway (CONNECT or TCP, one target)
@@ -611,6 +633,8 @@ Work through the milestones in order; each one ends in something you can hear or
 - [x] **M9: Threads UX and AI gateway.** Opt-in AI gateway backend (LiteLLM-compatible) with a model switch (`Ctrl+G`) per thread and for parley as a whole, prices in the picker, the model in the thread header, summaries from the thread's own model, the gateway relay and status rows; conclusion as decisions with `Ctrl+Y`; the last reply as the starting block when a thread opens; background summaries with a progress bar; `zz` to centre the current line. *Done when:* a thread switched to a LiteLLM model answers, is summarized and concludes through `gateway-relay`, parleyd itself still has no route out, the gateway test matrix passes, and `scripts/litellm-local.sh check` passes.
 
 - [x] **M10: Callback on select and on new lines.** `PARLEY_CALLBACK` runs your shell function with the line's folder and tmux session and window as JSON. *Done when:* `Enter` or `Tab` from the history list runs a bash or zsh function with that JSON, moving through the list runs nothing, and with `run on new lines` on, the player runs it once for each live line.
+
+- [x] **M11: `parley goto`.** A script moves an open TUI to a session's line by tmux pane, folder or both, and the TUI notes its selected line on its own tmux pane. *Done when:* `parley goto` moves the selection, even out of a search, with no audio and no callback, and `@parley_dir` and `@parley_pane` follow the selection and are unset on quit.
 
 ## Open questions
 
