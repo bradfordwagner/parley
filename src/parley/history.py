@@ -9,6 +9,7 @@ at them. Rows and their clips are pruned together after PARLEY_HISTORY_DAYS.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from dataclasses import asdict, dataclass
@@ -37,6 +38,11 @@ CREATE TABLE IF NOT EXISTS history (
 CREATE INDEX IF NOT EXISTS history_played_at ON history (played_at DESC);
 CREATE INDEX IF NOT EXISTS history_repo ON history (repo, played_at DESC);
 """
+
+
+def clip_id(id: str) -> str:
+    """A line's id as its section clips' names spell it (h-<this>-s1)."""
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", id)[:80]
 
 
 @dataclass
@@ -119,6 +125,30 @@ class History:
         self.db.executemany("DELETE FROM history WHERE id=?", [(i,) for i in ids])
         self.db.commit()
 
+    def _unlink_clips(self, id: str, audio: str | None) -> None:
+        """Remove a line's clip and its full-message clip, with their timings."""
+        for name in (audio, f"{id}.full.mp3"):
+            if name:
+                p = self.audio_dir / name
+                p.unlink(missing_ok=True)
+                p.with_suffix(".json").unlink(missing_ok=True)
+
+    def clips(self, ids: list[str]) -> dict[str, str | None]:
+        """The clip name of each of these lines that exists, for `unlink_lines`."""
+        rows = (self.db.execute("SELECT id, audio FROM history WHERE id=?", (id,)).fetchone() for id in ids)
+        return {r["id"]: r["audio"] for r in rows if r}
+
+    def unlink_lines(self, lines: dict[str, str | None]) -> None:
+        """Remove every clip made from these lines, section clips (h-<id>-*) too. Touches only
+        files, so it can run in a thread: thousands of lines take seconds."""
+        for id, audio in lines.items():
+            self._unlink_clips(id, audio)
+        gone = {clip_id(id) for id in lines}
+        for p in self.audio_dir.glob("h-*") if gone else ():
+            # h-<id>-said, h-<id>-s2, h-<id>-ss2, then the speed and voice. An id has "-" in it too.
+            if any(p.name[2:m.start()] in gone for m in re.finditer(r"-(?=(said|ss?\d+)[-.])", p.name)):
+                p.unlink(missing_ok=True)
+
     def set_audio(self, id: str, audio: Path, timings: list[dict]) -> None:
         self.db.execute("UPDATE history SET audio=?, timings=? WHERE id=?", (audio.name, json.dumps(timings), id))
         self.db.commit()
@@ -172,11 +202,7 @@ class History:
         cutoff = (now or time.time()) - days * 86400
         old = self.db.execute("SELECT id, audio FROM history WHERE played_at < ?", (cutoff,)).fetchall()
         for row in old:
-            for name in (row["audio"], f"{row['id']}.full.mp3"):
-                if name:
-                    p = self.audio_dir / name
-                    p.unlink(missing_ok=True)
-                    p.with_suffix(".json").unlink(missing_ok=True)
+            self._unlink_clips(row["id"], row["audio"])
         self.db.execute("DELETE FROM history WHERE played_at < ?", (cutoff,))
         self.db.commit()
         return len(old)

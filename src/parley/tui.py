@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -38,6 +39,7 @@ REFRESH_S = 3.0
 LIST_LIMIT = 200  # lines in the list, unless `goto` picked an older one
 SEARCH_LIMIT = 10_000  # lines `goto` searches: all of history
 GOTO_POLL_S = 0.25
+GG_SECONDS = 1.0  # the second g of `gg` within this long
 PREPARE_DELAY_S = 0.8  # a line must stay selected this long before its sections are summarized ahead
 SPEEDS = ts.SPEEDS
 
@@ -73,6 +75,8 @@ class ParleyTUI(App):
         Binding("tab", "toggle_focus", "list / parley", priority=True),
         Binding("j", "cursor(1)", "down", show=False),
         Binding("k", "cursor(-1)", "up", show=False),
+        Binding("g", "g", "gg top", show=False),
+        Binding("G", "jump(-1)", "bottom", show=False),
         Binding("enter", "read", "play"),
         Binding("a", "read_all", "read full"),
         Binding("s", "summary", "summary", show=False),
@@ -87,6 +91,7 @@ class ParleyTUI(App):
         Binding("r", "repo", "repo filter"),
         Binding("b", "group", "folder group"),
         Binding("slash", "search", "search"),
+        Binding("C", "clear_list", "clear list", show=False),
         Binding("t", "thread", "thread"),
         Binding("T", "threads", "all threads"),
         Binding("comma", "settings", "settings"),
@@ -109,6 +114,7 @@ class ParleyTUI(App):
         self.group_below = False  # and from the folders below it (`goto --dir --group`)
         self.keep_id: str | None = None  # the list reaches back at least to this line
         self.selected: dict | None = None
+        self._g_at = 0.0  # when the first g of a `gg` was pressed
         self.parley_model: dict = {}  # GET /model: what makes live lines and summaries
         self.billed_hint = False  # told once that S summarizes history on a gateway
         self.goto_stamp = goto.stamp(s.home)  # a request from before this TUI started is ignored
@@ -634,7 +640,7 @@ class ParleyTUI(App):
 
     def check_action(self, action: str, parameters: tuple) -> bool | None:
         # History-only keys do nothing on a thread screen (which has its own for the rest).
-        if action in ("thread", "threads", "repo", "search", "group", "read", "read_all", "summary", "cursor", "toggle_focus", "quit_tui", "pick_model", "maximize"):
+        if action in ("thread", "threads", "repo", "search", "group", "read", "read_all", "summary", "cursor", "g", "jump", "clear_list", "toggle_focus", "quit_tui", "pick_model", "maximize"):
             return self.on_history()
         return True
 
@@ -759,6 +765,67 @@ class ParleyTUI(App):
             lv.action_cursor_down()
         else:
             lv.action_cursor_up()
+
+    def action_g(self) -> None:
+        """`gg`, as in vim: the top of the list. (The parley pane has its own g and G.)"""
+        now = time.monotonic()
+        if now - self._g_at > GG_SECONDS:
+            self._g_at = now
+            return
+        self._g_at = 0.0
+        self.action_jump(0)
+
+    def action_jump(self, where: int) -> None:
+        """Select the first (0) or last (-1) line in the list."""
+        lv = self.query_one("#list", ListView)
+        if lv.children:
+            lv.index = len(lv.children) - 1 if where < 0 else 0
+            # Already selected, the list wouldn't move: the mouse wheel scrolls without selecting.
+            lv.scroll_to_widget(lv.children[lv.index], animate=False)
+
+    @work(exclusive=True, group="clear")
+    async def action_clear_list(self) -> None:
+        """C: delete the lines that pass the filters, after a yes. Exactly the lines counted in the
+        question go: one that arrives while it is open stays."""
+        params = {k: v for k, v in self.history_params().items() if k != "through"}
+        # Now, not after the request: a filter changed meanwhile must not name lines it doesn't cover.
+        scope = (f" in {self.repo_filter}" if self.repo_filter else "") + (
+            f" matching '{self.query}'" if self.query else "") + (
+            f" from {short_folder(self.group_dir)}{' and below' if self.group_below else ''}" if self.group_dir else "")
+        try:
+            r = await self.http.get("/history", params={**params, "limit": SEARCH_LIMIT})
+            r.raise_for_status()
+            ids = [e["id"] for e in r.json()]
+        except (httpx.HTTPError, ValueError):
+            self.notify("Couldn't read the list: parleyd isn't answering", severity="warning")
+            return
+        if not ids:
+            self.notify("Nothing to clear")
+            return
+        if not self.on_history() or isinstance(self.focused, Input):
+            return  # typing somewhere else by now: a "y" meant for that must not answer this
+        lines = "1 line" if len(ids) == 1 else f"{len(ids)} lines"
+        if not await self.push_screen_wait(ConfirmModal(
+                f"Clear {lines}{scope}? This deletes them and their audio for good. Threads are kept.")):
+            return
+        await self.reader.stop()
+        self.workers.cancel_group(self, "hprepare")  # no new clips for lines about to go
+        try:
+            r = await self.http.post("/history/clear", json={"ids": ids}, timeout=60)
+            r.raise_for_status()
+            cleared = r.json()["cleared"]
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
+            self.notify(f"Couldn't clear the list {error_detail(exc)}".strip(), severity="warning", markup=False)
+            self.refresh_history()
+            return
+        self.workers.cancel_group(self, "entry")
+        self.selected = self.keep_id = None
+        self.entries = []
+        self.tagger.submit(goto.tag_pane)  # no line is selected now
+        self.query_one("#meta", Static).update("")
+        await self.doc.set_blocks([])
+        self.notify(f"Cleared {cleared} line{'' if cleared == 1 else 's'}")
+        self.refresh_history()
 
 
 def main(s: Settings) -> None:

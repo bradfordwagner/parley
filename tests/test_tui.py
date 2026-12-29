@@ -24,9 +24,10 @@ from conftest import FakeLLM, FakeTTS
 from parley import goto
 from parley.config import Settings
 from parley.daemon import create_app
+from parley.history import History
 from parley.mpv import MPV
 from parley.tui import ParleyTUI, current_word, short_folder, transcript_markup
-from parley.tui_thread import PermissionModal, ThreadScreen, ThreadsScreen
+from parley.tui_thread import ConfirmModal, PermissionModal, ThreadScreen, ThreadsScreen
 from test_threads import FakeModel
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -352,6 +353,138 @@ async def test_a_recent_line_does_not_make_the_list_grow(stack, monkeypatch):
         await wait_for(lambda: app.entries[0]["id"] != newest["id"], timeout=20)
         assert len(app.entries) == 1
         await pilot.press("q")
+
+
+async def test_gg_and_G_go_to_the_top_and_bottom_of_the_list(stack):
+    settings, sock, log, _ = stack
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    async with app.run_test(size=(120, 30)) as pilot:
+        await wait_for(lambda: len(app.entries) == 2)
+        lv = app.query_one("#list", ListView)
+        await wait_for(lambda: lv.index == 0)
+        await pilot.press("G")
+        assert lv.index == 1
+        await wait_for(lambda: app.selected["id"] == app.entries[1]["id"])
+        await pilot.press("g")
+        assert lv.index == 1  # one g waits for the second
+        await pilot.press("g")
+        assert lv.index == 0
+        await pilot.press("q")
+
+
+async def test_gg_and_G_scroll_back_to_a_line_that_is_already_selected(stack):
+    settings, sock, log, _ = stack
+    history = History(settings.data)
+    for i in range(60):
+        history.record(id=f"old-{i}", repo="api", session="s", kind="stop", via="trim", voice="say", text=f"Old {i}.",
+                       original="", audio=None, played_at=time.time() - 1000 - i)
+    history.close()
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    async with app.run_test(size=(120, 30)) as pilot:
+        await wait_for(lambda: len(app.entries) == 62)
+        lv = app.query_one("#list", ListView)
+        await wait_for(lambda: lv.index == 0 and lv.max_scroll_y > 0)
+        lv.scroll_to(y=20, animate=False)  # the mouse wheel: the selection stays
+        await wait_for(lambda: lv.scroll_y == 20)
+        await pilot.press("g", "g")
+        await wait_for(lambda: lv.scroll_y == 0)
+        await pilot.press("G")
+        await wait_for(lambda: lv.scroll_y == lv.max_scroll_y)
+        lv.scroll_to(y=0, animate=False)
+        await wait_for(lambda: lv.scroll_y == 0)
+        await pilot.press("G")
+        await wait_for(lambda: lv.scroll_y == lv.max_scroll_y)
+        await pilot.press("q")
+
+
+async def test_C_clears_the_filtered_list_after_a_yes(stack):
+    settings, sock, log, _ = stack
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    left = lambda: [e["text"] for e in httpx.get(f"http://127.0.0.1:{settings.port}/history").json()]  # noqa: E731
+    async with app.run_test(size=(120, 30)) as pilot:
+        await wait_for(lambda: len(app.entries) == 2 and app.mpv.connected)
+        lv = app.query_one("#list", ListView)
+        await wait_for(lambda: app.selected)
+        app.query, app.entries = "pager", []
+        app.refresh_history()
+        await wait_for(lambda: len(app.entries) == 1)
+
+        await pilot.press("C")
+        await wait_for(lambda: isinstance(app.screen, ConfirmModal))
+        assert "Clear 1 line matching 'pager'?" in app.screen.question
+        await pilot.press("n")
+        await wait_for(lambda: app.on_history())
+        assert len(left()) == 2
+
+        await pilot.press("C")
+        await wait_for(lambda: isinstance(app.screen, ConfirmModal))
+        await pilot.press("y")
+        await wait_for(lambda: left() == ["api: Second line."])  # the line outside the search stays
+        await wait_for(lambda: not app.entries and not lv.children and not app.doc.blocks)
+        assert app.selected is None
+
+        app.query = None
+        app.refresh_history()
+        await wait_for(lambda: len(app.entries) == 1 and app.selected)
+        await pilot.press("C")
+        await wait_for(lambda: isinstance(app.screen, ConfirmModal))
+        await pilot.press("y")
+        await wait_for(lambda: not left() and not lv.children)
+        await wait_for(lambda: app.on_history())
+        await pilot.press("C")
+        await wait_for(lambda: any("Nothing to clear" in n.message for n in app._notifications))
+        await pilot.press("G", "g", "g", "q")  # harmless on an empty list
+
+
+async def test_C_asks_about_the_lines_it_read_and_never_over_another_screen(stack, monkeypatch):
+    settings, sock, log, _ = stack
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    async with app.run_test(size=(120, 30)) as pilot:
+        await wait_for(lambda: len(app.entries) == 2 and app.selected)
+        get, asked, go = app.http.get, asyncio.Event(), asyncio.Event()
+
+        async def slow(url, **kw):
+            r = await get(url, **kw)
+            if (kw.get("params") or {}).get("limit") == 10_000:
+                asked.set()
+                await go.wait()
+            return r
+
+        monkeypatch.setattr(app.http, "get", slow)
+        await pilot.press("C")
+        await asyncio.wait_for(asked.wait(), 5)
+        await pilot.press("r")  # the filter changes while the lines are being read
+        assert app.repo_filter == "api"
+        go.set()
+        await wait_for(lambda: isinstance(app.screen, ConfirmModal))
+        assert app.screen.question.startswith("Clear 2 lines? ")
+        await pilot.press("n")
+        await wait_for(lambda: app.on_history())
+
+        asked.clear()
+        go.clear()
+        await pilot.press("C")
+        await asyncio.wait_for(asked.wait(), 5)
+        await pilot.press("slash")
+        go.set()
+        await wait_for(lambda: not any(w.group == "clear" and not w.is_finished for w in app.workers))
+        await pilot.press("y")
+        assert app.on_history() and app.query_one("#search").value == "y"
+        await pilot.press("escape", "q")
+
+
+async def test_a_thread_still_shows_what_was_heard_after_its_line_is_cleared(stack):
+    settings, sock, log, _ = stack
+    base = f"http://127.0.0.1:{settings.port}"
+    line = httpx.get(f"{base}/history").json()[0]
+    thread = httpx.post(f"{base}/threads", json={"history_id": line["id"]}, timeout=30).json()
+    assert httpx.post(f"{base}/history/clear", json={"ids": [line["id"]]}).json() == {"cleared": 1}
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    async with app.run_test(size=(120, 30)) as pilot:
+        await wait_for(lambda: app.mpv.connected)
+        await app.push_screen(ThreadScreen(thread_id=thread["id"]))
+        await wait_for(lambda: app.screen.doc.blocks)
+        assert [b.kind for b in app.screen.doc.blocks] == ["note"] and line["text"] in app.screen.doc.blocks[0].text
 
 
 async def test_speed_keys_leave_live_lines_alone_and_are_remembered(stack):

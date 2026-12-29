@@ -768,6 +768,94 @@ async def test_history_pruned_with_clips(tmp_path):
     assert list((tmp_path / "audio").iterdir()) == []
 
 
+async def test_history_clear_deletes_the_lines_and_every_clip_of_theirs(tmp_path):
+    app = kokoro_app(tmp_path, FakeTTS())
+    audio = app.state.daemon.audio_dir
+    async with client(app) as c:
+        a = await play_one(c, "a", "First line.")
+        b = await play_one(c, "b", "Second line.")
+        mine = [f"{a['id']}.full", f"h-{a['id']}-said", f"h-{a['id']}-s1-v1.2", f"h-{a['id']}-ss2-v1.2-af_sky"]
+        others = [f"h-{b['id']}-s1", f"h-{a['id']}-x-s1", "t-thread-1-abc-s1"]
+        for stem in mine + others:
+            for ext in ("mp3", "json"):
+                (audio / f"{stem}.{ext}").write_text("{}")
+        r = await c.post("/history/clear", json={"ids": [a["id"], "no-such-line"]})
+        assert r.json() == {"cleared": 1}
+        assert [h["id"] for h in (await c.get("/history")).json()] == [b["id"]]
+        assert {p.name for p in audio.iterdir()} == {f"{s}.{x}" for s in [b["id"], *others] for x in ("mp3", "json")}
+
+
+async def test_history_clear_finds_section_clips_of_an_id_with_other_characters(tmp_path):
+    app = kokoro_app(tmp_path, FakeTTS())
+    daemon = app.state.daemon
+    line = "0000000000001-" + "s" * 64 + "~0001"  # same session and ms as another; too long for a clip name as it is
+    async with client(app) as c:
+        daemon.history.record(id=line, repo="api", session="s", kind="stop", via="trim", voice="say",
+                              text="One.", original="One. Two.", audio=None)
+        r = await c.post("/speak", json={"history_id": line, "parts": [{"kind": "section", "n": 1}]})
+        assert (daemon.audio_dir / f"{r.json()['clips'][0]['key']}.mp3").exists()
+        assert (await c.post("/history/clear", json={"ids": [line]})).json() == {"cleared": 1}
+        assert list(daemon.audio_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("make", [
+    lambda c, i: c.get(f"/history/{i}/timings"),
+    lambda c, i: c.post(f"/history/{i}/full"),
+    lambda c, i: c.post("/prepare", json={"history_id": i, "parts": [{"kind": "section_summary", "n": 1}]}),
+    lambda c, i: c.post("/speak", json={"history_id": i, "parts": [{"kind": "section", "n": 1}]}),
+])
+async def test_a_clip_being_made_when_its_line_is_cleared_is_not_kept(tmp_path, monkeypatch, make):
+    app = kokoro_app(tmp_path, FakeTTS())
+    daemon = app.state.daemon
+    async with client(app) as c:
+        a = await play_one(c, "a", "First line. More of it.", status="say")
+        speak, started, go = daemon.tts.speak, asyncio.Event(), asyncio.Event()
+
+        async def slow(*args, **kw):
+            started.set()
+            await go.wait()
+            return await speak(*args, **kw)
+
+        monkeypatch.setattr(daemon.tts, "speak", slow)
+        making = asyncio.create_task(make(c, a["id"]))
+        await asyncio.wait_for(started.wait(), 5)
+        assert (await c.post("/history/clear", json={"ids": [a["id"]]})).json() == {"cleared": 1}
+        go.set()
+        assert (await making).status_code in (404, 503)
+        assert list(daemon.audio_dir.iterdir()) == [] and daemon.section_said == {}
+
+
+async def test_a_clear_that_fails_half_way_can_be_run_again(tmp_path, monkeypatch):
+    app = kokoro_app(tmp_path, FakeTTS())
+    history = app.state.daemon.history
+    async with client(app) as c:
+        a = await play_one(c, "a", "First line.")
+        unlink = history.unlink_lines
+
+        def fail(lines):
+            raise PermissionError("no")
+
+        monkeypatch.setattr(history, "unlink_lines", fail)
+        with pytest.raises(PermissionError):
+            await c.post("/history/clear", json={"ids": [a["id"]]})
+        assert (await c.get(f"/history/{a['id']}/audio")).status_code == 200  # still there, and whole
+        monkeypatch.setattr(history, "unlink_lines", unlink)
+        assert (await c.post("/history/clear", json={"ids": [a["id"]]})).json() == {"cleared": 1}
+        assert list(app.state.daemon.audio_dir.iterdir()) == []
+
+
+async def test_history_clear_leaves_the_line_being_spoken(tmp_path):
+    app = kokoro_app(tmp_path, FakeTTS())
+    async with client(app) as c:
+        await c.post("/enqueue", json=body("a", text="First line."))
+        item = (await c.get("/next?wait=1")).json()
+        assert (await c.post("/history/clear", json={"ids": [item["id"]]})).json() == {"cleared": 0}
+        assert (await c.get(item["audio_url"])).status_code == 200
+        await c.post(f"/played/{item['id']}", json={"status": "ok"})
+        assert (await c.post("/history/clear", json={"ids": [item["id"]]})).json() == {"cleared": 1}
+        assert (await c.get("/history")).json() == []
+
+
 # --- lead-in silence -----------------------------------------------------------------
 
 

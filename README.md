@@ -208,6 +208,10 @@ The function runs in an interactive `$SHELL` (bash or zsh; `PARLEY_CALLBACK_SHEL
 
 Press `b` in `parley tui` to show only the lines from the highlighted line's folder, across Claude sessions. Press `b` again for all lines. After you update, run `scripts/install-host.sh` again so `parleyd` can filter by folder.
 
+### Top, bottom and clearing the list
+
+`gg` and `G` go to the top and bottom of the list, as in vim. `C` clears it: after a `y`, every line that passes the current filters (repo, folder, search) is deleted for good, with its audio. With no filter that is the whole history. Threads are kept, and so is a line still being spoken. After you update, run `scripts/install-host.sh` again so `parleyd` can clear lines.
+
 ### Jump the TUI to a session
 
 The other direction: a script moves an open `parley tui` to a session's line.

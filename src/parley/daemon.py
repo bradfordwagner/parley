@@ -10,6 +10,7 @@ Endpoints (see "Player protocol" in docs/design.md):
     GET  /audio/{id}     the clip for the item in flight
     POST /played/{id}    from parley-player; ok | say | failed
     GET  /history[/{id}[/audio|/timings]], POST /history/{id}/full   played lines (replay TUI)
+    POST /history/clear  delete the lines with these ids, and their clips (TUI)
     POST /hold, /release, /replay/{id}                                 replay control (TUI)
     GET  /health
 """
@@ -37,7 +38,7 @@ from pydantic import BaseModel
 
 from . import roots
 from .config import Settings
-from .history import History
+from .history import History, clip_id
 from .queue import Job, Pick, Spool, now_ms, rollup_line
 from .strip import fallback_line, strip
 from .llm import LLMError, MLXChat
@@ -73,6 +74,10 @@ class NewThreadBody(BaseModel):
     user_rules: str = ""          # ~/.parley/thread.md, read by the TUI on the host
     window_hint: int | None = None  # the host's view of the local model's window (see models.thread_window)
     model: str = ""               # backend: local | gateway:<model>; empty: the default
+
+
+class ClearBody(BaseModel):
+    ids: list[str]                # history lines to delete
 
 
 class VoiceBody(BaseModel):
@@ -306,6 +311,7 @@ class Daemon:
         self.background: set[asyncio.Task] = set()  # readings being made after /speak returned
         self.speak_gen = 0                 # bumped by release(): stops a reading being queued
         self.section_said: dict[tuple[str, int], str] = {}  # history section summaries, by (id, n)
+        self.clearing: set[str] = set()    # history lines being deleted: their clips go first, then the rows
         self._replay_n = 0
 
     def prune_clips(self, now: float | None = None) -> int:
@@ -765,7 +771,7 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
 
     def _entry_or_404(entry_id: str):
         entry = daemon.history.get(entry_id)
-        if entry is None:
+        if entry is None or entry_id in daemon.clearing:
             raise HTTPException(404, "no such history entry")
         return entry
 
@@ -776,6 +782,30 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         entries = daemon.history.list(repo=repo, query=q, limit=limit, cwd=cwd, under=under, through=through)
         counts = daemon.thread_store.counts([e.id for e in entries])
         return [{**e.summary(), "threads": counts.get(e.id, 0)} for e in entries]
+
+    @app.post("/history/clear")
+    async def history_clear(body: ClearBody) -> dict:
+        """Delete these lines and their clips. The line being spoken stays: the player still needs
+        its clip, and /played would record it again. Threads keep their own copy of what they need."""
+        async with daemon.lock:
+            busy = daemon.inflight.id if daemon.inflight else None
+            lines = daemon.history.clips([i for i in body.ids if i != busy and i not in daemon.clearing])
+            daemon.clearing |= lines.keys()  # no new clips for them from here on
+        try:
+            # In a thread: thousands of clips take seconds, and the hook gives /enqueue half a second.
+            # Files before rows: if this stops half way, the lines are still listed and can be cleared again.
+            await asyncio.to_thread(daemon.history.unlink_lines, lines)
+            daemon.history.delete(*lines)
+            daemon.section_said = {k: v for k, v in daemon.section_said.items() if k[0] not in lines}
+        finally:
+            daemon.clearing -= lines.keys()
+        return {"cleared": len(lines)}
+
+    def _keep_clip(entry_id: str, key: str) -> None:
+        """After a clip was made for a line: 404, without the clip, if the line was cleared meanwhile."""
+        if daemon.history.get(entry_id) is None or entry_id in daemon.clearing:
+            daemon._discard_audio(key)
+            raise HTTPException(404, "no such history entry")
 
     @app.get("/history/{entry_id}")
     async def history_entry(entry_id: str) -> dict:
@@ -793,13 +823,14 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
     async def _clip_for(entry):
         """The entry's clip; made now (and saved) if it was spoken with say or the file is gone."""
         async with _synth_lock(entry.id):
-            entry = daemon.history.get(entry.id) or entry  # another request may have made it
+            entry = _entry_or_404(entry.id)  # another request may have made it, or cleared the line
             path = daemon.history.audio_path(entry)
             if path is not None:
                 return path, entry.timings or []
             made = await daemon._synthesize(entry.id, entry.text)
             if made is None:
                 raise HTTPException(503, "Kokoro is unavailable, so this line has no clip yet")
+            _keep_clip(entry.id, entry.id)
             timings = json.loads(made.with_suffix(".json").read_text())["timings"]
             daemon.history.set_audio(entry.id, made, timings)
             return made, timings
@@ -828,6 +859,7 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
             if not meta_path.exists():
                 if await daemon._synthesize(key, _full_text(entry)) is None:
                     raise HTTPException(503, "Kokoro is unavailable")
+                _keep_clip(entry.id, key)
         meta = json.loads(meta_path.read_text())
         return {"text": meta["text"], "timings": meta["timings"], "audio_url": f"/history/{entry.id}/full/audio"}
 
@@ -1108,7 +1140,9 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         sec = _section_or_404(_sections(entry.original), n)
         key = (entry.id, n)
         if key not in daemon.section_said:
-            daemon.section_said[key] = await daemon.spoken_summary(sec.text)
+            text = await daemon.spoken_summary(sec.text)
+            _entry_or_404(entry_id)  # cleared meanwhile: keep nothing of it
+            daemon.section_said[key] = text
         return {"text": daemon.section_said[key]}
 
     @app.post("/threads/{thread_id}/turns/{turn}/sections/{n}/summary")
@@ -1129,13 +1163,17 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
 
     _CLIP_KEY = re.compile(r"^[A-Za-z0-9_.-]{1,160}$")
 
-    async def _clip(key: str, text: str, speed: float | None = None, voice: str | None = None) -> Path | None:
-        """A cached clip with timings (audio/<key>.mp3 + .json), made once."""
+    async def _clip(key: str, text: str, speed: float | None = None, voice: str | None = None,
+                    entry_id: str | None = None) -> Path | None:
+        """A cached clip with timings (audio/<key>.mp3 + .json), made once. `entry_id`: the history line it is from."""
         path = daemon._audio_path(key)
         async with _synth_lock(key):
             if path.with_suffix(".json").exists():
                 return path
-            return await daemon._synthesize(key, text, speed, voice)
+            made = await daemon._synthesize(key, text, speed, voice)
+            if made is not None and entry_id:
+                _keep_clip(entry_id, key)
+            return made
 
     @app.get("/clips/{key}")
     async def clip_audio(key: str):
@@ -1157,7 +1195,7 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         entry = None
         if body.history_id:
             entry = _entry_or_404(body.history_id)
-            prefix, said, text = f"h-{_safe(entry.id)}", entry.text, entry.original
+            prefix, said, text = f"h-{clip_id(entry.id)}", entry.text, entry.original
             section_summary = history_section_summary
             ids = (entry.id,)
         elif body.thread_id:
@@ -1202,11 +1240,11 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         can't make is left for /speak to try again."""
         if not body.parts or any(p.kind != "section_summary" for p in body.parts):
             raise HTTPException(422, "prepare takes section_summary parts")
-        _, plan, words, speed = _speech_plan(body)
+        entry, plan, words, speed = _speech_plan(body)
         out = []
         for key, part, sec in plan:
             text = await words(part, sec)
-            clip = bool(text) and await _clip(key, text, speed) is not None
+            clip = bool(text) and await _clip(key, text, speed, entry_id=entry.id if entry else None) is not None
             out.append({"n": part.n, "text": text, "clip": clip})
         return {"sections": out}
 
@@ -1237,8 +1275,11 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
                     return None
                 return {"key": key, "kind": "said", "n": 0, "audio_url": f"/history/{entry.id}/audio",
                         "timings_url": f"/history/{entry.id}/timings", "text": entry.text}
-            spoken = await words(part, sec)
-            if not spoken or await _clip(key, spoken, speed) is None:
+            try:
+                spoken = await words(part, sec)
+                if not spoken or await _clip(key, spoken, speed, entry_id=entry.id if entry else None) is None:
+                    return None
+            except HTTPException:  # the line was cleared meanwhile
                 return None
             return {"key": key, "kind": part.kind, "n": part.n, "audio_url": f"/clips/{key}",
                     "timings_url": f"/clips/{key}/timings", "text": spoken}
@@ -1370,11 +1411,6 @@ def _single_instance(settings: Settings):
     fh.write(str(os.getpid()))
     fh.flush()
     return fh
-
-
-def _safe(s: str) -> str:
-    """A string usable inside a clip key."""
-    return re.sub(r"[^A-Za-z0-9_.-]", "_", s)[:80]
 
 
 def trim_logs(folder: Path, max_bytes: int = LOG_MAX_BYTES) -> list[str]:
