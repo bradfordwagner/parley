@@ -980,6 +980,8 @@ class ThreadScreen(Screen):
             return []
         try:
             r = await self.app.http.get(f"/history/{hid}/sections")
+            if r.status_code == 404 and self.thread.get("heard"):  # cleared or pruned: the thread kept what was heard
+                return [Block("h-gone", "note", f"heard: {self.thread['heard']} (this line is no longer in history)")]
             r.raise_for_status()
             secs = r.json()["sections"]
             e = await self.app.http.get(f"/history/{hid}")
