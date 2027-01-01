@@ -19,11 +19,13 @@ from __future__ import annotations
 
 import json
 import os
+import plistlib
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 import httpx
 
@@ -457,20 +459,29 @@ def cmd_restart(args, s):
 # --- the voice slot ------------------------------------------------------------------------
 
 
+def _voice_agent(s: Settings) -> tuple[bool, bool]:
+    """(the installed voice agent runs from this PARLEY_HOME, it can run more than Kokoro). launchd
+    knows the agent by its label alone, so a second PARLEY_HOME (a trial copy) would otherwise stop
+    and start the installed parley's voice."""
+    try:
+        plist = plistlib.loads((LAUNCH_AGENTS / f"{_label('voice')}.plist").read_bytes())
+        home = Path(plist["EnvironmentVariables"]["PARLEY_HOME"])
+        return home.resolve() == s.home.resolve(), plist["ProgramArguments"][-1] == "voice"
+    except (OSError, ValueError, KeyError, IndexError, TypeError, plistlib.InvalidFileException, ExpatError):
+        return False, False
+
+
 def switch_voice(name: str, s: Settings) -> None:
     """Put `name` in the voice slot: stop the running server, then start the other on the same port.
     If it doesn't come up, the one before is put back. parleyd speaks with `say` in between."""
     old = voice_models.picked(s.data)
     label = voice_models.MODELS[name].label
-    try:
-        current = "<string>voice</string>" in (LAUNCH_AGENTS / f"{_label('voice')}.plist").read_text()
-    except OSError:
-        current = False
+    ours, current = _voice_agent(s)
     # Installed before Qwen could take the slot: that service only knows Kokoro.
     outdated = "parley: the installed voice service is from an older parley. Run scripts/install-host.sh, then try again"
-    if not agent_loaded("voice"):  # a stopped parley, or a development run: nothing of ours to restart
+    if not (ours and agent_loaded("voice")):  # a stopped parley, or a development run: nothing of ours to restart
         dev = voice_running(s)
-        if not dev and agent_installed("voice") and not current:  # the next `parley start` would never come up
+        if not dev and ours and not current:  # the next `parley start` would never come up
             sys.exit(outdated)
         voice_models.pick(s.data, name)
         print(f"voice model: {label}. " + ("Restart scripts/dev.sh run to use it" if dev and dev != name

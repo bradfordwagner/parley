@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import plistlib
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -58,8 +60,12 @@ class Fake:
 
 def install(s, *names):
     for n in names:
-        text = "<array><string>/x/parley-service</string><string>voice</string></array>" if n == "voice" else ""
-        (control.LAUNCH_AGENTS / f"{control._label(n)}.plist").write_text(text)
+        (control.LAUNCH_AGENTS / f"{control._label(n)}.plist").write_bytes(plist(s.home, n))
+
+
+def plist(home, service):
+    return plistlib.dumps({"ProgramArguments": [f"{home}/bin/parley-service", service],
+                           "EnvironmentVariables": {"PARLEY_HOME": str(home)}})
 
 
 def test_start_order_and_stop_reverse(s, monkeypatch):
@@ -300,7 +306,7 @@ def test_a_voice_server_that_will_not_stop_is_never_doubled(s, monkeypatch):
 
 def test_switching_needs_the_updated_service_first(s, monkeypatch):
     install(s, "voice")
-    (control.LAUNCH_AGENTS / "com.parley.kokoro.plist").write_text("<string>kokoro</string>")  # before Qwen
+    (control.LAUNCH_AGENTS / "com.parley.kokoro.plist").write_bytes(plist(s.home, "kokoro"))  # before Qwen
     f = Slot(monkeypatch, s)
     f.agent_start("voice")
     f.calls.clear()
@@ -319,11 +325,30 @@ def test_switching_a_stopped_parley_only_keeps_the_choice(s, monkeypatch, capsys
 
 def test_a_stopped_parley_from_before_qwen_keeps_its_pick(s, monkeypatch):
     install(s, "voice")
-    (control.LAUNCH_AGENTS / "com.parley.kokoro.plist").write_text("<string>kokoro</string>")
+    (control.LAUNCH_AGENTS / "com.parley.kokoro.plist").write_bytes(plist(s.home, "kokoro"))
     f = Slot(monkeypatch, s)
     with pytest.raises(SystemExit, match="install-host.sh"):  # else the next `parley start` never gets healthy
         control.switch_voice("qwen-0.6b", s)
     assert f.calls == [] and voice_models.picked(s.data) == "kokoro"
+
+
+def test_a_trial_copy_never_touches_the_installed_parleys_voice(s, monkeypatch, tmp_path, capsys):
+    install(s, "voice")
+    f = Slot(monkeypatch, s)
+    f.agent_start("voice")
+    f.calls.clear()
+    trial = Settings(home=tmp_path / "trial", port=7877, ttl=90, notify_ttl=600)
+    monkeypatch.setattr(control, "voice_running", lambda s: "")
+    control.switch_voice("qwen-0.6b", trial)
+    assert f.calls == [] and voice_models.picked(s.data) == "kokoro"
+    assert voice_models.picked(trial.data) == "qwen-0.6b"
+
+
+def test_the_shipped_agent_is_recognised(s):
+    shipped = (Path(__file__).resolve().parent.parent / "host" / "com.parley.kokoro.plist").read_text()
+    (control.LAUNCH_AGENTS / "com.parley.kokoro.plist").write_text(
+        shipped.replace("@PARLEY_HOME@", str(s.home)).replace("@HOME@", "/h").replace("@PATH@", "/bin"))
+    assert control._voice_agent(s) == (True, True)
 
 
 @pytest.mark.parametrize("status, body, want", [
