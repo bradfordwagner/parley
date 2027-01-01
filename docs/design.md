@@ -8,17 +8,17 @@ Every Claude Code session speaks one short sentence when it finishes a turn or n
 - **No per-turn token cost.** Nothing is added to the Claude Code conversation. Summaries run on a local model (MLX + a small Qwen) outside the session.
 - **Many sessions, one voice.** Several terminals can finish at once; speech is serialized, in arrival order, with stale items dropped.
 - **Never block Claude Code.** The hook POSTs a job and exits immediately; all slow work (summarizing, speech) happens in the daemon.
-- **Fully local.** The MLX model servers and Kokoro run natively on the Mac so both use the GPU; only `parleyd` runs as a Docker container. No audio, transcript or thread content leaves the machine. The one exception is opt-in: with `PARLEY_GATEWAY_URL` set, what you switch to a gateway model with `Ctrl+G` goes to the gateway: one thread, or parley's model as a whole (live lines, history summaries, new threads). See "AI gateway".
+- **Fully local.** The MLX model servers and the voice server (Kokoro or Qwen) run natively on the Mac so both use the GPU; only `parleyd` runs as a Docker container. No audio, transcript or thread content leaves the machine. The one exception is opt-in: with `PARLEY_GATEWAY_URL` set, what you switch to a gateway model with `Ctrl+G` goes to the gateway: one thread, or parley's model as a whole (live lines, history summaries, new threads). See "AI gateway".
 - **Degrades quietly.** If the summarizer is down, speak a trimmed first sentence; if TTS is down, fall back to macOS `say`; if everything is down, stay silent.
 - **Shippable.** One `docker compose up -d` plus one install script.
 
 ## How you use it
 
-There is nothing to launch day to day. After install, launchd starts the player, the MLX servers and Kokoro at login, and Compose keeps `parleyd` running.
+There is nothing to launch day to day. After install, launchd starts the player, the MLX servers and the voice server at login, and Compose keeps `parleyd` running.
 
 - **Claude Code is the trigger.** Its `Stop` and `Notification` hooks fire on their own in every session and hand a job to `parleyd`. You just hear the line.
 - **`parley tui` is optional**, opened when you want to replay a line, scrub its transcript or start a thread. It reads history from `parleyd` and shows new lines live while open; closing it changes nothing.
-- **`parley` CLI** for control: `start`, `stop`, `restart`, `status`, `mute`, `unmute`, `say`, `flush`, `models`, `bench`. Day to day you never need `start`; it is there after a `stop`, or when something failed to come up at login.
+- **`parley` CLI** for control: `start`, `stop`, `restart`, `status`, `mute`, `unmute`, `say`, `flush`, `voice`, `models`, `bench`. Day to day you never need `start`; it is there after a `stop`, or when something failed to come up at login.
 
 ## Architecture
 
@@ -31,7 +31,7 @@ flowchart TD
     R["Queue rules<br/>TTL, newest per session, notify first"]
     O["Summarizer: native MLX, Qwen3.5-4B<br/>strip code and paths, one sentence<br/>starting with the repo name"]
     F["Fallback: plain trim<br/>first sentence of the stripped text"]
-    K["Kokoro TTS (native)<br/>sentence to audio + word timings"]
+    K["Voice slot: Kokoro or Qwen (native)<br/>sentence to audio + word timings"]
     P["parley-player (host, launchd)<br/>single mpv instance plays clips in turn"]
     V["Voice in: Handy (Parakeet)<br/>dictation typed into Claude Code"]
 
@@ -57,7 +57,8 @@ Everything except the GPU workloads ships as one Docker Compose project. On the 
 | MLX summary server | `mlx_lm.server` on the host, launchd | Serves the summary model on port 8891 (`PARLEY_SUMMARY_PORT`). Installed in a uv venv at `~/.parley/mlx` with a pinned `mlx-lm` version. Every venv parley builds uses a uv-managed Python (`UV_MANAGED_PYTHON=1` in `scripts/dev.sh` and the installer), so `brew upgrade` removing a Homebrew Python cannot break it. |
 | MLX thread server | `mlx_lm.server` on the host, launchd | Serves the thread model on port 8892 (`PARLEY_THREAD_PORT`). A separate process because one `mlx_lm.server` keeps only one model loaded; asking it for another model unloads the first. It runs one prompt at a time with a 4 GB prompt cache (`--prompt-concurrency 1 --decode-concurrency 2 --prompt-cache-bytes 4G`): batched 32k-token prefills and ten cached windows ran Metal out of memory, after which the server still answers `/v1/models` but every completion fails with "generation thread died". |
 | Kokoro | parley's own native Kokoro-FastAPI on the host | Checked out at a pinned release tag in `~/.parley/kokoro`, run by its own launchd agent on port 8890 (`PARLEY_KOKORO_PORT`) on the Apple Silicon GPU by default (`PARLEY_KOKORO_DEVICE=mps`). Measured on an M1 Max with Kokoro-FastAPI v0.10.0, 12 sentences per run: with the GPU otherwise idle, `mps` took 0.35 s per sentence (median) against 0.61 s on `cpu`, but varied more (up to 1.4 s); with other GPU-heavy apps open, `mps` slowed to 1.6–2.6 s while `cpu` stayed near 0.6 s. Both start in about 7 s. `cpu` is the steady choice on a busy GPU; `cuda` and `rocm` are for Linux machines with NVIDIA or AMD GPUs. `scripts/dev.sh kokoro-bench` times the devices on the user's own machine and recommends one. Separate from any other local Kokoro (VoiceMode uses 8880). parleyd uses `/dev/captioned_speech`, which returns the mp3 and word timings together. Installed by `scripts/dev.sh kokoro-install` until M6. |
-| forwarder | `socat` sidecar in Compose, one process per port | The only bridge between parleyd's internal network and the host, in both directions: inbound, it publishes `127.0.0.1:${PARLEY_PORT}` to parleyd (an internal network can't publish ports itself); outbound, it passes only the two MLX ports and the Kokoro port to `host.docker.internal`. parleyd sits on the internal network only. |
+| Qwen3-TTS | `parley.qwen_server` on the host, in Kokoro's place | The other model the voice slot can hold (`parley voice`, see "The voice slot"). It runs from its own uv venv at `~/.parley/qwen` (pinned `mlx-audio` and `mlx`) and answers the part of Kokoro-FastAPI's API that parleyd uses, on the same port and under the same launchd agent. |
+| forwarder | `socat` sidecar in Compose, one process per port | The only bridge between parleyd's internal network and the host, in both directions: inbound, it publishes `127.0.0.1:${PARLEY_PORT}` to parleyd (an internal network can't publish ports itself); outbound, it passes only the two MLX ports and the voice port (`PARLEY_KOKORO_PORT`) to `host.docker.internal`. parleyd sits on the internal network only. |
 
 **Why two host scripts remain**
 
@@ -97,12 +98,13 @@ Everything except the GPU workloads ships as one Docker Compose project. On the 
   env          chosen models, ports and other PARLEY_* settings; read by launchd wrappers and compose
   roots        folders threads may read, one per line; grows only by permission requests or `parley roots`
   compose.override.yaml  read-only mounts for the granted folders; generated, never edited
-  settings.json  TUI settings: speeds, voice, thinking display, tool-step cap
+  settings.json  TUI settings: speeds, voices, thinking display, tool-step cap
   thread.md    your own rules for every thread (optional)
   models/      Hugging Face model downloads (HF_HOME)
   mlx/         uv venv with pinned mlx-lm
   kokoro/      parley's own Kokoro-FastAPI checkout and venv
-  logs/        parleyd.log, player, kokoro, the MLX servers; parleyd trims each to its last ~1 MB, hourly
+  qwen/        uv venv with pinned mlx-audio, once a Qwen voice was picked
+  logs/        parleyd.log, player, voice, the MLX servers; parleyd trims each to its last ~1 MB, hourly
   launchd/     the real plist files
 ```
 
@@ -116,7 +118,7 @@ Only two writes fall outside it, because other tools fix the location: the hook 
 | Spool | `~/.parley/data/spool` | — | Ordered job queue |
 | `parleyd` | Docker container (always on) | Oldest job file | Summary, audio, history record |
 | Summarizer | MLX summary server | Stripped text + repo name | One spoken sentence |
-| Kokoro TTS | Native Kokoro-FastAPI | Sentence | Audio + word timings |
+| Voice slot | Native Kokoro-FastAPI or `parley.qwen_server`, one at a time | Sentence | Audio + word timings |
 | `parley-player` | launchd agent on the host | `GET /next` | Plays audio via `mpv` |
 | `parley` CLI / TUI | Run on demand on the host | parleyd API, `launchctl`, `docker compose` | Start/stop, status, mute, replay, threads |
 
@@ -158,7 +160,7 @@ Only two writes fall outside it, because other tools fix the location: the hook 
 - Guardrails (`summarize.clean`): the repo prefix is normalized; an answer with a path, backtick or URL, a newline, or more than 25 words is stripped again; if it still fails, the plain-trim line is used. Thinking tags, if any, are removed by the client.
 - `notify` jobs and roll-ups skip the model: speak `<repo> needs you: <first clause of message>` and the roll-up line.
 - Hard timeout (default 4 s, `PARLEY_SUMMARY_TIMEOUT`); on timeout use the stripper output. A server that refuses or errors is skipped for 15 s (one log line), a slow one is tried again on the next line.
-- The summary runs in the same prepared step as synthesis (summary, then clip), so the line after the one playing is summarized and voiced before it is needed. If the model or Kokoro was unavailable when a line was prepared and is reachable when the line is taken, only the failed step is redone. The log shows how each line was made: `model+kokoro`, `trim+say`, and so on.
+- The summary runs in the same prepared step as synthesis (summary, then clip), so the line after the one playing is summarized and voiced before it is needed. If the model or Kokoro was unavailable when a line was prepared and is reachable when the line is taken, only the failed step is redone. The log shows how each line was made: `model+kokoro`, `model+qwen-0.6b`, `trim+say`, and so on.
 - Measured on an M1 Max with `Qwen3.5-4B-MLX-4bit` and mlx-lm 0.32.2: 0.32 s median, 0.57 s worst per line over the 14 sample messages, every line usable, at most 14 words.
 
 **Kokoro TTS**
@@ -166,9 +168,21 @@ Only two writes fall outside it, because other tools fix the location: the hook 
 - `POST /dev/captioned_speech` with the sentence, `PARLEY_VOICE`, `PARLEY_VOICE_SPEED` and `response_format: mp3`; the reply carries the base64 mp3 and word timestamps (used by the replay TUI). If timestamps are missing, they are estimated from each word's share of the characters.
 - parleyd synthesizes a line when it reaches the front of the queue, and starts the line after it while the current one plays, so lines follow each other without a gap.
 - Clips live in `~/.parley/data/audio/<id>.mp3` with `<id>.json` (sentence and timings). A clip is kept only when it played (`ok`); clips for lines that expire, fail or fall back to `say` are deleted at once. Played clips are pruned with history (`PARLEY_HISTORY_DAYS`).
-- Fallback: when Kokoro is unreachable, slow (15 s) or returns junk, the item goes out with no `audio_url` and the player uses macOS `say` (the system voice). parleyd then skips Kokoro for 15 s before trying again, so a stopped Kokoro costs one failed call, not one per line. `GET /health` reports `"tts": "up" | "down"` by asking Kokoro's own `/health` at that moment (0.5 s timeout).
+- Fallback: when the voice server is unreachable, slow (15 s for a line, longer for long text) or returns junk, the item goes out with no `audio_url` and the player uses macOS `say` (the system voice). parleyd then skips it for 15 s before trying again, so a stopped server costs one failed call, not one per line. `GET /health` reports `"tts": "up" | "down"` by asking the server's own `/health` at that moment (0.5 s timeout), plus the picked `voice_model`; an answer ends the 15 s early.
 
-**Picking a voice.** The settings panel (`,`) has a `voice` row; `Enter` on it opens one popup, a tree: languages and genders as Kokoro names them (`af_heart` is American English, female, "heart") are folders, voices are the leaves (`j`/`k` move, `l` expands, `h` collapses, `Enter` picks, `Esc` closes; the current voice's folder starts open). Each voice shows Kokoro's own rating (its `overall_grade`, target quality and training time; "unrated" for a voice it doesn't rate). `Space` samples the voice under the cursor: it speaks the quote on screen in that voice and picks nothing; `Space` again pauses and resumes it, and moving to another voice and pressing `Space` starts that voice's sample. Closing the popup stops the sample. A quote from *The Hobbit*, *The Lord of the Rings* or *Dune* (`voices.QUOTES`, including Gollum's riddle-game lines and the litany against fear) sits on top: `<` and `>` step through them, `p` pins the one showing so the popup always opens on it, and the `voice quote` row lists them all. The popup opens on a random quote unless one is pinned. parleyd lists what Kokoro has (`GET /voice`, from Kokoro's `/v1/audio/voices`, so there is no list to maintain) and `PUT /voice` sets it for every clip made from then on: live lines, full-message reads, threads. It refuses a voice Kokoro doesn't list (409). `GET /voice` also returns each voice's ratings (`info`); `POST /sample` speaks a line in a named voice ahead of live lines, holds the queue and changes nothing else. A pick applies at once, with no restart of parleyd, the player or the TUI. It is kept in `~/.parley/settings.json` (`voice`, empty for the default; `voice_quote`) and in `~/.parley/data/voice` (removed when the default is picked), and beats `PARLEY_VOICE`; the TUI re-applies the saved voice to parleyd when it starts. Clips already played keep their voice; a section, reply or announcement clip made with a non-default voice carries the voice in its cache key, so a new voice never replays an old clip.
+**The voice slot.** One voice model speaks at a time: `kokoro` (the default), `qwen-0.6b` or `qwen-1.7b` (Qwen3-TTS CustomVoice, 8-bit, `mlx-community` builds at pinned revisions). Two TTS servers never run side by side.
+
+- **The pick** is one file, `~/.parley/data/voice-model`, because every side can read it there: `parley-service` and the CLI and TUI on the host, parleyd in its container. Missing or unknown means Kokoro. It survives restarts and logins.
+- **Switching** is `parley voice qwen-0.6b`, or the settings panel's `voice model` row, which runs the same command when the panel closes. It installs the model first if needed (the old voice keeps speaking meanwhile), stops the running server, waits until it is gone, writes the pick and starts the new server on the same port. If that doesn't answer within 90 s, the old one is put back. In between, lines are spoken with `say`, as when Kokoro is down; there is no second server waiting. parleyd, the forwarder and the player keep running.
+- **One agent.** `com.parley.kokoro` runs `parley-service voice`, which starts whatever is picked. It keeps the label it had when it only ran Kokoro, so updating parley, or going back to an older one, replaces that agent and can't leave two. The piece is called `voice` in `parley start|stop|restart|status`; `kokoro` still works as its old name.
+- **The Qwen server** (`qwen_server.py`) uses only the standard library around `mlx-audio`. The model lives on one thread and takes one chunk at a time. Text is split into chunks of up to 300 characters at sentence ends, and a reading asks for its next chunk only when it has the last, so a live line waits for at most one chunk of a long reading; a reading whose caller left stops at the next chunk. It understands parley's `[pause:…s]` lead-in. `ffmpeg` makes the mp3 (128 kbps, as Kokoro-FastAPI's) and applies the voice speed, since Qwen has none. It speaks English.
+- **Word timings** come from a second small model, `Qwen3-ForcedAligner-0.6B`, loaded with Qwen. If it fails on a clip, parleyd estimates the timings as it does for Kokoro.
+- **Voices.** Each model keeps its own picked voice, since their names differ: Kokoro's as below, Qwen's in `data/voice-qwen` and the settings' `voice_qwen`, `aiden` by default. Cached section, reply and announcement clips carry the model and voice in their key, so a switch never replays the other model's clip. History records which model spoke each line.
+- **Speed**, measured outside parley with the same models on an M1 Max: a line with its word timings took 2.4 to 2.7 s (median) with `qwen-0.6b` and 2.6 to 3.0 s with `qwen-1.7b`, against about 0.5 s with Kokoro; a 440-character message took about 11 s against 1.5 s. Long readings therefore get more time (one second per 20 characters, at least 15 s).
+- **Not streamed.** parleyd waits for the whole clip, because clips are files with word timings. Qwen can start speaking in under 0.2 s when streamed; that would need the player to take audio before its timings exist.
+- **Testing it:** `scripts/voice-switch-test.sh` switches both ways on the real Mac and checks one server is left, each model speaks, and `say` takes over when the server is stopped.
+
+**Picking a voice.** The settings panel (`,`) has a `voice` row; `Enter` on it opens one popup, a tree: languages and genders as Kokoro names them (`af_heart` is American English, female, "heart") are folders, voices are the leaves (`j`/`k` move, `l` expands, `h` collapses, `Enter` picks, `Esc` closes; the current voice's folder starts open). Each voice shows Kokoro's own rating (its `overall_grade`, target quality and training time; "unrated" for a voice it doesn't rate). `Space` samples the voice under the cursor: it speaks the quote on screen in that voice and picks nothing; `Space` again pauses and resumes it, and moving to another voice and pressing `Space` starts that voice's sample. Closing the popup stops the sample. A quote from *The Hobbit*, *The Lord of the Rings* or *Dune* (`voices.QUOTES`, including Gollum's riddle-game lines and the litany against fear) sits on top: `<` and `>` step through them, `p` pins the one showing so the popup always opens on it, and the `voice quote` row lists them all. The popup opens on a random quote unless one is pinned. parleyd lists what Kokoro has (`GET /voice`, from Kokoro's `/v1/audio/voices`, so there is no list to maintain) and `PUT /voice` sets it for every clip made from then on: live lines, full-message reads, threads. It refuses a voice the running model doesn't list (409). With a Qwen model the same popup lists its speakers with the language each was recorded in. `GET /voice` also returns each voice's ratings (`info`); `POST /sample` speaks a line in a named voice ahead of live lines, holds the queue and changes nothing else. A pick applies at once, with no restart of parleyd, the player or the TUI. It is kept in `~/.parley/settings.json` (`voice`, empty for the default; `voice_quote`) and in `~/.parley/data/voice` (removed when the default is picked), and beats `PARLEY_VOICE`; the TUI re-applies the saved voice to parleyd when it starts. Clips already played keep their voice; a section, reply or announcement clip made with a non-default voice carries the voice in its cache key, so a new voice never replays an old clip.
 
 **Player protocol**
 
@@ -186,13 +200,14 @@ Only two writes fall outside it, because other tools fix the location: the hook 
 
 | Command | What it does |
 | --- | --- |
-| `parley start` | Starts every piece in order: Kokoro, the MLX servers, `docker compose up -d` (parleyd and the forwarder), then the player. Waits for each health check (Kokoro `/health`, MLX `/v1/models`, parleyd `/health`) up to a timeout, then prints the same table as `status`. Already-running pieces are left alone, so it is safe to run twice. Exits non-zero if any piece fails to come up, naming it. If Docker Desktop is not running, says so and stops there. |
-| `parley stop` | Stops everything in reverse order: player, `docker compose stop`, MLX servers, Kokoro. Frees the model memory (several GB). Jobs already in the spool stay there and are handled after the next start, subject to their TTL. Login autostart is unchanged, so everything comes back at the next login unless you stop it again. |
-| `parley start [piece]`, `parley stop [piece]`, `parley restart [piece]` | Everything, or one piece: `kokoro`, `mlx-summary`, `mlx-thread`, `daemon` (parleyd and the forwarder), `player`. `mlx-thread` is skipped when threads are off or share the summary server. With one piece, only that piece decides the exit code. `start` skips a service already answering outside launchd (a development run) and refuses to start the daemon while `scripts/dev.sh run` holds the port. |
-| `parley status` | One row per piece (player, parleyd, forwarder, MLX summary, MLX thread, Kokoro): running or not, port, health, plus models in use, mute state and queue length. Then disk use, read straight from `~/.parley` on the host (works with parleyd down): what parley writes as it runs and could delete without breaking the install (`audio`: clips and their timings, with the oldest date and the retention; `history db`; `logs`), then one `required` line for models, Kokoro and the MLX runtime. Exits non-zero if anything that should be running is not. |
+| `parley start` | Starts every piece in order: the voice server, the MLX servers, `docker compose up -d` (parleyd and the forwarder), then the player. Waits for each health check (the voice server's `/health`, which must be the picked model's, MLX `/v1/models`, parleyd `/health`) up to a timeout, then prints the same table as `status`. Already-running pieces are left alone, so it is safe to run twice. Exits non-zero if any piece fails to come up, naming it. If Docker Desktop is not running, says so and stops there. |
+| `parley stop` | Stops everything in reverse order: player, `docker compose stop`, MLX servers, the voice server. Frees the model memory (several GB). Jobs already in the spool stay there and are handled after the next start, subject to their TTL. Login autostart is unchanged, so everything comes back at the next login unless you stop it again. |
+| `parley start [piece]`, `parley stop [piece]`, `parley restart [piece]` | Everything, or one piece: `voice` (Kokoro or Qwen; `kokoro` is its old name), `mlx-summary`, `mlx-thread`, `daemon` (parleyd and the forwarder), `player`. `mlx-thread` is skipped when threads are off or share the summary server. With one piece, only that piece decides the exit code. `start` skips a service already answering outside launchd (a development run) and refuses to start the daemon while `scripts/dev.sh run` holds the port. |
+| `parley status` | One row per piece (player, parleyd, forwarder, MLX summary, MLX thread, voice with the model in it): running or not, port, health, plus models in use, mute state and queue length. Then disk use, read straight from `~/.parley` on the host (works with parleyd down): what parley writes as it runs and could delete without breaking the install (`audio`: clips and their timings, with the oldest date and the retention; `history db`; `logs`), then one `required` line for models, the voices' and the MLX runtime. Exits non-zero if anything that should be running is not. |
 | `parley mute` / `unmute` | Silences speech but keeps everything running and warm: jobs still arrive and are dropped as they reach the front (logged `dropped … muted`). The state is a file, `~/.parley/data/muted`, so it survives restarts. Use `mute` for a quiet hour, `stop` to free memory. |
 | `parley say <text>` | Speaks a line through the normal queue; useful for testing. |
 | `parley flush` | Deletes every waiting job and its prepared clip; the line playing finishes. |
+| `parley voice [MODEL]` | Lists the voice models (picked, installed, download size), or switches to `kokoro`, `qwen-0.6b` or `qwen-1.7b`, installing it first if needed. See "The voice slot". |
 | `parley models`, `parley bench` | See "Choosing models". |
 | `parley roots add <folder>`, `rm <folder>`, `list` | Manages the folders threads may read (`~/.parley/roots`), with the same validation as the TUI's permission request. `add` and `rm` recreate parleyd so the read-only mounts match. |
 | `parley tui` | The replay and thread UI. |
@@ -221,7 +236,7 @@ The queue is a folder of files, not Redis: plenty for one machine and it survive
 
 **What parleyd keeps**
 
-- After the player reports a line played (`POST /played/{id}` with `ok` or `say`; `failed` lines aren't kept), parleyd saves a history record in SQLite (`~/.parley/data/history.db`, `history.py`): id, time, repo, session, kind (`stop`, `notify`, `rollup`), how it was written (`model`/`trim`), the voice (`kokoro`/`say`), the spoken sentence, the original message text (capped at 20,000 characters; for a roll-up, its jobs' texts), the clip file, word timings, and the job's `cwd` and `transcript_path` (added in M8, so threads can find the repo and the session; older records have neither). A line spoken with `say` has no clip yet; one is made the first time it is replayed and saved with the record. Replays are never recorded again.
+- After the player reports a line played (`POST /played/{id}` with `ok` or `say`; `failed` lines aren't kept), parleyd saves a history record in SQLite (`~/.parley/data/history.db`, `history.py`): id, time, repo, session, kind (`stop`, `notify`, `rollup`), how it was written (`model`/`trim`), the voice (the model that spoke, or `say`), the spoken sentence, the original message text (capped at 20,000 characters; for a roll-up, its jobs' texts), the clip file, word timings, and the job's `cwd` and `transcript_path` (added in M8, so threads can find the repo and the session; older records have neither). A line spoken with `say` has no clip yet; one is made the first time it is replayed and saved with the record. Replays are never recorded again.
 - Word timings come from Kokoro. If they're missing, estimate each word's start from its share of the characters.
 - Retention: `PARLEY_HISTORY_DAYS` (default 7): records, clips and full-message clips are pruned together at start-up and then at most hourly.
 
@@ -362,7 +377,7 @@ Thread tools may only read folders listed in `~/.parley/roots`, one per line. Th
 **Keeping it on the machine**
 
 - Both MLX servers listen only on `127.0.0.1`. Models are downloaded once at install time; the servers then run with `HF_HUB_OFFLINE=1`, so they never contact Hugging Face while running. A model setting must be a Hugging Face repo id already in `~/.parley/models` or a local path; parleyd refuses anything else.
-- The parleyd container sits on an internal Docker network with no internet route; the forwarder sidecar publishes the API on `127.0.0.1` and passes only the two MLX ports and the Kokoro port to the host. parleyd reaches the thread server as `http://forwarder:${PARLEY_THREAD_PORT}`.
+- The parleyd container sits on an internal Docker network with no internet route; the forwarder sidecar publishes the API on `127.0.0.1` and passes only the two MLX ports and the voice port (`PARLEY_KOKORO_PORT`) to the host. parleyd reaches the thread server as `http://forwarder:${PARLEY_THREAD_PORT}`.
 - Granted folders and `~/.claude/projects` (transcripts) are mounted read-only, **at the same absolute paths as on the host**, so `cwd` and `transcript_path` from jobs work unchanged inside the container.
 - Granted folders are validated in code, not only by the mount. parleyd checks every line of `~/.parley/roots` at startup and refuses to start if any fails; `parley roots add` and the TUI run the same check before writing. A folder is rejected if, after `realpath`, it:
   - is not strictly inside `$HOME` (so `/`, `/etc`, `/Users` and `$HOME` itself are rejected),
@@ -523,11 +538,11 @@ Hooks live in user-level settings so every repo gets them; everything else is co
 | `PARLEY_GATEWAY_PROXY` | set by the override | The relay's CONNECT proxy for an `https` gateway; not set by hand |
 | `PARLEY_GATEWAY_HOST` | set by the override | The gateway's real host when parleyd's URL points at the relay (`http` gateways), shown in the TUI; not set by hand |
 | `PARLEY_SUMMARY_TIMEOUT` | `4` | Seconds before falling back to plain trim |
-| `PARLEY_KOKORO_PORT` | `8890` | Port parley's own Kokoro listens on; the launchd agent, forwarder and `PARLEY_TTS_URL` all follow it |
-| `PARLEY_TTS_URL` | `http://forwarder:${PARLEY_KOKORO_PORT}` in Compose (`http://127.0.0.1:${PARLEY_KOKORO_PORT}` when parleyd runs outside a container, as with `scripts/dev.sh run`) | parley's own Kokoro-FastAPI |
-| `PARLEY_VOICE` | `af_heart` | Kokoro voice until you pick another in the TUI (the settings panel's `voice` row); one voice for every session |
-| `PARLEY_VOICE_SPEED` | `1.0` | Kokoro speaking speed |
-| `PARLEY_LEAD_IN` | `0.35` | Seconds of silence Kokoro puts before the first word (a `[pause:…s]` tag; its word timings include it). Kokoro otherwise starts at the first sample and the opening `<repo>:` comes out swallowed. Pause tags in the text itself are removed |
+| `PARLEY_KOKORO_PORT` | `8890` | Port the voice server listens on, Kokoro or Qwen; the launchd agent, forwarder and `PARLEY_TTS_URL` all follow it |
+| `PARLEY_TTS_URL` | `http://forwarder:${PARLEY_KOKORO_PORT}` in Compose (`http://127.0.0.1:${PARLEY_KOKORO_PORT}` when parleyd runs outside a container, as with `scripts/dev.sh run`) | parley's own voice server |
+| `PARLEY_VOICE` | `af_heart` | Kokoro voice until you pick another in the TUI (the settings panel's `voice` row); one voice for every session. Qwen starts with `aiden` |
+| `PARLEY_VOICE_SPEED` | `1.0` | Speaking speed, either model |
+| `PARLEY_LEAD_IN` | `0.35` | Seconds of silence the voice server puts before the first word (a `[pause:…s]` tag; its word timings include it). Kokoro otherwise starts at the first sample and the opening `<repo>:` comes out swallowed. Pause tags in the text itself are removed |
 | `PARLEY_AUDIO_WAIT` | `0.5` | Seconds the player's mpv waits after opening the audio device (`--audio-wait-open`, with `--audio-stream-silence`), so devices that wake slowly, such as USB DACs, don't cut off the first word |
 | `PARLEY_KOKORO_DEVICE` | `mps` | Where Kokoro runs: `mps` (Apple Silicon GPU), `cpu`, `cuda` (NVIDIA) or `rocm` (AMD). Set it before `kokoro-install` too, which installs the matching PyTorch build |
 | `PARLEY_HISTORY_DAYS` | `7` | History retention |
@@ -561,7 +576,9 @@ parley/
     bastion.py               # PARLEY_BASTION: model downloads through an ssh -D tunnel (install time only)
     bench_thread.py          # parley bench --thread: fixture repo and questions
     summarize.py             # prompt, guardrails, fallback
-    tts.py                   # Kokoro client
+    tts.py                   # voice client (Kokoro-FastAPI's API; Qwen's server answers the same)
+    voice_models.py          # the voice slot: models, pinned downloads, which one is picked
+    qwen_server.py           # Qwen3-TTS behind that API, run from ~/.parley/qwen in Kokoro's place
     history.py               # SQLite history + timings
     threads.py               # context layers, tool loop, thread store, permission requests
     sections.py              # split a reply or message into sections; section summaries
@@ -569,27 +586,28 @@ parley/
     tui_doc.py               # the parley pane (blocks, gutter, vim keys) and the reader that follows speech
     tui_thread.py            # thread screen, all-threads screen, permission/settings/context/conclusion panels
     tui_settings.py          # ~/.parley/settings.json
-    voices.py                # Kokoro voice names, picker groups, picker quotes
+    voices.py                # voice names, picker groups, picker quotes
     callback.py              # PARLEY_CALLBACK: run your shell function when a line is selected
     goto.py                  # parley goto: request file, line matching, the TUI pane's tmux options
     player.py                # parley player: /next loop, one long-lived mpv, say fallback
     mpv.py                   # asyncio client for mpv's JSON IPC (player and TUI)
-    cli.py                   # the parley command: models|bench, start|stop|restart|status|mute|unmute|say|flush, tui, goto, roots
+    cli.py                   # the parley command: voice, models|bench, start|stop|restart|status|mute|unmute|say|flush, tui, goto, roots
     control.py               # start/stop/status over launchd and Docker Compose; disk use for status
     roots.py                 # ~/.parley/roots: validation, tool-path checks, compose.override.yaml (mounts, gateway relay)
     gateway_relay.py         # gateway-relay: parleyd's only route to an opt-in AI gateway (CONNECT or TCP, one target)
   host/
     parley-hook              # Claude Code hook
     parley-player            # starts `parley player` (the installed or PARLEY_BIN parley)
-    parley-service           # runs kokoro | mlx-summary | mlx-thread | daemon | player for launchd and dev.sh
+    parley-service           # runs voice (kokoro | qwen-*) | mlx-summary | mlx-thread | daemon | player for launchd and dev.sh
     parley-ca                # sourced: trust PARLEY_CA_CERT (a TLS-inspecting proxy's CA) for downloads
     com.parley.daemon.plist  # launchd agent: once at login, start parleyd + forwarder
     com.parley.player.plist  # launchd agent: player
-    com.parley.kokoro.plist  # launchd agent: parley's own Kokoro
+    com.parley.kokoro.plist  # launchd agent: the voice slot, Kokoro or Qwen
     com.parley.mlx-summary.plist  # launchd agent: MLX summary server
     com.parley.mlx-thread.plist   # launchd agent: MLX thread server
   scripts/install-host.sh    # installer: requirements, Kokoro, MLX + model, parley command, hooks, agents, start; --uninstall
-  scripts/dev.sh             # hooks, MLX and Kokoro install, Kokoro benchmark, run everything in a terminal, egress-check
+  scripts/voice-switch-test.sh  # on a real Mac: switch voices both ways, one server left, say fallback
+  scripts/dev.sh             # hooks, MLX, Kokoro and Qwen runtime install, Kokoro benchmark, run everything in a terminal, egress-check
   scripts/screenshots.py     # regenerates docs/img/*.svg from the real TUI, with scripted models (no download, no GPU)
   scripts/litellm-local.sh   # a sealed local LiteLLM (dev/litellm) for testing the AI gateway: up, check, env, down
   dev/litellm/               # its compose.yaml and LiteLLM config (two names for the local MLX thread model)
@@ -609,7 +627,8 @@ Every failure ends in either a plainer voice line or silence, never a blocked Cl
 | parleyd not running | Hook POST fails | Hook exits 0; Compose restarts the daemon |
 | Summary server down or slow | Connection error or summary timeout | Speak the stripper's first sentence, prefixed with the repo name |
 | Model rambles or leaks code | Output > 25 words or contains a path/backtick | Re-strip; if still bad, use the plain-trim line |
-| Kokoro down | HTTP error / timeout | Player speaks the sentence with macOS `say` |
+| Voice server down, or being switched | HTTP error / timeout | Player speaks the sentence with macOS `say` |
+| A picked voice doesn't start | No answer from that model in 90 s | `parley voice` puts the one before back |
 | Audio device busy or muted | `mpv` non-zero exit | Speak the sentence with `say`; if that fails too, report `failed` and drop the job; never retry forever |
 | Burst of finishing sessions | Backlog over cap | One roll-up line naming the repos |
 | Hook loop | `stop_hook_active` true | Hook exits 0 without enqueueing |
@@ -639,6 +658,8 @@ Work through the milestones in order; each one ends in something you can hear or
 - [x] **M11: `parley goto`.** A script moves an open TUI to a session's line by tmux pane, folder or both, and the TUI notes its selected line on its own tmux pane. *Done when:* `parley goto` moves the selection, even out of a search, with no audio and no callback, and `@parley_dir` and `@parley_pane` follow the selection and are unset on quit.
 
 - [x] **M12: Folder groups.** `b` in the history list shows only the highlighted line's folder, and `parley goto --group` does the same for the line it finds. A group is the lines whose `cwd` is exactly that folder, across Claude sessions; `parley goto --dir F --group` takes in `F` and the folders below it. Roll-up lines have no folder. *Done when:* `b` narrows the list and restores it, and `parley goto --group` shows only that group, even out of a search, with subfolders of `--dir` in it and sibling folders out.
+
+- [ ] **M13: Voice slot.** `parley voice` and the settings panel switch between Kokoro and Qwen3-TTS, one server at a time on one port. *Done when:* `scripts/voice-switch-test.sh` passes on a Mac: Kokoro to Qwen and back leaves one server running, each speaks a line with word timings, and `say` speaks while it is stopped.
 
 ## Open questions
 

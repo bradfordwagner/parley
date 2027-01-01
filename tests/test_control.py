@@ -6,7 +6,7 @@ import subprocess
 
 import pytest
 
-from parley import control
+from parley import control, voice_models
 from parley.config import Settings
 
 
@@ -58,17 +58,18 @@ class Fake:
 
 def install(s, *names):
     for n in names:
-        (control.LAUNCH_AGENTS / f"com.parley.{n}.plist").write_text("")
+        text = "<array><string>/x/parley-service</string><string>voice</string></array>" if n == "voice" else ""
+        (control.LAUNCH_AGENTS / f"{control._label(n)}.plist").write_text(text)
 
 
 def test_start_order_and_stop_reverse(s, monkeypatch):
-    install(s, "kokoro", "mlx-summary", "player")
+    install(s, "voice", "mlx-summary", "player")
     f = Fake(monkeypatch)
     control.start(list(control.COMPONENTS), s)
-    assert f.calls == [("start", "kokoro"), ("start", "mlx-summary"), ("compose", "up"), ("start", "player")]
+    assert f.calls == [("start", "voice"), ("start", "mlx-summary"), ("compose", "up"), ("start", "player")]
     f.calls.clear()
     control.stop(list(control.COMPONENTS), s)
-    assert f.calls == [("stop", "player"), ("compose", "stop"), ("stop", "mlx-summary"), ("stop", "kokoro")]
+    assert f.calls == [("stop", "player"), ("compose", "stop"), ("stop", "mlx-summary"), ("stop", "voice")]
 
 
 def test_start_refuses_without_docker(s, monkeypatch):
@@ -86,27 +87,27 @@ def test_start_refuses_while_dev_run_owns_the_port(s, monkeypatch):
 
 
 def test_start_skips_service_running_outside_launchd(s, monkeypatch, capsys):
-    install(s, "kokoro")
-    f = Fake(monkeypatch, healthy={"kokoro"})
-    control.start(["kokoro"], s)
-    assert ("start", "kokoro") not in f.calls
+    install(s, "voice")
+    f = Fake(monkeypatch, healthy={"voice"})
+    control.start(["voice"], s)
+    assert ("start", "voice") not in f.calls
     assert "outside launchd" in capsys.readouterr().out
 
 
 def test_start_skips_pieces_not_installed(s, monkeypatch, capsys):
     f = Fake(monkeypatch)
-    control.start(["kokoro"], s)
+    control.start(["voice"], s)
     assert f.calls == [] and "not installed" in capsys.readouterr().out
 
 
 def test_status_exit_code(s, monkeypatch):
-    install(s, "kokoro", "mlx-summary", "player")
+    install(s, "voice", "mlx-summary", "player")
     f = Fake(monkeypatch)
     with pytest.raises(SystemExit) as e:
         control.cmd_status(None, s)
     assert e.value.code == 1  # nothing running
     control.start(list(control.COMPONENTS), s)
-    f.healthy |= {"kokoro", "mlx-summary"}
+    f.healthy |= {"voice", "mlx-summary"}
     with pytest.raises(SystemExit) as e:
         control.cmd_status(None, s)
     assert e.value.code == 0
@@ -181,16 +182,16 @@ def test_thread_server_mode(monkeypatch, thread, summary, want):
 
 def test_thread_server_starts_after_summary_when_it_has_its_own_model(s, monkeypatch):
     monkeypatch.setenv("PARLEY_THREAD_MODEL", "mlx-community/Qwen3.5-9B-MLX-8bit")
-    install(s, "kokoro", "mlx-summary", "mlx-thread", "player")
+    install(s, "voice", "mlx-summary", "mlx-thread", "player")
     f = Fake(monkeypatch)
     control.start(list(control.COMPONENTS), s)
-    assert f.calls == [("start", "kokoro"), ("start", "mlx-summary"), ("start", "mlx-thread"),
+    assert f.calls == [("start", "voice"), ("start", "mlx-summary"), ("start", "mlx-thread"),
                        ("compose", "up"), ("start", "player")]
 
 
 def test_thread_server_skipped_and_healthy_when_off(s, monkeypatch, capsys):
     monkeypatch.setenv("PARLEY_THREAD_MODEL", "off")
-    install(s, "kokoro", "mlx-summary", "mlx-thread", "player")
+    install(s, "voice", "mlx-summary", "mlx-thread", "player")
     f = Fake(monkeypatch)
     control.start(["mlx-thread"], s)
     assert f.calls == [] and "threads are off" in capsys.readouterr().out
@@ -237,6 +238,103 @@ def test_roots_add_says_so_when_parleyd_could_not_be_recreated(s, monkeypatch, t
         control.apply_roots(s, quiet=True)
     with pytest.raises(SystemExit, match="port in use"):
         control.cmd_roots(type("A", (), {"action": "add", "folder": str(home / "src" / "api")})(), s)
+
+
+# --- the voice slot ------------------------------------------------------------------------
+
+
+class Slot(Fake):
+    """The voice agent alone: what answers on its port follows the pick, unless `broken`."""
+
+    def __init__(self, monkeypatch, s, broken=()):
+        real = control.healthy
+        super().__init__(monkeypatch)
+        self.s, self.broken, self.running = s, set(broken), ""
+        monkeypatch.setattr(control, "healthy", lambda n, s: real(n, s) if n == "voice" else n in self.healthy)
+        monkeypatch.setattr(control, "voice_running", lambda s: self.running)
+        monkeypatch.setattr(control, "_wait_healthy", lambda names, s, timeout=90: [n for n in names if not control.healthy(n, s)])
+
+    def agent_start(self, n):
+        assert not self.running, "a second voice server beside the first"
+        super().agent_start(n)
+        model = voice_models.picked(self.s.data)
+        self.running = "" if model in self.broken else model
+
+    def agent_stop(self, n):
+        super().agent_stop(n)
+        self.running = ""
+
+
+def test_switching_stops_one_voice_server_before_it_starts_the_other(s, monkeypatch, capsys):
+    install(s, "voice")
+    f = Slot(monkeypatch, s)
+    f.agent_start("voice")
+    f.calls.clear()
+    control.switch_voice("qwen-0.6b", s)
+    assert f.calls == [("stop", "voice"), ("start", "voice")] and f.running == "qwen-0.6b"
+    control.switch_voice("qwen-0.6b", s)  # again: nothing to do
+    assert len(f.calls) == 2 and "already running" in capsys.readouterr().out
+    control.switch_voice("kokoro", s)
+    assert f.running == "kokoro" and len(f.calls) == 4
+
+
+def test_a_voice_that_does_not_start_puts_the_old_one_back(s, monkeypatch):
+    install(s, "voice")
+    f = Slot(monkeypatch, s, broken={"qwen-1.7b"})
+    f.agent_start("voice")
+    with pytest.raises(SystemExit, match="didn't start.*back on Kokoro$"):
+        control.switch_voice("qwen-1.7b", s)
+    assert f.running == "kokoro" and voice_models.picked(s.data) == "kokoro"
+
+
+def test_a_voice_server_that_will_not_stop_is_never_doubled(s, monkeypatch):
+    install(s, "voice")
+    f = Slot(monkeypatch, s)
+    f.agent_start("voice")
+    monkeypatch.setattr(control, "agent_stop", lambda n: None)
+    f.calls.clear()
+    with pytest.raises(SystemExit, match="didn't stop"):
+        control.switch_voice("qwen-0.6b", s)
+    assert f.calls == [] and voice_models.picked(s.data) == "kokoro"
+
+
+def test_switching_needs_the_updated_service_first(s, monkeypatch):
+    install(s, "voice")
+    (control.LAUNCH_AGENTS / "com.parley.kokoro.plist").write_text("<string>kokoro</string>")  # before Qwen
+    f = Slot(monkeypatch, s)
+    f.agent_start("voice")
+    f.calls.clear()
+    with pytest.raises(SystemExit, match="install-host.sh"):
+        control.switch_voice("qwen-0.6b", s)
+    assert f.calls == [] and f.running == "kokoro" and voice_models.picked(s.data) == "kokoro"
+
+
+def test_switching_a_stopped_parley_only_keeps_the_choice(s, monkeypatch, capsys):
+    install(s, "voice")
+    f = Slot(monkeypatch, s)
+    control.switch_voice("qwen-0.6b", s)
+    assert f.calls == [] and voice_models.picked(s.data) == "qwen-0.6b"
+    assert "parley start" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("status, body, want", [
+    (200, {"status": "healthy"}, "kokoro"),  # Kokoro-FastAPI doesn't name a model
+    (200, {"status": "healthy", "voice_model": "qwen-0.6b"}, "qwen-0.6b"),
+    (503, {"status": "loading", "voice_model": "qwen-0.6b"}, ""),
+])
+def test_voice_health_is_about_the_picked_model(s, monkeypatch, status, body, want):
+    import httpx
+
+    monkeypatch.setattr(control, "_get", lambda url, timeout=1.0: httpx.Response(status, json=body))
+    assert control.voice_running(s) == want
+    for model in voice_models.MODELS:
+        voice_models.pick(s.data, model)
+        assert control.healthy("voice", s) is (model == want)
+
+
+def test_kokoro_still_names_the_voice_piece(s):
+    assert control._pieces("kokoro") == ["voice"]
+    assert control._label("voice") == "com.parley.kokoro"  # one agent, whatever it runs
 
 
 # --- storage --------------------------------------------------------------------------

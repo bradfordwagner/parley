@@ -6,6 +6,7 @@ Pick an earlier line, replay it, click a word to jump there, open the full messa
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import socket
 import subprocess
@@ -753,8 +754,8 @@ async def test_settings_panel_saves_to_the_parley_folder(stack):
         await pilot.press("comma")
         await wait_for(lambda: "SettingsModal" in type(app.screen).__name__)
         await pilot.press("l")  # playback speed up one step
-        for _ in range(9):
-            await pilot.press("j")  # to tool steps per turn
+        for _ in range([r.key for r in tui_settings.ROWS].index("tool_steps")):
+            await pilot.press("j")
         await pilot.press("h")
         await pilot.press("escape")
         await wait_for(lambda: app.on_history())
@@ -771,7 +772,7 @@ async def test_voice_setting_is_a_tree_with_a_pinnable_quote_and_applies_at_once
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.press("comma")
         await wait_for(lambda: "SettingsModal" in type(app.screen).__name__)
-        await pilot.press("j", "enter")  # the voice row
+        await pilot.press("j", "j", "enter")  # the voice row
         await wait_for(lambda: "VoiceModal" in type(app.screen).__name__)
         m = app.screen
         assert ("af", "af_heart") in m.rows and ("bm", "bm_george") not in m.rows  # the current group is open
@@ -819,10 +820,56 @@ async def test_voice_setting_is_a_tree_with_a_pinnable_quote_and_applies_at_once
         await wait_for(lambda: httpx.get(url).json()["voice"] == "bm_george")
         await pilot.press("comma")
         await wait_for(lambda: "SettingsModal" in type(app2.screen).__name__)
-        await pilot.press("j", "enter")
+        await pilot.press("j", "j", "enter")
         await wait_for(lambda: "VoiceModal" in type(app2.screen).__name__)
         assert voices.QUOTES[app2.screen.q][0] == pinned and app2.screen.pinned == pinned
         await pilot.press("escape", "escape", "q")
+
+
+async def test_voice_model_row_switches_when_the_panel_closes(stack, monkeypatch):
+    from parley import tui_settings, voice_models
+    settings, sock, _, _ = stack
+    ran = []
+
+    class Proc:
+        returncode = 0
+
+        async def communicate(self):
+            voice_models.pick(settings.data, ran[-1][-1])  # what the real command does, after the restart
+            return b"stopping Kokoro ...\nvoice model: Qwen3-TTS 0.6B\n", None
+
+    async def spawn(*cmd, **kw):
+        ran.append(cmd)
+        return Proc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    async with app.run_test(size=(120, 40)) as pilot:
+        said = []
+        monkeypatch.setattr(app, "notify", lambda message, **kw: said.append(message))
+        await pilot.press("comma")
+        await wait_for(lambda: "SettingsModal" in type(app.screen).__name__)
+        await pilot.press("j", "enter")
+        await wait_for(lambda: "PickerModal" in type(app.screen).__name__)
+        await pilot.press("j", "enter")  # Qwen 0.6B
+        await wait_for(lambda: "SettingsModal" in type(app.screen).__name__)
+        assert app.screen.values["voice_model"] == "qwen-0.6b" and ran == []  # not before the panel closes
+        await pilot.press("escape")
+        await wait_for(lambda: "ConfirmModal" in type(app.screen).__name__)  # not installed: ask first
+        assert ran == []
+        await pilot.press("y")
+        await wait_for(lambda: said and said[-1] == "voice model: Qwen3-TTS 0.6B")
+        assert ran[0][1:] == ("-m", "parley.cli", "voice", "qwen-0.6b")
+        # the pick is parley's file, not the TUI's settings; each model keeps its own voice
+        assert "voice_model" not in json.loads((settings.home / "settings.json").read_text())
+        await pilot.press("comma")
+        await wait_for(lambda: "SettingsModal" in type(app.screen).__name__)
+        assert app.screen.values["voice_model"] == "qwen-0.6b" and app.screen.voice_key == "voice_qwen"
+        await pilot.press("escape")
+        await wait_for(lambda: app.on_history())
+        assert len(ran) == 1  # closing again switches nothing
+        await pilot.press("q")
+    assert tui_settings.voice_key("kokoro") == "voice"
 
 
 def test_fuzzy_score_matches_like_fzf():

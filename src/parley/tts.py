@@ -1,8 +1,9 @@
-"""Kokoro TTS client: one sentence in, an mp3 plus word timings out.
+"""TTS client: one sentence in, an mp3 plus word timings out.
 
 Uses Kokoro-FastAPI's /dev/captioned_speech (OpenAI-style speech with word
-timestamps). When Kokoro is unreachable the client says so quickly and stays
-"down" for a short while, so a stopped Kokoro costs one timeout, not one per line.
+timestamps). parley's Qwen server (qwen_server.py) answers the same calls on the same
+port, so this client talks to whichever one runs. When the server is unreachable the client says so quickly and stays
+"down" for a short while, so a stopped server costs one timeout, not one per line.
 """
 
 from __future__ import annotations
@@ -27,8 +28,9 @@ class Speech:
 
 
 def synth_timeout(text: str) -> float:
-    """15 s covers one sentence; a full message (up to 4,000 characters) needs longer."""
-    return max(TIMEOUT_S, len(text) / 50)
+    """15 s covers one sentence; a full message (up to 4,000 characters) needs longer: Qwen makes
+    roughly 45 characters of speech a second on an M1 Max."""
+    return max(TIMEOUT_S, len(text) / 20)
 
 
 class TTSError(Exception):
@@ -53,12 +55,15 @@ class Kokoro:
         return time.monotonic() < self._down_until
 
     async def ping(self) -> bool:
-        """True if Kokoro answers its /health right now (short timeout; for /health only)."""
+        """True if the server answers its /health right now (short timeout; for /health only)."""
         try:
             r = await self._client.get(f"{self.url}/health", timeout=0.5)
-            return r.status_code == 200
         except httpx.HTTPError:
             return False
+        if r.status_code != 200:
+            return False
+        self._down_until = 0.0  # back: `parley voice` asks /health after a switch, so the next line uses it
+        return True
 
     async def voices_info(self) -> dict[str, dict]:
         """The voices Kokoro has (`GET /v1/audio/voices`) with what it says about each (its
@@ -112,7 +117,7 @@ class Kokoro:
 
 def parse_voices(raw: object) -> dict[str, dict]:
     """Voice name -> its ratings, from Kokoro-FastAPI's list: objects with an `id` (this release),
-    or plain names (no ratings)."""
+    or plain names (no ratings). Qwen's voices have a `language` and no ratings."""
     if not isinstance(raw, list):
         raise ValueError("voices is not a list")
     out: dict[str, dict] = {}
@@ -120,7 +125,7 @@ def parse_voices(raw: object) -> dict[str, dict]:
         if isinstance(v, str) and v:
             out[v] = {}
         elif isinstance(v, dict) and isinstance(v.get("id"), str) and v["id"]:
-            out[v["id"]] = {k: v[k] for k in ("overall_grade", "target_quality", "training_duration") if isinstance(v.get(k), str)}
+            out[v["id"]] = {k: v[k] for k in ("overall_grade", "target_quality", "training_duration", "language") if isinstance(v.get(k), str)}
     return out
 
 

@@ -1,12 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- parley launchd agent (kokoro). Rendered by scripts/install-host.sh into
+<!-- parley launchd agent (the voice slot: Kokoro or Qwen, see `parley voice`). It keeps the
+     label it had when it only ran Kokoro, so updating never leaves two voice agents. Rendered by scripts/install-host.sh into
      ~/.parley/launchd/ and symlinked into ~/Library/LaunchAgents/. -->
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.parley.kokoro</string>
   <key>ProgramArguments</key>
-  <array><string>@PARLEY_HOME@/bin/parley-service</string><string>kokoro</string></array>
+  <array><string>@PARLEY_HOME@/bin/parley-service</string><string>voice</string></array>
   <key>EnvironmentVariables</key>
   <dict>
     <key>HOME</key><string>@HOME@</string>
@@ -17,7 +18,7 @@
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>10</integer>
   <key>ProcessType</key><string>Interactive</string>
-  <key>StandardOutPath</key><string>@PARLEY_HOME@/logs/kokoro.log</string>
-  <key>StandardErrorPath</key><string>@PARLEY_HOME@/logs/kokoro.log</string>
+  <key>StandardOutPath</key><string>@PARLEY_HOME@/logs/voice.log</string>
+  <key>StandardErrorPath</key><string>@PARLEY_HOME@/logs/voice.log</string>
 </dict>
 </plist>

@@ -1,7 +1,8 @@
 """`parley start|stop|restart|status|mute|unmute|say|flush`: control the installed pieces.
 
 Pieces and how each runs (see docs/design.md, "parley CLI"):
-    kokoro        launchd agent com.parley.kokoro       (native, GPU)
+    voice         launchd agent com.parley.kokoro       (native, GPU): the voice slot, one server at a
+                  time, Kokoro or Qwen (`parley voice`)
     mlx-summary   launchd agent com.parley.mlx-summary  (native, GPU)
     mlx-thread    launchd agent com.parley.mlx-thread   (native, GPU; absent when threads are off
                   or share the summary server)
@@ -26,13 +27,17 @@ from pathlib import Path
 
 import httpx
 
-from . import models, roots
+from . import models, roots, voice_models
 from .config import Settings
 
 LAUNCH_AGENTS = Path.home() / "Library" / "LaunchAgents"
-START_ORDER = ["kokoro", "mlx-summary", "mlx-thread", "daemon", "player"]
-NATIVE_MODELS = ("kokoro", "mlx-summary", "mlx-thread")
+START_ORDER = ["voice", "mlx-summary", "mlx-thread", "daemon", "player"]
+NATIVE_MODELS = ("voice", "mlx-summary", "mlx-thread")
 COMPONENTS = START_ORDER
+ALIASES = {"kokoro": "voice"}  # its name before Qwen could take the slot
+# The voice agent keeps the label it had as Kokoro's: an update (or going back to an older parley)
+# then replaces that agent, and can never leave two voice servers starting at login.
+AGENTS = {"voice": "kokoro"}
 
 
 def load_env(s: Settings) -> None:
@@ -65,7 +70,7 @@ def repo_dir() -> Path:
 
 
 def _label(name: str) -> str:
-    return f"com.parley.{name}"
+    return f"com.parley.{AGENTS.get(name, name)}"
 
 
 def _domain() -> str:
@@ -163,17 +168,30 @@ def _get(url: str, timeout: float = 1.0) -> httpx.Response | None:
 
 def _ports(s: Settings) -> dict[str, int]:
     return {
-        "kokoro": int(os.environ.get("PARLEY_KOKORO_PORT") or 8890),
+        "voice": int(os.environ.get("PARLEY_KOKORO_PORT") or 8890),
         "mlx-summary": int(os.environ.get("PARLEY_SUMMARY_PORT") or 8891),
         "mlx-thread": int(os.environ.get("PARLEY_THREAD_PORT") or 8892),
         "daemon": s.port,
     }
 
 
+def voice_running(s: Settings) -> str:
+    """The voice model answering on the port; "" when none is (or it is still loading)."""
+    r = _get(f"http://127.0.0.1:{_ports(s)['voice']}/health")
+    if r is None or r.status_code != 200:
+        return ""
+    try:
+        body = r.json()
+    except ValueError:
+        body = None
+    name = body.get("voice_model") if isinstance(body, dict) else None  # Kokoro-FastAPI doesn't say
+    return name if isinstance(name, str) and name else voice_models.KOKORO
+
+
 def healthy(name: str, s: Settings) -> bool:
     p = _ports(s)
-    if name == "kokoro":
-        r = _get(f"http://127.0.0.1:{p['kokoro']}/health")
+    if name == "voice":  # the picked model, not just any: an old parley-service only knows Kokoro
+        return voice_running(s) == voice_models.picked(s.data)
     elif name in ("mlx-summary", "mlx-thread"):
         r = _get(f"http://127.0.0.1:{p[name]}/v1/models")
     elif name == "daemon":
@@ -205,6 +223,9 @@ def rows(s: Settings) -> list[Row]:
         ok = healthy(name, s)
         how = "launchd" if agent_installed(name) else "not installed"
         detail = f"127.0.0.1:{p[name]}" + (f", pid {pid}" if pid else "")
+        if name == "voice":
+            chosen, other = voice_models.picked(s.data), "" if ok else voice_running(s)
+            detail = f"{chosen}, {detail}" + (f" (but {other} is running: parley restart voice)" if other else "")
         if ok and not pid:
             detail += " (not parley's agent: dev run?)"
         out.append(Row(name, how, bool(pid) or ok, ok, detail))
@@ -247,7 +268,7 @@ def health_json(s: Settings) -> dict:
 # working install: spoken clips, history and logs. Models and runtimes are needed to run,
 # so they get one summary line.
 
-REQUIRED = ("models", "kokoro", "mlx")  # under ~/.parley
+REQUIRED = ("models", "kokoro", "qwen", "mlx")  # under ~/.parley
 
 
 def du(path: Path) -> int:
@@ -304,7 +325,7 @@ def storage(s: Settings) -> list[tuple[str, int, str]]:
         ("history db", db, "spoken lines and threads"),
         ("logs", du(logs), f"largest {biggest[1]} {human(biggest[0])}; trimmed to 1 MB each, hourly" if biggest[1] else ""),
     ]
-    out.append(("required", sum(du(s.home / d) for d in REQUIRED), "models, Kokoro, MLX runtime"))
+    out.append(("required", sum(du(s.home / d) for d in REQUIRED), "models, voices, MLX runtime"))
     return out
 
 
@@ -327,7 +348,7 @@ def print_status(s: Settings) -> bool:
     h = health_json(s)
     if h:
         thread = os.environ.get("PARLEY_THREAD_MODEL") or "off"
-        print(f"\nsummary model: {models.in_use(s.home)}   thread model: {thread}   voice: {s.voice}   "
+        print(f"\nsummary model: {models.in_use(s.home)}   thread model: {thread}   "
               f"muted: {'yes' if h.get('muted') else 'no'}   queued: {h.get('queued', 0)}")
     print_storage(s)
     return all_ok
@@ -388,8 +409,8 @@ def start(names: list[str], s: Settings) -> None:
     late = _wait_healthy(waiting, s)
     print()
     print_status(s)
-    # Only the pieces asked for decide the exit code: `parley start kokoro` succeeds
-    # when Kokoro is healthy, whatever else is down.
+    # Only the pieces asked for decide the exit code: `parley start voice` succeeds
+    # when the voice server is healthy, whatever else is down.
     if late:
         sys.exit(f"\nparley: not healthy after 90 s: {', '.join(late)} (logs in {s.home / 'logs'}, or docker compose logs)")
 
@@ -413,6 +434,7 @@ def stop(names: list[str], s: Settings) -> None:
 def _pieces(arg: str | None) -> list[str]:
     if not arg:
         return list(COMPONENTS)
+    arg = ALIASES.get(arg, arg)
     if arg not in COMPONENTS:
         sys.exit(f"parley: unknown piece {arg!r}; one of: {', '.join(COMPONENTS)}")
     return [arg]
@@ -430,6 +452,49 @@ def cmd_restart(args, s):
     stop(names, s)
     print()
     start(names, s)
+
+
+# --- the voice slot ------------------------------------------------------------------------
+
+
+def switch_voice(name: str, s: Settings) -> None:
+    """Put `name` in the voice slot: stop the running server, then start the other on the same port.
+    If it doesn't come up, the one before is put back. parleyd speaks with `say` in between."""
+    old = voice_models.picked(s.data)
+    label = voice_models.MODELS[name].label
+    if not agent_loaded("voice"):  # a stopped parley, or a development run: nothing of ours to restart
+        voice_models.pick(s.data, name)
+        dev = voice_running(s)
+        print(f"voice model: {label}. " + ("Restart scripts/dev.sh run to use it" if dev and dev != name
+                                          else "In use" if dev else "It starts with: parley start"))
+        return
+    if name == old and healthy("voice", s):
+        print(f"voice model: {label}, already running")
+        return
+    try:
+        current = "<string>voice</string>" in (LAUNCH_AGENTS / f"{_label('voice')}.plist").read_text()
+    except OSError:
+        current = False
+    if not current:  # installed before Qwen could take the slot: that service only knows Kokoro
+        sys.exit("parley: the installed voice service is from an older parley. Run scripts/install-host.sh, then try again")
+    print(f"stopping {voice_models.MODELS[old].label} ...")
+    agent_stop("voice")
+    if agent_loaded("voice"):  # never start a second one beside it
+        sys.exit("parley: the voice server didn't stop; nothing was switched. Try again, or: parley start voice")
+    voice_models.pick(s.data, name)
+    print(f"starting {label} ...")
+    agent_start("voice")
+    if _wait_healthy(["voice"], s):
+        log = s.home / "logs" / "voice.log"
+        if name == old:
+            sys.exit(f"parley: {label} isn't answering after 90 s (see {log})")
+        agent_stop("voice")
+        voice_models.pick(s.data, old)
+        agent_start("voice")
+        back = "" if _wait_healthy(["voice"], s) else " (which isn't answering yet either)"
+        sys.exit(f"parley: {label} didn't start (see {log}); back on {voice_models.MODELS[old].label}{back}")
+    health_json(s)  # parleyd asks the new server, and stops skipping it after the lines it missed
+    print(f"voice model: {label}")
 
 
 def _post(s: Settings, path: str, payload: dict | None = None) -> dict:

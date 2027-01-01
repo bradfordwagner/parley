@@ -10,7 +10,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import voices
+from . import voice_models, voices
 
 SPEEDS = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
 
@@ -31,9 +31,10 @@ class Row:
 
 ROWS = [
     Row("playback_speed", "playback speed", "Voice and reading", 1.0, choices=tuple(SPEEDS), help="0.75× to 2× · now · also [ ]"),
+    Row("voice_model", "voice model", "Voice and reading", "", popup=True, help="enter to pick · one runs at a time"),
     Row("voice", "voice", "Voice and reading", "", popup=True, help="enter to pick · new clips"),
     Row("voice_quote", "voice quote", "Voice and reading", "", popup=True, help="enter to choose · random by default"),
-    Row("voice_speed", "voice speed", "Voice and reading", 1.0, lo=0.5, hi=2.0, step=0.05, help="how Kokoro speaks · new clips"),
+    Row("voice_speed", "voice speed", "Voice and reading", 1.0, lo=0.5, hi=2.0, step=0.05, help="how the voice speaks · new clips"),
     Row("read_aloud", "read replies aloud", "Voice and reading", "summary first", choices=("off", "summary only", "summary first")),
     Row("follow", "follow the spoken word", "Voice and reading", True, choices=(True, False), help="scroll with it · f resumes"),
     Row("live_speed", "live lines speed", "Voice and reading", "normal", choices=("normal", "playback"), help="normal · same as playback"),
@@ -83,6 +84,8 @@ def save(home: Path, values: dict) -> None:
     p = path(home)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(".tmp")
+    # The voice model is parley's, not the TUI's: ~/.parley/data/voice-model holds it.
+    values = {k: v for k, v in values.items() if k != "voice_model"}
     tmp.write_text(json.dumps(values, indent=2, sort_keys=True) + "\n")
     tmp.replace(p)
 
@@ -103,6 +106,8 @@ def step(key: str, value, direction: int):
 def show(key: str, value) -> str:
     if key in ("playback_speed", "voice_speed"):
         return f"{float(value):g}×"
+    if key == "voice_model":
+        return value or voice_models.KOKORO
     if key == "voice":
         return voices.voice_label(value) if value else "default"
     if key == "callback":
@@ -117,6 +122,11 @@ def show(key: str, value) -> str:
     if key in ("thinking_budget", "reply_tokens"):
         return f"{value} tok"
     return str(value)
+
+
+def voice_key(model: str) -> str:
+    """Where the picked voice of a model is kept: their names differ, so each has its own."""
+    return "voice" if model == voice_models.KOKORO else "voice_qwen"
 
 
 def turn_settings(values: dict) -> dict:

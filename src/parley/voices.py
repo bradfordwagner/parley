@@ -66,7 +66,10 @@ def quote_index(pinned: str) -> int | None:
 
 def rating(info: dict) -> str:
     """Kokoro's own rating of a voice, as markup: its overall grade (green A, yellow B, plain below),
-    then target quality and training time. A voice Kokoro doesn't rate says so."""
+    then target quality and training time. A voice Kokoro doesn't rate says so; a Qwen voice
+    shows its language."""
+    if info.get("language"):
+        return f"[dim]{info['language']}[/dim]"
     grade = info.get("overall_grade")
     if not grade:
         return "[dim]unrated[/dim]"

@@ -5,7 +5,8 @@
 #   scripts/dev.sh unhooks   remove them again
 #   scripts/dev.sh kokoro-install   install parley's own Kokoro into ~/.parley/kokoro (once; ~1.3 GB)
 #   scripts/dev.sh mlx-install      install MLX and the summary model into ~/.parley (once; ~3 GB)
-#   scripts/dev.sh run       run the summary model and Kokoro (if installed), parleyd and the player; Ctrl-C stops all
+#   scripts/dev.sh qwen-install     install Qwen3-TTS's runtime into ~/.parley/qwen (`parley voice qwen-0.6b` does this and downloads the model)
+#   scripts/dev.sh run       run the summary model and the picked voice (if installed), parleyd and the player; Ctrl-C stops all
 #   scripts/dev.sh kokoro    run only Kokoro in this terminal (to test the say fallback, Ctrl-C it)
 #   scripts/dev.sh kokoro-bench [DEVICE...]   time Kokoro per device (default: mps cpu) to pick PARLEY_KOKORO_DEVICE
 #   scripts/dev.sh say TEXT  queue a line as if a session had finished (needs `run`)
@@ -54,6 +55,14 @@ need_device() {
 
 # Run parley's Kokoro in the foreground: the same script the launchd agent uses.
 run_kokoro() { exec "$repo/host/parley-service" kokoro; }
+# The picked voice model (`parley voice`), Qwen's server from this checkout.
+run_voice() { PARLEY_REPO="$repo" exec "$repo/host/parley-service" voice; }
+
+# Qwen3-TTS's runtime, pinned; bump deliberately. The date keeps what they pull in to the versions
+# they were tried with.
+qwen_dir="$parley_home/qwen"
+qwen_packages=("mlx-audio==0.6.13" "mlx==0.33.0")
+qwen_before="2026-12-25T00:00:00Z"
 
 # Summary model: parley's own mlx_lm.server, one model per process (see design doc, "Why MLX").
 mlx_dir="$parley_home/mlx"
@@ -132,6 +141,14 @@ case "${1:-}" in
     echo "Downloading $summary_model into $HF_HOME (about 3 GB for the default)..."
     fetch_model "$summary_model" >/dev/null
     echo "Summary model ready. scripts/dev.sh run starts it on port $summary_port."
+    ;;
+  qwen-install)
+    need uv
+    [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || { echo "MLX needs a Mac with Apple Silicon" >&2; exit 1; }
+    parley_ca_build "$parley_home"; parley_ca_env "$parley_home"
+    echo "Installing ${qwen_packages[*]} into $qwen_dir..."
+    managed_python "$qwen_dir/bin/python" || uv venv -q --clear --python 3.12 "$qwen_dir"
+    VIRTUAL_ENV="$qwen_dir" uv pip install -q --exclude-newer "$qwen_before" "${qwen_packages[@]}"
     ;;
   kokoro-install)
     need_device; need git; need uv
@@ -253,13 +270,18 @@ case "${1:-}" in
       echo "Thread model $thread_model starting on port $thread_port (log: $parley_home/logs/mlx-thread.log)"
     fi
     if curl -s -f -m 1 "$kokoro_health" >/dev/null; then
-      echo "Kokoro already running on port $kokoro_port; using it"
-    elif [ -x "$kokoro_dir/.venv/bin/python" ]; then
-      mkdir -p "$parley_home/logs"
-      (run_kokoro) >>"$parley_home/logs/kokoro.log" 2>&1 &
-      echo "Kokoro starting on port $kokoro_port ($kokoro_device; log: $parley_home/logs/kokoro.log); lines use say until it is ready"
+      echo "A voice server is already running on port $kokoro_port; using it"
     else
-      echo "Kokoro not installed (scripts/dev.sh kokoro-install); lines use say"
+      voice_model="$(cat "$parley_home/data/voice-model" 2>/dev/null || echo kokoro)"
+      voice_python="$kokoro_dir/.venv/bin/python"
+      [ "$voice_model" = kokoro ] || voice_python="$qwen_dir/bin/python"
+      if [ -x "$voice_python" ]; then
+        mkdir -p "$parley_home/logs"
+        (run_voice) >>"$parley_home/logs/voice.log" 2>&1 &
+        echo "Voice $voice_model starting on port $kokoro_port (log: $parley_home/logs/voice.log); lines use say until it is ready"
+      else
+        echo "Voice $voice_model not installed (uv run parley voice $voice_model); lines use say"
+      fi
     fi
     "$repo/.venv/bin/parleyd" &
     parleyd_pid=$!
@@ -335,7 +357,7 @@ for p in (8890,8891,8892):
       echo "queued" || { echo "parleyd is not running (scripts/dev.sh run)" >&2; exit 1; }
     ;;
   *)
-    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac
