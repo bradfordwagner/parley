@@ -187,7 +187,8 @@ class Prepared:
     via: str
     audio: Path | None
     model_failed: bool = False  # the summary model was unreachable or slow
-    tts_failed: bool = False    # Kokoro was unreachable or failed
+    tts_failed: bool = False    # the voice server was unreachable or failed
+    voice: str = ""             # the voice model asked for the clip (a switch may come before it plays)
 
 
 def last_assistant_text(transcript_path: str) -> str:
@@ -490,7 +491,18 @@ class Daemon:
     def _audio_path(self, job_id: str) -> Path:
         return self.audio_dir / f"{job_id}.mp3"
 
+    def cached_clip(self, key: str, tag: str | None = None) -> bool:
+        """Is there a clip for `key`, in the voice `tag` (voice_tag) asks for? A switch in the middle of
+        a reading leaves clips under the old voice's keys; they serve that reading, not the next one."""
+        try:
+            made_by = json.loads(self._audio_path(key).with_suffix(".json").read_text()).get("voice")
+        except (OSError, ValueError):
+            return False
+        # Clips from before this was kept don't say. And while another voice speaks, remaking is no better.
+        return tag is None or made_by in (None, tag) or self.voice_tag() != tag
+
     async def _synthesize(self, job_id: str, text: str, speed: float | None = None, voice: str | None = None) -> Path | None:
+        made_by = self.voice_tag()
         if voice is None and self.voice_model != voice_models.KOKORO:
             voice = self.voice
         try:
@@ -506,7 +518,7 @@ class Daemon:
         path = self._audio_path(job_id)
         try:
             path.write_bytes(speech.audio)
-            path.with_suffix(".json").write_text(json.dumps({"text": text, "timings": speech.timings}))
+            path.with_suffix(".json").write_text(json.dumps({"text": text, "timings": speech.timings, "voice": made_by}))
         except OSError as exc:
             print(f"parleyd: cannot write clip, using say ({exc})", flush=True)
             path.unlink(missing_ok=True)
@@ -534,8 +546,9 @@ class Daemon:
                 if not err.skipped:  # log once, not every line while the model stays down
                     print(f"parleyd: summary model unavailable, using plain trim ({err})", flush=True)
             text = line or fallback
+        voice = self.voice_model
         audio = await self._synthesize(key, text)
-        return Prepared(text, via, audio, model_failed=model_down, tts_failed=audio is None)
+        return Prepared(text, via, audio, model_failed=model_down, tts_failed=audio is None, voice=voice)
 
     def _worth_retrying(self, p: Prepared) -> Prepared | None | bool:
         """For a finished prefetch: False to keep it; True to redo all; a Prepared to redo only the clip.
@@ -642,7 +655,7 @@ class Daemon:
                             self.synth.pop(item.id, None)
                             prepared = Prepared(item.text, "trim", None, model_failed=True, tts_failed=True)
                         item.text, item.via, item.audio = prepared.text, prepared.via, prepared.audio
-                        item.voice = self.voice_model
+                        item.voice = prepared.voice or self.voice_model
                         self.inflight = item
                         # Shown in history while it plays; played() settles the voice, or drops a failure.
                         self._record(item, item.voice if item.audio is not None else "say")
@@ -895,8 +908,9 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         key = f"{entry.id}.full"
         meta_path = daemon._audio_path(key).with_suffix(".json")  # written last, so the clip is whole
         async with _synth_lock(key):
-            if not meta_path.exists():
-                if await daemon._synthesize(key, _full_text(entry)) is None:
+            if not daemon.cached_clip(key, daemon.voice_tag()):
+                made = await daemon._synthesize(key, _full_text(entry))
+                if made is None and not meta_path.exists():  # another voice's clip is better than none
                     raise HTTPException(503, "the voice server is unavailable")
                 _keep_clip(entry.id, key)
         meta = json.loads(meta_path.read_text())
@@ -1200,11 +1214,12 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
     _CLIP_KEY = re.compile(r"^[A-Za-z0-9_.-]{1,160}$")
 
     async def _clip(key: str, text: str, speed: float | None = None, voice: str | None = None,
-                    entry_id: str | None = None) -> Path | None:
-        """A cached clip with timings (audio/<key>.mp3 + .json), made once. `entry_id`: the history line it is from."""
+                    entry_id: str | None = None, tag: str | None = None) -> Path | None:
+        """A cached clip with timings (audio/<key>.mp3 + .json), made once. `entry_id`: the history line it is from;
+        `tag`: the voice its key was planned for."""
         path = daemon._audio_path(key)
         async with _synth_lock(key):
-            if path.with_suffix(".json").exists():
+            if daemon.cached_clip(key, tag):
                 return path
             made = await daemon._synthesize(key, text, speed, voice)
             if made is not None and entry_id:
@@ -1226,7 +1241,7 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         return json.loads(path.read_text())
 
     def _speech_plan(body: SpeakBody):
-        """What a reading is made of: (history entry or None, [(clip key, part, section)], words(part, section), voice speed).
+        """What a reading is made of: (history entry or None, [(clip key, part, section)], words(part, section), voice speed, voice tag).
         /speak plays it; /prepare makes the same clips ahead of time, so the keys must match."""
         entry = None
         if body.history_id:
@@ -1249,7 +1264,8 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         if body.voice_speed is not None and math.isfinite(body.voice_speed):
             speed = round(min(2.0, max(0.5, body.voice_speed)), 2)
         vs = "" if speed is None else f"-v{speed:g}"  # a different voice speed is a different clip
-        vs += daemon.voice_tag()  # and so is a different voice, or voice model
+        voice_tag = daemon.voice_tag()
+        vs += voice_tag  # and so is a different voice, or voice model
         plan = []
         for part in body.parts:
             if part.kind == "said":
@@ -1266,7 +1282,7 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
                 return sec.spoken
             return (await section_summary(*ids, part.n))["text"]
 
-        return entry, plan, words, speed
+        return entry, plan, words, speed, voice_tag
 
     @app.post("/prepare")
     async def prepare(body: SpeakBody) -> dict:
@@ -1275,11 +1291,11 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         can't make is left for /speak to try again."""
         if not body.parts or any(p.kind != "section_summary" for p in body.parts):
             raise HTTPException(422, "prepare takes section_summary parts")
-        entry, plan, words, speed = _speech_plan(body)
+        entry, plan, words, speed, tag = _speech_plan(body)
         out = []
         for key, part, sec in plan:
             text = await words(part, sec)
-            clip = bool(text) and await _clip(key, text, speed, entry_id=entry.id if entry else None) is not None
+            clip = bool(text) and await _clip(key, text, speed, entry_id=entry.id if entry else None, tag=tag) is not None
             out.append({"n": part.n, "text": text, "clip": clip})
         return {"sections": out}
 
@@ -1292,7 +1308,7 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
         """
         if not body.parts:
             raise HTTPException(422, "nothing to speak")
-        entry, plan, words, speed = _speech_plan(body)
+        entry, plan, words, speed, tag = _speech_plan(body)
 
         # A new reading replaces the one before: its clips still being made are not queued,
         # and those already queued are dropped (a permission announcement stays).
@@ -1312,7 +1328,7 @@ def create_app(settings: Settings | None = None, tts: Kokoro | None = None, llm:
                         "timings_url": f"/history/{entry.id}/timings", "text": entry.text}
             try:
                 spoken = await words(part, sec)
-                if not spoken or await _clip(key, spoken, speed, entry_id=entry.id if entry else None) is None:
+                if not spoken or await _clip(key, spoken, speed, entry_id=entry.id if entry else None, tag=tag) is None:
                     return None
             except HTTPException:  # the line was cleared meanwhile
                 return None

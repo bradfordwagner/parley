@@ -13,7 +13,10 @@ Esc (or the end of the reading) releases the hold, and live lines resume.
 from __future__ import annotations
 
 import asyncio
+import os
+import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -590,7 +593,7 @@ class ParleyTUI(App):
             if self.reader.started:
                 await self._mpv("set_property", "speed", float(self.settings["playback_speed"]))
 
-    @work(exclusive=True, group="voice-model")
+    @work(group="voice-model")  # not exclusive: `parley voice` refuses a second one, and the first still reports
     async def switch_voice_model(self, name: str) -> None:
         """`parley voice NAME`, beside the TUI: it stops one server, then starts the other."""
         m = voice_models.MODELS[name]
@@ -601,12 +604,16 @@ class ParleyTUI(App):
             self.notify(f"Installing {m.label}: the voice switches when it is done", timeout=10)
         else:
             return
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-m", "parley.cli", "voice", name,
-            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-            start_new_session=True)  # quitting the TUI must not stop it between the two servers
-        out, _ = await proc.communicate()
-        last = (out.decode(errors="replace").strip().splitlines() or ["no output"])[-1]
+        # Quitting the TUI must not stop it between the two servers: its own session, a file instead of
+        # a pipe that would break, and not asyncio's subprocess, which kills its child when the loop ends.
+        with tempfile.TemporaryFile() as out:
+            proc = subprocess.Popen([sys.executable, "-m", "parley.cli", "voice", name], stdin=subprocess.DEVNULL,
+                                    stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
+                                    env={**os.environ, "PYTHONUNBUFFERED": "1"})  # lines in the order they were printed
+            while proc.poll() is None:
+                await asyncio.sleep(0.2)
+            out.seek(0)
+            last = (out.read().decode(errors="replace").strip().splitlines() or ["no output"])[-1]
         if proc.returncode == 0:
             self.notify(last)
         else:

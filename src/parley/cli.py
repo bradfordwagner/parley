@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import fcntl
 import os
 import re
 import shutil
@@ -86,8 +87,8 @@ def _install_voice(name: str, s: Settings) -> None:
             sys.exit("parley voice: ffmpeg is missing (brew install ffmpeg)")
         print(f"installing {m.label} into {s.home} (about {m.gb:g} GB) ...", flush=True)
         py = voice_models.python(s.home, name)
-        if not py.exists():
-            subprocess.run([str(dev), "qwen-install"], check=True)
+        # Always, not only without a Python: an install that failed half way left one, with no packages.
+        subprocess.run([str(dev), "qwen-install"], check=True)
         env = {**os.environ, **models.ca_env(s.home), **bastion.proxy_env(s.home, py),
                "HF_HOME": str(models.models_dir(s.home)), "HF_HUB_DISABLE_TELEMETRY": "1"}
         code = ("import sys; from huggingface_hub import snapshot_download; "
@@ -100,11 +101,24 @@ def _install_voice(name: str, s: Settings) -> None:
     voice_models.mark_installed(s.home, name)
 
 
+@contextlib.contextmanager
+def _one_switch(s: Settings):
+    """One `parley voice MODEL` at a time: two would stop and start each other's server."""
+    s.data.mkdir(parents=True, exist_ok=True)
+    with open(s.data / "voice-model.lock", "w") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            sys.exit("parley voice: another switch or install is still running; try again when it is done")
+        yield
+
+
 def cmd_voice(args: argparse.Namespace, s: Settings) -> None:
     if args.model:
-        if not voice_models.installed(s.home, args.model):
-            _install_voice(args.model, s)
-        control.switch_voice(args.model, s)
+        with _one_switch(s):
+            if not voice_models.installed(s.home, args.model):
+                _install_voice(args.model, s)
+            control.switch_voice(args.model, s)
         return
     chosen = voice_models.picked(s.data)
     for m in voice_models.MODELS.values():

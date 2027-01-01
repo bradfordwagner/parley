@@ -190,7 +190,7 @@ def test_aligned_words_get_their_punctuation_back():
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
 def test_encode_makes_mp3_at_kokoros_bitrate():
     from parley.tts import estimate_timings
-    for speed, seconds in ((1.0, 2.0), (2.0, 1.0)):
+    for speed, seconds in ((1.0, 2.0), (2.0, 1.0), (4.0, 0.5), (0.25, 8.0)):
         mp3 = q.encode(q.silence(2.0), speed)
         assert mp3[:3] == b"ID3" or mp3[0] == 0xFF
         assert estimate_timings("word", len(mp3))[-1]["end"] == pytest.approx(seconds, abs=0.15)

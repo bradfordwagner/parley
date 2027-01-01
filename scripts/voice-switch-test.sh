@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Try the voice slot for real on this Mac: Kokoro to Qwen and back, with the installed parley.
 #
-#   scripts/voice-switch-test.sh [qwen-0.6b|qwen-1.7b]     (default qwen-0.6b; you hear three short lines)
+#   scripts/voice-switch-test.sh [qwen-0.6b|qwen-1.7b]     (default qwen-0.6b; you hear four short lines)
 #
 # For each voice it checks that `parley voice` switches, exactly one voice server is left, a clip
 # with word timings comes back, and a line is spoken by that model. Then it stops the voice server

@@ -834,15 +834,18 @@ async def test_voice_model_row_switches_when_the_panel_closes(stack, monkeypatch
     class Proc:
         returncode = 0
 
-        async def communicate(self):
-            voice_models.pick(settings.data, ran[-1][-1])  # what the real command does, after the restart
-            return b"stopping Kokoro ...\nvoice model: Qwen3-TTS 0.6B\n", None
+        def __init__(self, cmd, stdout, start_new_session, **kw):
+            assert start_new_session and stdout != subprocess.PIPE  # quitting the TUI leaves it running
+            ran.append(cmd)
+            voice_models.pick(settings.data, cmd[-1])  # what the real command does, after the restart
+            stdout.write(b"stopping Kokoro ...\nvoice model: Qwen3-TTS 0.6B\n")
+            stdout.flush()
 
-    async def spawn(*cmd, **kw):
-        ran.append(cmd)
-        return Proc()
+        def poll(self):
+            return self.returncode
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    real = subprocess.Popen
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: Proc(cmd, **kw) if "voice" in cmd else real(cmd, **kw))
     app = ParleyTUI(settings, mpv=MPV(sock))
     async with app.run_test(size=(120, 40)) as pilot:
         said = []
@@ -859,7 +862,7 @@ async def test_voice_model_row_switches_when_the_panel_closes(stack, monkeypatch
         assert ran == []
         await pilot.press("y")
         await wait_for(lambda: said and said[-1] == "voice model: Qwen3-TTS 0.6B")
-        assert ran[0][1:] == ("-m", "parley.cli", "voice", "qwen-0.6b")
+        assert ran[0][1:] == ["-m", "parley.cli", "voice", "qwen-0.6b"]
         # the pick is parley's file, not the TUI's settings; each model keeps its own voice
         assert "voice_model" not in json.loads((settings.home / "settings.json").read_text())
         await pilot.press("comma")

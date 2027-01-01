@@ -133,3 +133,61 @@ async def test_history_names_the_model_that_spoke(tmp_path):
 
 def test_rating_shows_a_qwen_voices_language():
     assert "English" in voices.rating({"language": "English"}) and "unrated" not in voices.rating({"language": "English"})
+
+
+async def test_a_line_made_before_a_switch_is_credited_to_the_model_that_made_it(tmp_path):
+    app, c = make(tmp_path)
+    d = app.state.daemon
+    for s in ("a", "b"):
+        await c.post("/enqueue", json={"session": s, "repo": "api", "kind": "stop", "text": f"Done {s}."})
+    first = (await c.get("/next", params={"wait": 1})).json()
+    await next(iter(t for k, (_, t) in d.synth.items() if k != first["id"]))  # the second is ready, by Kokoro
+    voice_models.pick(d.settings.data, "qwen-0.6b")
+    await c.post(f"/played/{first['id']}", json={"status": "ok"})
+    second = (await c.get("/next", params={"wait": 1})).json()
+    await c.post(f"/played/{second['id']}", json={"status": "ok"})
+    assert {h["voice"] for h in (await c.get("/history")).json()} == {"kokoro"}
+
+
+async def test_a_clip_made_after_a_switch_is_not_kept_for_the_old_voice(tmp_path):
+    tts = FakeTTS()
+    app, c = make(tmp_path, tts)
+    d = app.state.daemon
+    d.history.record(id="h1", repo="api", session="s", kind="stop", via="model", voice="kokoro", text="api: Done.",
+                     original="## One\n\n" + "First part is here. " * 12 + "\n\n## Two\n\n" + "Second part is here. " * 12, audio=None)
+    real, switched = tts.speak, []
+
+    async def speak(text, **kw):  # the switch lands after the first clip of the reading
+        out = await real(text, **kw)
+        if not switched:
+            switched.append(voice_models.pick(d.settings.data, "qwen-0.6b"))
+        return out
+
+    tts.speak = speak
+    body = {"history_id": "h1", "parts": [{"kind": "section", "n": 1}, {"kind": "section", "n": 2}]}
+    await c.post("/speak", json=body)
+    for t in list(d.background):
+        await t
+    assert tts.voices_used == ["af_heart", "aiden"]
+    voice_models.pick(d.settings.data, "kokoro")
+    for _ in range(2):  # Kokoro again: the second section is remade once, the first was Kokoro's all along
+        await c.post("/speak", json=body)
+        for t in list(d.background):
+            await t
+    assert tts.voices_used == ["af_heart", "aiden", "af_heart"]
+
+
+async def test_a_full_message_is_read_in_the_voice_in_use(tmp_path):
+    tts = FakeTTS()
+    app, c = make(tmp_path, tts)
+    d = app.state.daemon
+    d.history.record(id="h1", repo="api", session="s", kind="stop", via="model", voice="kokoro", text="api: Done.",
+                     original="The whole message.", audio=None)
+    await c.post("/history/h1/full")
+    voice_models.pick(d.settings.data, "qwen-0.6b")
+    await c.post("/history/h1/full")
+    await c.post("/history/h1/full")
+    assert tts.voices_used == ["af_heart", "aiden"]
+    voice_models.pick(d.settings.data, "kokoro")
+    tts.up = False
+    assert (await c.post("/history/h1/full")).status_code == 200  # no server: the clip there is still plays

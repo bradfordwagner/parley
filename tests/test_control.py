@@ -317,6 +317,15 @@ def test_switching_a_stopped_parley_only_keeps_the_choice(s, monkeypatch, capsys
     assert "parley start" in capsys.readouterr().out
 
 
+def test_a_stopped_parley_from_before_qwen_keeps_its_pick(s, monkeypatch):
+    install(s, "voice")
+    (control.LAUNCH_AGENTS / "com.parley.kokoro.plist").write_text("<string>kokoro</string>")
+    f = Slot(monkeypatch, s)
+    with pytest.raises(SystemExit, match="install-host.sh"):  # else the next `parley start` never gets healthy
+        control.switch_voice("qwen-0.6b", s)
+    assert f.calls == [] and voice_models.picked(s.data) == "kokoro"
+
+
 @pytest.mark.parametrize("status, body, want", [
     (200, {"status": "healthy"}, "kokoro"),  # Kokoro-FastAPI doesn't name a model
     (200, {"status": "healthy", "voice_model": "qwen-0.6b"}, "qwen-0.6b"),

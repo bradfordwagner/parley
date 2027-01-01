@@ -91,3 +91,35 @@ def test_a_failed_install_leaves_the_voice_alone(tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match="the voice is unchanged"):
         cli.main(["voice", "qwen-0.6b"])
     assert switched == [] and not voice_models.installed(tmp_path, "qwen-0.6b")
+
+
+def test_a_half_installed_runtime_is_installed_again(tmp_path, monkeypatch):
+    monkeypatch.setenv("PARLEY_HOME", str(tmp_path))
+    monkeypatch.setenv("PARLEY_REPO", str(ROOT))
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(control, "switch_voice", lambda name, s: None)
+    py = voice_models.python(tmp_path, "qwen-0.6b")
+    py.parent.mkdir(parents=True)
+    py.write_text("")  # the environment was made, its packages never were
+    ran = []
+    monkeypatch.setattr(cli.subprocess, "run", lambda cmd, **kw: ran.append(cmd))
+    cli.main(["voice", "qwen-0.6b"])
+    assert ran[0][1:] == ["qwen-install"] and len(ran) == 3
+
+
+def test_only_one_switch_at_a_time(tmp_path, monkeypatch):
+    monkeypatch.setenv("PARLEY_HOME", str(tmp_path))
+    monkeypatch.setattr(voice_models, "installed", lambda home, name: True)
+    done = []
+
+    def switch(name, s):
+        done.append(name)
+        if len(done) == 1:
+            with pytest.raises(SystemExit, match="still running"):
+                cli.main(["voice", "kokoro"])
+
+    monkeypatch.setattr(control, "switch_voice", switch)
+    cli.main(["voice", "qwen-0.6b"])
+    assert done == ["qwen-0.6b"]
+    cli.main(["voice", "kokoro"])  # free again
+    assert done == ["qwen-0.6b", "kokoro"]

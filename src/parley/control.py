@@ -462,21 +462,25 @@ def switch_voice(name: str, s: Settings) -> None:
     If it doesn't come up, the one before is put back. parleyd speaks with `say` in between."""
     old = voice_models.picked(s.data)
     label = voice_models.MODELS[name].label
+    try:
+        current = "<string>voice</string>" in (LAUNCH_AGENTS / f"{_label('voice')}.plist").read_text()
+    except OSError:
+        current = False
+    # Installed before Qwen could take the slot: that service only knows Kokoro.
+    outdated = "parley: the installed voice service is from an older parley. Run scripts/install-host.sh, then try again"
     if not agent_loaded("voice"):  # a stopped parley, or a development run: nothing of ours to restart
-        voice_models.pick(s.data, name)
         dev = voice_running(s)
+        if not dev and agent_installed("voice") and not current:  # the next `parley start` would never come up
+            sys.exit(outdated)
+        voice_models.pick(s.data, name)
         print(f"voice model: {label}. " + ("Restart scripts/dev.sh run to use it" if dev and dev != name
                                           else "In use" if dev else "It starts with: parley start"))
         return
     if name == old and healthy("voice", s):
         print(f"voice model: {label}, already running")
         return
-    try:
-        current = "<string>voice</string>" in (LAUNCH_AGENTS / f"{_label('voice')}.plist").read_text()
-    except OSError:
-        current = False
-    if not current:  # installed before Qwen could take the slot: that service only knows Kokoro
-        sys.exit("parley: the installed voice service is from an older parley. Run scripts/install-host.sh, then try again")
+    if not current:
+        sys.exit(outdated)
     print(f"stopping {voice_models.MODELS[old].label} ...")
     agent_stop("voice")
     if agent_loaded("voice"):  # never start a second one beside it
@@ -491,7 +495,7 @@ def switch_voice(name: str, s: Settings) -> None:
         agent_stop("voice")
         voice_models.pick(s.data, old)
         agent_start("voice")
-        back = "" if _wait_healthy(["voice"], s) else " (which isn't answering yet either)"
+        back = " (which isn't answering yet either)" if _wait_healthy(["voice"], s) else ""
         sys.exit(f"parley: {label} didn't start (see {log}); back on {voice_models.MODELS[old].label}{back}")
     health_json(s)  # parleyd asks the new server, and stops skipping it after the lines it missed
     print(f"voice model: {label}")

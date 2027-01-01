@@ -272,7 +272,8 @@ case "${1:-}" in
     if curl -s -f -m 1 "$kokoro_health" >/dev/null; then
       echo "A voice server is already running on port $kokoro_port; using it"
     else
-      voice_model="$(cat "$parley_home/data/voice-model" 2>/dev/null || echo kokoro)"
+      voice_model="$(cat "$parley_home/data/voice-model" 2>/dev/null || true)"
+      case "$voice_model" in qwen-0.6b | qwen-1.7b) ;; *) voice_model=kokoro ;; esac  # as parley-service reads it
       voice_python="$kokoro_dir/.venv/bin/python"
       [ "$voice_model" = kokoro ] || voice_python="$qwen_dir/bin/python"
       if [ -x "$voice_python" ]; then

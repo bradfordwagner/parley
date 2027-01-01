@@ -40,6 +40,7 @@ CHUNK_GAP_S = 0.15     # between chunks, where a sentence ends
 MP3_KBPS = 128         # what Kokoro-FastAPI sends, and what tts.estimate_timings assumes
 CACHE_BYTES = 2 * 2**30  # MLX keeps freed buffers; without a limit they grew past 10 GB
 MAX_BODY = 1_000_000
+MIN_SPEED, MAX_SPEED = 0.25, 4.0  # what Kokoro-FastAPI takes, so PARLEY_VOICE_SPEED works for either
 _PAUSE = re.compile(r"^\[pause:(\d+(?:\.\d+)?)s\]")  # parley's lead-in, as Kokoro-FastAPI spells it
 _SENTENCE = re.compile(r"(?<=[.!?;:])\s+")
 # Speakers by the language they were recorded in; the two English ones suit parley's lines.
@@ -99,7 +100,8 @@ def silence(seconds: float) -> bytes:
 
 def encode(pcm: bytes, speed: float) -> bytes:
     """mp3 through ffmpeg, at `speed` without changing the pitch (Qwen has no speed of its own)."""
-    tempo = ["-af", f"atempo={speed:g}"] if abs(speed - 1.0) > 1e-6 else []
+    steps = [0.5, speed / 0.5] if speed < 0.5 else [speed]  # one atempo goes no lower than 0.5
+    tempo = ["-af", ",".join(f"atempo={x:g}" for x in steps)] if abs(speed - 1.0) > 1e-6 else []
     r = subprocess.run(
         ["ffmpeg", "-v", "error", "-f", "s16le", "-ar", str(RATE), "-ac", "1", "-i", "pipe:0", *tempo,
          "-codec:a", "libmp3lame", "-b:a", f"{MP3_KBPS}k", "-f", "mp3", "pipe:1"],
@@ -264,8 +266,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("bad length")
             body = json.loads(self.rfile.read(size))
             text, speed = str(body["input"]), float(body.get("speed") or 1.0)
-            if not 0.5 <= speed <= 2.0:  # also refuses nan
-                raise ValueError("speed must be 0.5 to 2")
+            if not MIN_SPEED <= speed <= MAX_SPEED:  # also refuses nan
+                raise ValueError(f"speed must be {MIN_SPEED:g} to {MAX_SPEED:g}")
             if not split_lead_in(text)[1]:
                 raise ValueError("nothing to say")
         except (ValueError, KeyError, TypeError) as exc:
