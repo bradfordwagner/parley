@@ -486,6 +486,8 @@ async def test_a_thread_still_shows_what_was_heard_after_its_line_is_cleared(sta
         await app.push_screen(ThreadScreen(thread_id=thread["id"]))
         await wait_for(lambda: app.screen.doc.blocks)
         assert [b.kind for b in app.screen.doc.blocks] == ["note"] and line["text"] in app.screen.doc.blocks[0].text
+        await app.screen.query_one("#thead").remove()  # as when the app closes before /hold answers
+        await app.screen._hold()
 
 
 async def test_speed_keys_leave_live_lines_alone_and_are_remembered(stack):

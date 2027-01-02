@@ -1119,6 +1119,8 @@ class ThreadScreen(Screen):
         return out
 
     def draw_top(self) -> None:
+        if not self.query("#thead"):  # the app closed while a request was under way
+            return
         t = self.thread
         if not t:
             return
