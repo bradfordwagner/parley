@@ -107,7 +107,12 @@ def other_home(name: str, s: Settings) -> Path | None:
     """The other PARLEY_HOME this agent belongs to, if it isn't ours. launchd knows an agent by its
     label alone, so without this a second copy of parley stops and starts the installed one's."""
     home = _agent_home(name)
-    return home if home not in (None, s.home.resolve()) else None
+    if home is None or home == s.home.resolve():
+        return None
+    try:
+        return None if home.samefile(s.home) else home  # one folder in two spellings: macOS ignores case
+    except OSError:  # one of them doesn't exist (yet)
+        return home
 
 
 def agent_pid(name: str) -> int | None:
@@ -252,13 +257,15 @@ def rows(s: Settings) -> list[Row]:
             out.append(Row(name, "not used", False, True, why))
             continue
         how, pid = _agent_state(name, s)
+        other_copy = other_home(name, s)
         ok = healthy(name, s)
         detail = f"127.0.0.1:{p[name]}" + (f", pid {pid}" if pid else "")
         if name == "voice":
             chosen, other = voice_models.picked(s.data), "" if ok else voice_running(s)
-            detail = f"{chosen}, {detail}" + (f" (but {other} is running: parley restart voice)" if other else "")
+            hint = "" if other_copy else ": parley restart voice"  # which wouldn't touch another copy's
+            detail = f"{chosen}, {detail}" + (f" (but {other} is running{hint})" if other else "")
         if ok and not pid:
-            detail += " (not parley's agent: dev run?)"
+            detail += f" (a dev run, or the parley in {other_copy})" if other_copy else " (not parley's agent: dev run?)"
         out.append(Row(name, how, bool(pid) or ok, ok, detail))
     for svc in ("parleyd", "forwarder"):
         state = c.get(svc, "absent")
@@ -492,10 +499,10 @@ def cmd_restart(args, s):
 # --- the voice slot ------------------------------------------------------------------------
 
 
-def _voice_agent(s: Settings) -> tuple[bool, bool]:
-    """(the installed voice agent runs from this PARLEY_HOME, it can run more than Kokoro)."""
+def _voice_agent_current() -> bool:
+    """The installed voice agent runs whatever is picked, not only Kokoro."""
     args = _agent_plist("voice").get("ProgramArguments")
-    return _agent_home("voice") == s.home.resolve(), isinstance(args, list) and args[-1:] == ["voice"]
+    return isinstance(args, list) and args[-1:] == ["voice"]
 
 
 def switch_voice(name: str, s: Settings) -> None:
@@ -503,12 +510,17 @@ def switch_voice(name: str, s: Settings) -> None:
     If it doesn't come up, the one before is put back. parleyd speaks with `say` in between."""
     old = voice_models.picked(s.data)
     label = voice_models.MODELS[name].label
-    ours, current = _voice_agent(s)
+    if other := other_home("voice", s):  # a trial copy: that agent isn't ours to restart
+        voice_models.pick(s.data, name)
+        print(f"voice model: {label}, for this copy only (the voice agent belongs to the parley in {other}). "
+              "Start or restart scripts/dev.sh run to use it")
+        return
+    current = _voice_agent_current()
     # Installed before Qwen could take the slot: that service only knows Kokoro.
     outdated = "parley: the installed voice service is from an older parley. Run scripts/install-host.sh, then try again"
-    if not (ours and agent_loaded("voice")):  # a stopped parley, or a development run: nothing of ours to restart
+    if not agent_loaded("voice"):  # a stopped parley, or a development run: nothing of ours to restart
         dev = voice_running(s)
-        if not dev and ours and not current:  # the next `parley start` would never come up
+        if not dev and agent_installed("voice") and not current:  # the next `parley start` would never come up
             sys.exit(outdated)
         voice_models.pick(s.data, name)
         print(f"voice model: {label}. " + ("Restart scripts/dev.sh run to use it" if dev and dev != name

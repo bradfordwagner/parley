@@ -343,6 +343,8 @@ def test_a_trial_copy_never_touches_the_installed_parleys_voice(s, monkeypatch, 
     control.switch_voice("qwen-0.6b", trial)
     assert f.calls == [] and voice_models.picked(s.data) == "kokoro"
     assert voice_models.picked(trial.data) == "qwen-0.6b"
+    out = capsys.readouterr().out
+    assert f"belongs to the parley in {s.home}" in out and "parley start" not in out  # which would skip it
 
 
 def test_a_trial_copy_never_stops_or_starts_the_installed_parleys_agents(s, monkeypatch, tmp_path, capsys):
@@ -364,6 +366,12 @@ def test_a_trial_copy_never_stops_or_starts_the_installed_parleys_agents(s, monk
     f.loaded = set(agents)
     state = {r.name: (r.runs_as, r.running) for r in control.rows(trial)}
     assert [state[n] for n in agents] == [("not installed", False)] * 3  # not the installed one's pid
+    monkeypatch.setattr(control, "voice_running", lambda s: "qwen-0.6b")
+    f.healthy = {"mlx-summary"}  # the same ports as the installed one's
+    detail = {r.name: r.detail for r in control.rows(trial)}
+    assert "but qwen-0.6b is running)" in detail["voice"]  # no restart offered: it would be skipped
+    assert str(s.home) in detail["mlx-summary"]
+
     control.stop(["voice"], s)  # the parley it belongs to still can
     assert f.calls == [("stop", "voice")]
 
@@ -376,7 +384,11 @@ def test_an_agent_that_does_not_name_its_home_can_still_be_stopped(s, monkeypatc
         f.calls, f.loaded = [], {"voice"}
         control.stop(["voice"], s)
         assert f.calls == [("stop", "voice")]
-        assert control._voice_agent(s) == (False, False)
+
+        f.calls, f.loaded = [], {"voice"}  # nor does a switch take it for a stopped parley
+        with pytest.raises(SystemExit, match="install-host.sh"):
+            control.switch_voice("qwen-0.6b", s)
+        assert f.calls == [] and voice_models.picked(s.data) == "kokoro"
 
 
 def test_a_home_reached_through_a_symlink_is_the_same_parley(s, monkeypatch, tmp_path):
@@ -388,11 +400,23 @@ def test_a_home_reached_through_a_symlink_is_the_same_parley(s, monkeypatch, tmp
     assert f.calls == [("start", "voice")]
 
 
+def test_a_home_spelled_another_way_is_the_same_parley(s, monkeypatch, tmp_path):
+    """macOS ignores case in file names: two spellings, one folder."""
+    s.home.mkdir()
+    install(s, "voice")
+    other = tmp_path / "other"  # not "HOME": on a Mac that is the same folder already
+    other.mkdir()
+    trial = Settings(home=other, port=7777, ttl=90, notify_ttl=600)
+    assert control.other_home("voice", trial) == s.home.resolve()
+    monkeypatch.setattr(Path, "samefile", lambda a, b: True)
+    assert control.other_home("voice", trial) is None
+
+
 def test_the_shipped_agent_is_recognised(s):
     shipped = (Path(__file__).resolve().parent.parent / "host" / "com.parley.kokoro.plist").read_text()
     (control.LAUNCH_AGENTS / "com.parley.kokoro.plist").write_text(
         shipped.replace("@PARLEY_HOME@", str(s.home)).replace("@HOME@", "/h").replace("@PATH@", "/bin"))
-    assert control._voice_agent(s) == (True, True)
+    assert control._agent_home("voice") == s.home.resolve() and control._voice_agent_current()
 
 
 @pytest.mark.parametrize("status, body, want", [

@@ -628,8 +628,9 @@ class ParleyTUI(App):
             return
         live = callback.player_pid(self.s)
         # A player launchd didn't start (scripts/dev.sh run) is not ours to restart: the agent's
-        # player would run beside it, and both would speak every line.
-        if not control.agent_installed("player") or (live and live != control.agent_pid("player")):
+        # player would run beside it, and both would speak every line. Nor is another copy's agent.
+        if (not control.agent_installed("player") or control.other_home("player", self.s)
+                or (live and live != control.agent_pid("player"))):
             self.notify(f"{why} Restart the player (or scripts/dev.sh run) to run it on new lines.",
                         severity="warning", timeout=10, markup=False)
             return

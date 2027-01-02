@@ -318,7 +318,7 @@ async def test_goto_reaches_a_line_older_than_the_list(stack, monkeypatch):
     async with app.run_test(size=(120, 30)) as pilot:
         await wait_for(lambda: len(app.entries) == 1 and app.mpv.connected)
         goto.write(settings.home, folder=older["cwd"])
-        await wait_for(lambda: app.selected["id"] == older["id"] and len(app.entries) == 2)
+        await wait_for(lambda: (app.selected or {}).get("id") == older["id"] and len(app.entries) == 2)
         app.refresh_history()  # it stays in the list
         await asyncio.sleep(0.5)
         assert app.selected["id"] == older["id"] and len(app.entries) == 2
@@ -581,13 +581,17 @@ async def test_callback_function_is_set_in_the_settings_panel(stack, tmp_path, m
         await pilot.press("q")
 
 
-@pytest.mark.parametrize("answer, restarts", [("y", 1), ("n", 0)])
-async def test_a_stale_player_is_offered_a_restart(stack, monkeypatch, answer, restarts):
+@pytest.mark.parametrize("answer, other, restarts", [
+    ("y", None, 1), ("n", None, 0),
+    ("", "/another/parley", 0),  # the agent is another copy's: nothing to offer, it would be skipped
+])
+async def test_a_stale_player_is_offered_a_restart(stack, monkeypatch, answer, other, restarts):
     from parley import control, tui_settings
     settings, sock, _, _ = stack
     (settings.home / "player.json").unlink(missing_ok=True)  # as a player from before callbacks
     tui_settings.save(settings.home, {**tui_settings.load(settings.home), "callback": "mine"})
     monkeypatch.setattr(control, "agent_installed", lambda name: True)  # never touch this Mac's launchd
+    monkeypatch.setattr(control, "other_home", lambda name, s: other)
     app = ParleyTUI(settings, mpv=MPV(sock))
     done = []
 
@@ -604,9 +608,12 @@ async def test_a_stale_player_is_offered_a_restart(stack, monkeypatch, answer, r
         for _ in range([r.key for r in tui_settings.ROWS].index("callback_new")):
             await pilot.press("j")
         await pilot.press("h", "escape")  # on, save and close
-        await wait_for(lambda: "ConfirmModal" in type(app.screen).__name__)
-        app.reader.active = answer == "y"
-        await pilot.press(answer)
+        if answer:
+            await wait_for(lambda: "ConfirmModal" in type(app.screen).__name__)
+            app.reader.active = answer == "y"
+            await pilot.press(answer)
+        else:
+            await wait_for(lambda: any("Restart the player" in n.message for n in app._notifications))
         await wait_for(lambda: "ConfirmModal" not in type(app.screen).__name__)
         await asyncio.sleep(0.5)
         assert len(done) == restarts
