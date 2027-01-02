@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import plistlib
 import subprocess
+from argparse import Namespace
 from pathlib import Path
 
 import pytest
@@ -342,6 +343,49 @@ def test_a_trial_copy_never_touches_the_installed_parleys_voice(s, monkeypatch, 
     control.switch_voice("qwen-0.6b", trial)
     assert f.calls == [] and voice_models.picked(s.data) == "kokoro"
     assert voice_models.picked(trial.data) == "qwen-0.6b"
+
+
+def test_a_trial_copy_never_stops_or_starts_the_installed_parleys_agents(s, monkeypatch, tmp_path, capsys):
+    install(s, "voice", "mlx-summary", "player")
+    f = Fake(monkeypatch, docker=False)
+    waited = []
+    monkeypatch.setattr(control, "_wait_healthy", lambda names, s, timeout=90: waited.extend(names) or [])
+    trial = Settings(home=tmp_path / "trial", port=7877, ttl=90, notify_ttl=600)
+    agents = ["voice", "mlx-summary", "player"]
+    for loaded in (set(agents), set()):
+        f.loaded = set(loaded)
+        for name in agents:
+            control.stop([name], trial)
+            control.start([name], trial)
+            control.cmd_restart(Namespace(piece=name), trial)
+        assert f.calls == [] and waited == [] and f.loaded == loaded
+    assert f"skip voice: it belongs to the parley in {s.home}" in capsys.readouterr().out
+
+    f.loaded = set(agents)
+    state = {r.name: (r.runs_as, r.running) for r in control.rows(trial)}
+    assert [state[n] for n in agents] == [("not installed", False)] * 3  # not the installed one's pid
+    control.stop(["voice"], s)  # the parley it belongs to still can
+    assert f.calls == [("stop", "voice")]
+
+
+def test_an_agent_that_does_not_name_its_home_can_still_be_stopped(s, monkeypatch):
+    f = Fake(monkeypatch)
+    for content in (None, b"not a plist", plistlib.dumps(["no", "dict"]), plistlib.dumps({"EnvironmentVariables": "x"})):
+        if content is not None:
+            (control.LAUNCH_AGENTS / "com.parley.kokoro.plist").write_bytes(content)
+        f.calls, f.loaded = [], {"voice"}
+        control.stop(["voice"], s)
+        assert f.calls == [("stop", "voice")]
+        assert control._voice_agent(s) == (False, False)
+
+
+def test_a_home_reached_through_a_symlink_is_the_same_parley(s, monkeypatch, tmp_path):
+    s.home.mkdir()
+    (tmp_path / "link").symlink_to(s.home)
+    install(s, "voice")
+    f = Fake(monkeypatch)
+    control.start(["voice"], Settings(home=tmp_path / "link", port=7777, ttl=90, notify_ttl=600))
+    assert f.calls == [("start", "voice")]
 
 
 def test_the_shipped_agent_is_recognised(s):

@@ -87,6 +87,29 @@ def agent_installed(name: str) -> bool:
     return (LAUNCH_AGENTS / f"{_label(name)}.plist").exists()
 
 
+def _agent_plist(name: str) -> dict:
+    try:
+        plist = plistlib.loads((LAUNCH_AGENTS / f"{_label(name)}.plist").read_bytes())
+    except (OSError, ValueError, plistlib.InvalidFileException, ExpatError):
+        return {}
+    return plist if isinstance(plist, dict) else {}
+
+
+def _agent_home(name: str) -> Path | None:
+    """The PARLEY_HOME the installed agent runs from; None if there is no agent, or it doesn't say."""
+    try:
+        return Path(_agent_plist(name)["EnvironmentVariables"]["PARLEY_HOME"]).resolve()
+    except (KeyError, TypeError):
+        return None
+
+
+def other_home(name: str, s: Settings) -> Path | None:
+    """The other PARLEY_HOME this agent belongs to, if it isn't ours. launchd knows an agent by its
+    label alone, so without this a second copy of parley stops and starts the installed one's."""
+    home = _agent_home(name)
+    return home if home not in (None, s.home.resolve()) else None
+
+
 def agent_pid(name: str) -> int | None:
     """PID if the agent is loaded and running, else None."""
     r = _launchctl("print", f"{_domain()}/{_label(name)}")
@@ -212,6 +235,13 @@ class Row:
     detail: str = ""
 
 
+def _agent_state(name: str, s: Settings) -> tuple[str, int | None]:
+    """(how it runs, pid) for this parley's agent; another copy's counts as not installed."""
+    if other_home(name, s):
+        return "not installed", None
+    return "launchd" if agent_installed(name) else "not installed", agent_pid(name)
+
+
 def rows(s: Settings) -> list[Row]:
     p = _ports(s)
     c = containers()
@@ -221,9 +251,8 @@ def rows(s: Settings) -> list[Row]:
             why = "threads off" if thread_server() == "off" else "threads use the summary server"
             out.append(Row(name, "not used", False, True, why))
             continue
-        pid = agent_pid(name)
+        how, pid = _agent_state(name, s)
         ok = healthy(name, s)
-        how = "launchd" if agent_installed(name) else "not installed"
         detail = f"127.0.0.1:{p[name]}" + (f", pid {pid}" if pid else "")
         if name == "voice":
             chosen, other = voice_models.picked(s.data), "" if ok else voice_running(s)
@@ -240,8 +269,8 @@ def rows(s: Settings) -> list[Row]:
         state = c.get("gateway-relay", "absent")
         out.append(Row("gateway-relay", "docker", state == "running", state == "running", f"{state}, route to the gateway"))
         out.append(gateway_row(s))
-    pid = agent_pid("player")
-    out.append(Row("player", "launchd" if agent_installed("player") else "not installed", bool(pid), bool(pid), f"pid {pid}" if pid else ""))
+    how, pid = _agent_state("player", s)
+    out.append(Row("player", how, bool(pid), bool(pid), f"pid {pid}" if pid else ""))
     return out
 
 
@@ -401,12 +430,14 @@ def start(names: list[str], s: Settings) -> None:
             print(f"skip {name}: " + ("threads are off" if thread_server() == "off" else "threads use the summary server"))
         elif not agent_installed(name):
             print(f"skip {name}: not installed (scripts/install-host.sh)")
+        elif other := other_home(name, s):
+            print(f"skip {name}: it belongs to the parley in {other}")
         elif healthy(name, s) and agent_pid(name) is None:
             print(f"skip {name}: already running outside launchd (dev run?)")
         else:
             print(f"starting {name} ...")
             agent_start(name)
-    waiting = [n for n in names if n != "player" and (n == "daemon" or agent_installed(n))
+    waiting = [n for n in names if n != "player" and (n == "daemon" or agent_installed(n) and not other_home(n, s))
                and not (n == "mlx-thread" and thread_server() != "own")]
     late = _wait_healthy(waiting, s)
     print()
@@ -426,6 +457,8 @@ def stop(names: list[str], s: Settings) -> None:
             if docker_up():
                 print("stopping parleyd and the forwarder ...")
                 compose("stop", quiet=True, check=False)
+        elif other := other_home(name, s):
+            print(f"skip {name}: it belongs to the parley in {other}")
         elif agent_loaded(name):
             print(f"stopping {name} ...")
             agent_stop(name)
@@ -460,15 +493,9 @@ def cmd_restart(args, s):
 
 
 def _voice_agent(s: Settings) -> tuple[bool, bool]:
-    """(the installed voice agent runs from this PARLEY_HOME, it can run more than Kokoro). launchd
-    knows the agent by its label alone, so a second PARLEY_HOME (a trial copy) would otherwise stop
-    and start the installed parley's voice."""
-    try:
-        plist = plistlib.loads((LAUNCH_AGENTS / f"{_label('voice')}.plist").read_bytes())
-        home = Path(plist["EnvironmentVariables"]["PARLEY_HOME"])
-        return home.resolve() == s.home.resolve(), plist["ProgramArguments"][-1] == "voice"
-    except (OSError, ValueError, KeyError, IndexError, TypeError, plistlib.InvalidFileException, ExpatError):
-        return False, False
+    """(the installed voice agent runs from this PARLEY_HOME, it can run more than Kokoro)."""
+    args = _agent_plist("voice").get("ProgramArguments")
+    return _agent_home("voice") == s.home.resolve(), isinstance(args, list) and args[-1:] == ["voice"]
 
 
 def switch_voice(name: str, s: Settings) -> None:
