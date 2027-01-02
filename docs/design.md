@@ -659,7 +659,7 @@ Work through the milestones in order; each one ends in something you can hear or
 
 - [x] **M12: Folder groups.** `b` in the history list shows only the highlighted line's folder, and `parley goto --group` does the same for the line it finds. A group is the lines whose `cwd` is exactly that folder, across Claude sessions; `parley goto --dir F --group` takes in `F` and the folders below it. Roll-up lines have no folder. *Done when:* `b` narrows the list and restores it, and `parley goto --group` shows only that group, even out of a search, with subfolders of `--dir` in it and sibling folders out.
 
-- [ ] **M13: Voice slot.** `parley voice` and the settings panel switch between Kokoro and Qwen3-TTS, one server at a time on one port. *Done when:* `scripts/voice-switch-test.sh` passes on a Mac: Kokoro to Qwen and back leaves one server running, each speaks a line with word timings, and `say` speaks while it is stopped.
+- [x] **M13: Voice slot.** `parley voice` and the settings panel switch between Kokoro and Qwen3-TTS, one server at a time on one port. *Done when:* `scripts/voice-switch-test.sh` passes on a Mac: Kokoro to Qwen and back leaves one server running, each speaks a line with word timings, and `say` speaks while it is stopped.
 
 ## Open questions
 
