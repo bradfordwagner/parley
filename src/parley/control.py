@@ -262,7 +262,7 @@ def rows(s: Settings) -> list[Row]:
         detail = f"127.0.0.1:{p[name]}" + (f", pid {pid}" if pid else "")
         if name == "voice":
             chosen, other = voice_models.picked(s.data), "" if ok else voice_running(s)
-            hint = "" if other_copy else ": parley restart voice"  # which wouldn't touch another copy's
+            hint = ": parley restart voice" if how == "launchd" else ""  # it skips any but our own agent
             detail = f"{chosen}, {detail}" + (f" (but {other} is running{hint})" if other else "")
         if ok and not pid:
             detail += f" (a dev run, or the parley in {other_copy})" if other_copy else " (not parley's agent: dev run?)"
@@ -512,8 +512,10 @@ def switch_voice(name: str, s: Settings) -> None:
     label = voice_models.MODELS[name].label
     if other := other_home("voice", s):  # a trial copy: that agent isn't ours to restart
         voice_models.pick(s.data, name)
+        # dev.sh uses a voice server already on the port, so the other copy's would keep speaking.
         print(f"voice model: {label}, for this copy only (the voice agent belongs to the parley in {other}). "
-              "Start or restart scripts/dev.sh run to use it")
+              + ("In use" if voice_running(s) == name else
+                 "Start or restart scripts/dev.sh run to use it, with a PARLEY_KOKORO_PORT the other doesn't use"))
         return
     current = _voice_agent_current()
     # Installed before Qwen could take the slot: that service only knows Kokoro.

@@ -615,7 +615,7 @@ class ParleyTUI(App):
             out.seek(0)
             last = (out.read().decode(errors="replace").strip().splitlines() or ["no output"])[-1]
         if proc.returncode == 0:
-            self.notify(last)
+            self.notify(last, timeout=10, markup=False)  # it can name a folder
         else:
             self.notify(last, severity="error", timeout=15, markup=False)
 

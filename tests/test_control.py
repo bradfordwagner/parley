@@ -345,6 +345,10 @@ def test_a_trial_copy_never_touches_the_installed_parleys_voice(s, monkeypatch, 
     assert voice_models.picked(trial.data) == "qwen-0.6b"
     out = capsys.readouterr().out
     assert f"belongs to the parley in {s.home}" in out and "parley start" not in out  # which would skip it
+    assert "PARLEY_KOKORO_PORT" in out  # dev.sh would use the server already on the port
+    monkeypatch.setattr(control, "voice_running", lambda s: "qwen-0.6b")
+    control.switch_voice("qwen-0.6b", trial)
+    assert capsys.readouterr().out.endswith("In use\n")
 
 
 def test_a_trial_copy_never_stops_or_starts_the_installed_parleys_agents(s, monkeypatch, tmp_path, capsys):
@@ -371,6 +375,13 @@ def test_a_trial_copy_never_stops_or_starts_the_installed_parleys_agents(s, monk
     detail = {r.name: r.detail for r in control.rows(trial)}
     assert "but qwen-0.6b is running)" in detail["voice"]  # no restart offered: it would be skipped
     assert str(s.home) in detail["mlx-summary"]
+
+    (control.LAUNCH_AGENTS / "com.parley.kokoro.plist").rename(tmp_path / "away")  # no agent at all: a dev run
+    detail = {r.name: r.detail for r in control.rows(s)}
+    assert "but qwen-0.6b is running)" in detail["voice"]
+    (tmp_path / "away").rename(control.LAUNCH_AGENTS / "com.parley.kokoro.plist")
+    detail = {r.name: r.detail for r in control.rows(s)}
+    assert "but qwen-0.6b is running: parley restart voice)" in detail["voice"]
 
     control.stop(["voice"], s)  # the parley it belongs to still can
     assert f.calls == [("stop", "voice")]

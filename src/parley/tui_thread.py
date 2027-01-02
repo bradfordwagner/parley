@@ -978,6 +978,8 @@ class ThreadScreen(Screen):
             self.app.notify("Couldn't load the thread", severity="error")
             return
         blocks = await self.start_blocks() + await self.blocks_for(self.thread["turns"])
+        if not self.query("#tdoc"):  # closed meanwhile, as in draw_top
+            return
         await self.doc.set_blocks(blocks)
         if self.thread["turns"]:
             self.doc.follow_end()  # not while following is paused: the reader scrolled up to read
@@ -1119,7 +1121,7 @@ class ThreadScreen(Screen):
         return out
 
     def draw_top(self) -> None:
-        if not self.query("#thead"):  # the app closed while a request was under way
+        if len(self.query("#thead, #ttop")) < 2:  # the app closed while a request was under way
             return
         t = self.thread
         if not t:
