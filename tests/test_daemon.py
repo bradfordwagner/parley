@@ -897,7 +897,7 @@ def test_synth_timeout_grows_with_text():
     from parley.tts import TIMEOUT_S, synth_timeout
 
     assert synth_timeout("short line") == TIMEOUT_S
-    assert synth_timeout("x" * 4000) == 80
+    assert synth_timeout("x" * 4000) == 200
 
 
 def test_parleyd_refuses_to_start_with_a_bad_granted_folder(tmp_path, monkeypatch):

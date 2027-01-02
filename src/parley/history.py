@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS history (
     session     TEXT NOT NULL,
     kind        TEXT NOT NULL,      -- stop | notify | rollup
     via         TEXT NOT NULL,      -- model | trim
-    voice       TEXT NOT NULL,      -- kokoro | say
+    voice       TEXT NOT NULL,      -- the voice model that made the clip (kokoro, qwen-0.6b, ...) | say
     text        TEXT NOT NULL,      -- the sentence that was spoken
     original    TEXT NOT NULL,      -- the message it came from (capped)
     audio       TEXT,               -- clip file name in audio/, or NULL

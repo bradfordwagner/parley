@@ -14,7 +14,7 @@ set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 export UV_MANAGED_PYTHON=1  # venvs survive Homebrew removing a Python (see scripts/dev.sh)
 parley_home="${PARLEY_HOME:-$HOME/.parley}"
-agents=(daemon kokoro mlx-summary mlx-thread player)
+agents=(daemon kokoro mlx-summary mlx-thread player)  # kokoro: the voice slot, whichever model is picked (`parley voice`)
 launch_agents="$HOME/Library/LaunchAgents"
 yes=""
 

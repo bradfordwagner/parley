@@ -1,7 +1,8 @@
 """`parley start|stop|restart|status|mute|unmute|say|flush`: control the installed pieces.
 
 Pieces and how each runs (see docs/design.md, "parley CLI"):
-    kokoro        launchd agent com.parley.kokoro       (native, GPU)
+    voice         launchd agent com.parley.kokoro       (native, GPU): the voice slot, one server at a
+                  time, Kokoro or Qwen (`parley voice`)
     mlx-summary   launchd agent com.parley.mlx-summary  (native, GPU)
     mlx-thread    launchd agent com.parley.mlx-thread   (native, GPU; absent when threads are off
                   or share the summary server)
@@ -18,21 +19,27 @@ from __future__ import annotations
 
 import json
 import os
+import plistlib
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 import httpx
 
-from . import models, roots
+from . import models, roots, voice_models
 from .config import Settings
 
 LAUNCH_AGENTS = Path.home() / "Library" / "LaunchAgents"
-START_ORDER = ["kokoro", "mlx-summary", "mlx-thread", "daemon", "player"]
-NATIVE_MODELS = ("kokoro", "mlx-summary", "mlx-thread")
+START_ORDER = ["voice", "mlx-summary", "mlx-thread", "daemon", "player"]
+NATIVE_MODELS = ("voice", "mlx-summary", "mlx-thread")
 COMPONENTS = START_ORDER
+ALIASES = {"kokoro": "voice"}  # its name before Qwen could take the slot
+# The voice agent keeps the label it had as Kokoro's: an update (or going back to an older parley)
+# then replaces that agent, and can never leave two voice servers starting at login.
+AGENTS = {"voice": "kokoro"}
 
 
 def load_env(s: Settings) -> None:
@@ -65,7 +72,7 @@ def repo_dir() -> Path:
 
 
 def _label(name: str) -> str:
-    return f"com.parley.{name}"
+    return f"com.parley.{AGENTS.get(name, name)}"
 
 
 def _domain() -> str:
@@ -78,6 +85,34 @@ def _launchctl(*args: str) -> subprocess.CompletedProcess:
 
 def agent_installed(name: str) -> bool:
     return (LAUNCH_AGENTS / f"{_label(name)}.plist").exists()
+
+
+def _agent_plist(name: str) -> dict:
+    try:
+        plist = plistlib.loads((LAUNCH_AGENTS / f"{_label(name)}.plist").read_bytes())
+    except (OSError, ValueError, plistlib.InvalidFileException, ExpatError):
+        return {}
+    return plist if isinstance(plist, dict) else {}
+
+
+def _agent_home(name: str) -> Path | None:
+    """The PARLEY_HOME the installed agent runs from; None if there is no agent, or it doesn't say."""
+    try:
+        return Path(_agent_plist(name)["EnvironmentVariables"]["PARLEY_HOME"]).resolve()
+    except (KeyError, TypeError):
+        return None
+
+
+def other_home(name: str, s: Settings) -> Path | None:
+    """The other PARLEY_HOME this agent belongs to, if it isn't ours. launchd knows an agent by its
+    label alone, so without this a second copy of parley stops and starts the installed one's."""
+    home = _agent_home(name)
+    if home is None or home == s.home.resolve():
+        return None
+    try:
+        return None if home.samefile(s.home) else home  # one folder in two spellings: macOS ignores case
+    except OSError:  # one of them doesn't exist (yet)
+        return home
 
 
 def agent_pid(name: str) -> int | None:
@@ -163,17 +198,30 @@ def _get(url: str, timeout: float = 1.0) -> httpx.Response | None:
 
 def _ports(s: Settings) -> dict[str, int]:
     return {
-        "kokoro": int(os.environ.get("PARLEY_KOKORO_PORT") or 8890),
+        "voice": int(os.environ.get("PARLEY_KOKORO_PORT") or 8890),
         "mlx-summary": int(os.environ.get("PARLEY_SUMMARY_PORT") or 8891),
         "mlx-thread": int(os.environ.get("PARLEY_THREAD_PORT") or 8892),
         "daemon": s.port,
     }
 
 
+def voice_running(s: Settings) -> str:
+    """The voice model answering on the port; "" when none is (or it is still loading)."""
+    r = _get(f"http://127.0.0.1:{_ports(s)['voice']}/health")
+    if r is None or r.status_code != 200:
+        return ""
+    try:
+        body = r.json()
+    except ValueError:
+        body = None
+    name = body.get("voice_model") if isinstance(body, dict) else None  # Kokoro-FastAPI doesn't say
+    return name if isinstance(name, str) and name else voice_models.KOKORO
+
+
 def healthy(name: str, s: Settings) -> bool:
     p = _ports(s)
-    if name == "kokoro":
-        r = _get(f"http://127.0.0.1:{p['kokoro']}/health")
+    if name == "voice":  # the picked model, not just any: an old parley-service only knows Kokoro
+        return voice_running(s) == voice_models.picked(s.data)
     elif name in ("mlx-summary", "mlx-thread"):
         r = _get(f"http://127.0.0.1:{p[name]}/v1/models")
     elif name == "daemon":
@@ -192,6 +240,13 @@ class Row:
     detail: str = ""
 
 
+def _agent_state(name: str, s: Settings) -> tuple[str, int | None]:
+    """(how it runs, pid) for this parley's agent; another copy's counts as not installed."""
+    if other_home(name, s):
+        return "not installed", None
+    return "launchd" if agent_installed(name) else "not installed", agent_pid(name)
+
+
 def rows(s: Settings) -> list[Row]:
     p = _ports(s)
     c = containers()
@@ -201,12 +256,16 @@ def rows(s: Settings) -> list[Row]:
             why = "threads off" if thread_server() == "off" else "threads use the summary server"
             out.append(Row(name, "not used", False, True, why))
             continue
-        pid = agent_pid(name)
+        how, pid = _agent_state(name, s)
+        other_copy = other_home(name, s)
         ok = healthy(name, s)
-        how = "launchd" if agent_installed(name) else "not installed"
         detail = f"127.0.0.1:{p[name]}" + (f", pid {pid}" if pid else "")
+        if name == "voice":
+            chosen, other = voice_models.picked(s.data), "" if ok else voice_running(s)
+            hint = ": parley restart voice" if how == "launchd" else ""  # it skips any but our own agent
+            detail = f"{chosen}, {detail}" + (f" (but {other} is running{hint})" if other else "")
         if ok and not pid:
-            detail += " (not parley's agent: dev run?)"
+            detail += f" (a dev run, or the parley in {other_copy})" if other_copy else " (not parley's agent: dev run?)"
         out.append(Row(name, how, bool(pid) or ok, ok, detail))
     for svc in ("parleyd", "forwarder"):
         state = c.get(svc, "absent")
@@ -217,8 +276,8 @@ def rows(s: Settings) -> list[Row]:
         state = c.get("gateway-relay", "absent")
         out.append(Row("gateway-relay", "docker", state == "running", state == "running", f"{state}, route to the gateway"))
         out.append(gateway_row(s))
-    pid = agent_pid("player")
-    out.append(Row("player", "launchd" if agent_installed("player") else "not installed", bool(pid), bool(pid), f"pid {pid}" if pid else ""))
+    how, pid = _agent_state("player", s)
+    out.append(Row("player", how, bool(pid), bool(pid), f"pid {pid}" if pid else ""))
     return out
 
 
@@ -247,7 +306,7 @@ def health_json(s: Settings) -> dict:
 # working install: spoken clips, history and logs. Models and runtimes are needed to run,
 # so they get one summary line.
 
-REQUIRED = ("models", "kokoro", "mlx")  # under ~/.parley
+REQUIRED = ("models", "kokoro", "qwen", "mlx")  # under ~/.parley
 
 
 def du(path: Path) -> int:
@@ -304,7 +363,7 @@ def storage(s: Settings) -> list[tuple[str, int, str]]:
         ("history db", db, "spoken lines and threads"),
         ("logs", du(logs), f"largest {biggest[1]} {human(biggest[0])}; trimmed to 1 MB each, hourly" if biggest[1] else ""),
     ]
-    out.append(("required", sum(du(s.home / d) for d in REQUIRED), "models, Kokoro, MLX runtime"))
+    out.append(("required", sum(du(s.home / d) for d in REQUIRED), "models, voices, MLX runtime"))
     return out
 
 
@@ -327,7 +386,7 @@ def print_status(s: Settings) -> bool:
     h = health_json(s)
     if h:
         thread = os.environ.get("PARLEY_THREAD_MODEL") or "off"
-        print(f"\nsummary model: {models.in_use(s.home)}   thread model: {thread}   voice: {s.voice}   "
+        print(f"\nsummary model: {models.in_use(s.home)}   thread model: {thread}   "
               f"muted: {'yes' if h.get('muted') else 'no'}   queued: {h.get('queued', 0)}")
     print_storage(s)
     return all_ok
@@ -378,18 +437,20 @@ def start(names: list[str], s: Settings) -> None:
             print(f"skip {name}: " + ("threads are off" if thread_server() == "off" else "threads use the summary server"))
         elif not agent_installed(name):
             print(f"skip {name}: not installed (scripts/install-host.sh)")
+        elif other := other_home(name, s):
+            print(f"skip {name}: it belongs to the parley in {other}")
         elif healthy(name, s) and agent_pid(name) is None:
             print(f"skip {name}: already running outside launchd (dev run?)")
         else:
             print(f"starting {name} ...")
             agent_start(name)
-    waiting = [n for n in names if n != "player" and (n == "daemon" or agent_installed(n))
+    waiting = [n for n in names if n != "player" and (n == "daemon" or agent_installed(n) and not other_home(n, s))
                and not (n == "mlx-thread" and thread_server() != "own")]
     late = _wait_healthy(waiting, s)
     print()
     print_status(s)
-    # Only the pieces asked for decide the exit code: `parley start kokoro` succeeds
-    # when Kokoro is healthy, whatever else is down.
+    # Only the pieces asked for decide the exit code: `parley start voice` succeeds
+    # when the voice server is healthy, whatever else is down.
     if late:
         sys.exit(f"\nparley: not healthy after 90 s: {', '.join(late)} (logs in {s.home / 'logs'}, or docker compose logs)")
 
@@ -403,6 +464,8 @@ def stop(names: list[str], s: Settings) -> None:
             if docker_up():
                 print("stopping parleyd and the forwarder ...")
                 compose("stop", quiet=True, check=False)
+        elif other := other_home(name, s):
+            print(f"skip {name}: it belongs to the parley in {other}")
         elif agent_loaded(name):
             print(f"stopping {name} ...")
             agent_stop(name)
@@ -413,6 +476,7 @@ def stop(names: list[str], s: Settings) -> None:
 def _pieces(arg: str | None) -> list[str]:
     if not arg:
         return list(COMPONENTS)
+    arg = ALIASES.get(arg, arg)
     if arg not in COMPONENTS:
         sys.exit(f"parley: unknown piece {arg!r}; one of: {', '.join(COMPONENTS)}")
     return [arg]
@@ -430,6 +494,63 @@ def cmd_restart(args, s):
     stop(names, s)
     print()
     start(names, s)
+
+
+# --- the voice slot ------------------------------------------------------------------------
+
+
+def _voice_agent_current() -> bool:
+    """The installed voice agent runs whatever is picked, not only Kokoro."""
+    args = _agent_plist("voice").get("ProgramArguments")
+    return isinstance(args, list) and args[-1:] == ["voice"]
+
+
+def switch_voice(name: str, s: Settings) -> None:
+    """Put `name` in the voice slot: stop the running server, then start the other on the same port.
+    If it doesn't come up, the one before is put back. parleyd speaks with `say` in between."""
+    old = voice_models.picked(s.data)
+    label = voice_models.MODELS[name].label
+    if other := other_home("voice", s):  # a trial copy: that agent isn't ours to restart
+        voice_models.pick(s.data, name)
+        # dev.sh uses a voice server already on the port, so the other copy's would keep speaking.
+        print(f"voice model: {label}, for this copy only (the voice agent belongs to the parley in {other}). "
+              + ("In use" if voice_running(s) == name else
+                 "Start or restart scripts/dev.sh run to use it, with a PARLEY_KOKORO_PORT the other doesn't use"))
+        return
+    current = _voice_agent_current()
+    # Installed before Qwen could take the slot: that service only knows Kokoro.
+    outdated = "parley: the installed voice service is from an older parley. Run scripts/install-host.sh, then try again"
+    if not agent_loaded("voice"):  # a stopped parley, or a development run: nothing of ours to restart
+        dev = voice_running(s)
+        if not dev and agent_installed("voice") and not current:  # the next `parley start` would never come up
+            sys.exit(outdated)
+        voice_models.pick(s.data, name)
+        print(f"voice model: {label}. " + ("Restart scripts/dev.sh run to use it" if dev and dev != name
+                                          else "In use" if dev else "It starts with: parley start"))
+        return
+    if name == old and healthy("voice", s):
+        print(f"voice model: {label}, already running")
+        return
+    if not current:
+        sys.exit(outdated)
+    print(f"stopping {voice_models.MODELS[old].label} ...")
+    agent_stop("voice")
+    if agent_loaded("voice"):  # never start a second one beside it
+        sys.exit("parley: the voice server didn't stop; nothing was switched. Try again, or: parley start voice")
+    voice_models.pick(s.data, name)
+    print(f"starting {label} ...")
+    agent_start("voice")
+    if _wait_healthy(["voice"], s):
+        log = s.home / "logs" / "voice.log"
+        if name == old:
+            sys.exit(f"parley: {label} isn't answering after 90 s (see {log})")
+        agent_stop("voice")
+        voice_models.pick(s.data, old)
+        agent_start("voice")
+        back = " (which isn't answering yet either)" if _wait_healthy(["voice"], s) else ""
+        sys.exit(f"parley: {label} didn't start (see {log}); back on {voice_models.MODELS[old].label}{back}")
+    health_json(s)  # parleyd asks the new server, and stops skipping it after the lines it missed
+    print(f"voice model: {label}")
 
 
 def _post(s: Settings, path: str, payload: dict | None = None) -> dict:

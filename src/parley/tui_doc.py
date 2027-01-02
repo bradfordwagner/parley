@@ -41,8 +41,8 @@ def escape(text: str) -> str:
 
 
 HOLD_RENEW_S = 10.0
-SYNTH_TIMEOUT_S = 120.0
-GAP_GIVE_UP_S = 90.0  # longer than Kokoro takes for one 4,000-character section
+SYNTH_TIMEOUT_S = 210.0  # longer than parleyd gives a 4,000-character clip (tts.synth_timeout)
+GAP_GIVE_UP_S = 210.0
 ZZ_SECONDS = 1.0  # the second z of `zz` within this long
 
 GUTTER = {"": " ", "t": "[#ff8a4c]▌[/]", "p": "[#8fce8f]┃[/]", "d": "[dim]│[/dim]"}
@@ -508,7 +508,7 @@ class Reader:
         except (httpx.HTTPError, ValueError, KeyError):
             self.active = False
             self._clear(keep_done=False)
-            self.app.notify("Couldn't read that aloud (is Kokoro running?)", severity="warning")
+            self.app.notify("Couldn't read that aloud (is the voice server running?)", severity="warning")
             await self._release()
             return False
         self.clips = [{**c, "target": t} for c, t in zip(clips, targets)]
@@ -599,7 +599,7 @@ class Reader:
 
     def tick(self, pos: float | None) -> None:
         if self.active and self._gap_since is not None and time.monotonic() - self._gap_since > GAP_GIVE_UP_S:
-            self._gap_since = None  # the next clip never came (Kokoro failed on it): stop reading
+            self._gap_since = None  # the next clip never came (the voice server failed on it): stop reading
             self.app.run_worker(self.finish(), group="reader", exit_on_error=False)
             return
         if self.active and time.monotonic() - self._hold_at > HOLD_RENEW_S:

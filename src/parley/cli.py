@@ -1,10 +1,13 @@
 """The `parley` command.
 
-    parley start|stop [PIECE]                      everything, or one of: kokoro, mlx-summary, mlx-thread, daemon, player
+    parley start|stop [PIECE]                      everything, or one of: voice, mlx-summary, mlx-thread, daemon, player
     parley restart [PIECE]
     parley status                                  one row per piece; exits non-zero if anything is down
     parley mute | unmute | flush | say TEXT
     parley goto [--pane ID] [--dir FOLDER] [--group]   move an open TUI to that session's line
+
+    parley voice                                   the voice models: in use, installed, download size
+    parley voice kokoro|qwen-0.6b|qwen-1.7b        switch; installs it first if needed (one server at a time)
 
     parley models                                  this Mac, the recommended tier, models in use and on disk
     parley models use --summary REPO [--thread REPO|off]   download if needed, save to ~/.parley/env
@@ -19,8 +22,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import fcntl
 import os
 import re
+import shutil
 import socket
 import statistics
 import subprocess
@@ -30,7 +35,7 @@ from pathlib import Path
 
 import httpx
 
-from . import bastion, control, goto, models
+from . import bastion, control, goto, models, voice_models
 from .config import Settings
 from .llm import MLXChat
 from .summarize import summarize
@@ -65,6 +70,61 @@ def _download(home: Path, repo: str) -> None:
     env = {**os.environ, **models.ca_env(home), **bastion.proxy_env(home, py), "HF_HOME": str(models.models_dir(home))}
     code = "import sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1])"
     subprocess.run([str(py), "-c", code, repo], env=env, check=True)
+
+
+# --- parley voice ----------------------------------------------------------------------
+
+
+def _install_voice(name: str, s: Settings) -> None:
+    """What a voice model needs, into ~/.parley. Its server never downloads anything itself."""
+    dev = control.repo_dir() / "scripts" / "dev.sh"
+    m = voice_models.MODELS[name]
+    try:
+        if name == voice_models.KOKORO:
+            subprocess.run([str(dev), "kokoro-install"], check=True)
+            return
+        if not shutil.which("ffmpeg"):
+            sys.exit("parley voice: ffmpeg is missing (brew install ffmpeg)")
+        print(f"installing {m.label} into {s.home} (about {m.gb:g} GB) ...", flush=True)
+        py = voice_models.python(s.home, name)
+        # Always, not only without a Python: an install that failed half way left one, with no packages.
+        subprocess.run([str(dev), "qwen-install"], check=True)
+        env = {**os.environ, **models.ca_env(s.home), **bastion.proxy_env(s.home, py),
+               "HF_HOME": str(models.models_dir(s.home)), "HF_HUB_DISABLE_TELEMETRY": "1"}
+        code = ("import sys; from huggingface_hub import snapshot_download; "
+                "snapshot_download(sys.argv[1], revision=sys.argv[2], "
+                "allow_patterns=['*.json', '*.safetensors', '*.txt', '*.model', '*.jinja'])")  # never code
+        for need in (m, voice_models.ALIGNER):
+            subprocess.run([str(py), "-c", code, need.repo, need.revision], env=env, check=True)
+    except subprocess.CalledProcessError as exc:
+        sys.exit(f"parley voice: installing {m.label} failed (exit {exc.returncode}); the voice is unchanged")
+    voice_models.mark_installed(s.home, name)
+
+
+@contextlib.contextmanager
+def _one_switch(s: Settings):
+    """One `parley voice MODEL` at a time: two would stop and start each other's server."""
+    s.data.mkdir(parents=True, exist_ok=True)
+    with open(s.data / "voice-model.lock", "w") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            sys.exit("parley voice: another switch or install is still running; try again when it is done")
+        yield
+
+
+def cmd_voice(args: argparse.Namespace, s: Settings) -> None:
+    if args.model:
+        with _one_switch(s):
+            if not voice_models.installed(s.home, args.model):
+                _install_voice(args.model, s)
+            control.switch_voice(args.model, s)
+        return
+    chosen = voice_models.picked(s.data)
+    for m in voice_models.MODELS.values():
+        have = "installed" if voice_models.installed(s.home, m.name) else f"not installed ({m.gb:g} GB)"
+        print(f"{'*' if m.name == chosen else ' '} {m.name:10s} {m.label:16s} {have}")
+    print("\nSwitch with: parley voice MODEL   (only the chosen one runs)")
 
 
 # --- parley models -------------------------------------------------------------------
@@ -324,7 +384,8 @@ def main(argv: list[str] | None = None) -> None:
         ("restart", control.cmd_restart, "stop then start everything (or one piece)"),
     ):
         sp = sub.add_parser(name, help=help_)
-        sp.add_argument("piece", nargs="?", choices=control.COMPONENTS)
+        sp.add_argument("piece", nargs="?", choices=[*control.COMPONENTS, *control.ALIASES], metavar="PIECE",
+                        help=", ".join(control.COMPONENTS))
         sp.set_defaults(fn=fn)
     for name, fn, help_ in (
         ("status", control.cmd_status, "one row per piece; exit 1 if anything is down"),
@@ -333,6 +394,9 @@ def main(argv: list[str] | None = None) -> None:
         ("flush", control.cmd_flush, "delete every waiting line"),
     ):
         sub.add_parser(name, help=help_).set_defaults(fn=fn)
+    pv = sub.add_parser("voice", help="show the voice models, or switch to one")
+    pv.add_argument("model", nargs="?", choices=list(voice_models.MODELS))
+    pv.set_defaults(fn=cmd_voice)
     pt = sub.add_parser("tui", help="replay played lines with a click-to-seek transcript")
     pt.set_defaults(fn=lambda args, s: __import__("parley.tui", fromlist=["main"]).main(s))
     pg = sub.add_parser("goto", help="move an open TUI to a session's line (by tmux pane, folder or both)")

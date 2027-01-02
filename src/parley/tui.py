@@ -13,7 +13,10 @@ Esc (or the end of the reading) releases the hold, and live lines resume.
 from __future__ import annotations
 
 import asyncio
+import os
+import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -30,6 +33,7 @@ from textual.widgets import Footer, Header, Input, Label, ListItem, ListView, St
 from . import callback, control, goto
 from . import tui_settings as ts
 from .config import Settings
+from . import voice_models
 from . import voices as voices_mod
 from .mpv import MPV, MPVError, socket_path
 from .tui_doc import Block, escape, Doc, Reader, SummaryBar, current_word, pending_sections, prepare_sections, transcript_markup  # noqa: F401  (re-exported for tests)
@@ -186,12 +190,17 @@ class ParleyTUI(App):
         self.notify(f"live lines and new threads now use {m['label']}" + (f" via {m['host']}" if m["remote"] else ""))
         self.refresh_history()
 
+    @property
+    def voice_setting(self) -> str:
+        """The voice kept for the model in the slot; "" is that model's default."""
+        return self.settings.get(ts.voice_key(voice_models.picked(self.s.data)), "")
+
     @work(group="voice")
     async def apply_voice_later(self, name: str) -> None:
         await self.apply_voice(name, quiet=True)  # the setting is the choice; parleyd may have been reset
 
     async def apply_voice(self, name: str, quiet: bool = False) -> None:
-        """Make `name` the Kokoro voice ("" is parley's default, PARLEY_VOICE). parleyd keeps it too."""
+        """Make `name` the running model's voice ("" is its default, PARLEY_VOICE for Kokoro). parleyd keeps it too."""
         try:
             if not name:
                 r = await self.http.get("/voice", timeout=10)
@@ -207,8 +216,8 @@ class ParleyTUI(App):
             self.notify(f"voice is now {voices_mod.voice_label(name)}: new clips use it, played ones keep theirs")
 
     async def on_mount(self) -> None:
-        if self.settings.get("voice"):
-            self.apply_voice_later(self.settings["voice"])
+        if self.voice_setting:
+            self.apply_voice_later(self.voice_setting)
         self.load_model()
         self.refresh_history()
         self.set_interval(REFRESH_S, self.refresh_history)
@@ -568,17 +577,47 @@ class ParleyTUI(App):
             self.doc.scroll_to_block(b.key)
 
     async def open_settings(self) -> None:
-        values = await self.push_screen_wait(SettingsModal(self.settings))
+        model = voice_models.picked(self.s.data)
+        values = await self.push_screen_wait(SettingsModal({**self.settings, "voice_model": model}))
         if values is not None:
+            wanted = values.pop("voice_model") or voice_models.KOKORO
             changed = any(values.get(k) != self.settings.get(k) for k in ("callback", "callback_new"))
             self.settings = {**self.settings, **values}
             ts.save(self.s.home, self.settings)
             if changed:
                 await self.callback_changed()
-            if not self.settings.get("voice"):
+            if not self.voice_setting:
                 self.apply_voice_later("")  # `0` on the voice row, or the default picked: parleyd follows
+            if wanted != model:
+                self.switch_voice_model(wanted)
             if self.reader.started:
                 await self._mpv("set_property", "speed", float(self.settings["playback_speed"]))
+
+    @work(group="voice-model")  # not exclusive: `parley voice` refuses a second one, and the first still reports
+    async def switch_voice_model(self, name: str) -> None:
+        """`parley voice NAME`, beside the TUI: it stops one server, then starts the other."""
+        m = voice_models.MODELS[name]
+        if voice_models.installed(self.s.home, name):
+            self.notify(f"Switching the voice to {m.label}…")
+        elif await self.push_screen_wait(ConfirmModal(
+                f"{m.label} isn't installed. Download about {m.gb:g} GB and switch to it?")):
+            self.notify(f"Installing {m.label}: the voice switches when it is done", timeout=10)
+        else:
+            return
+        # Quitting the TUI must not stop it between the two servers: its own session, a file instead of
+        # a pipe that would break, and not asyncio's subprocess, which kills its child when the loop ends.
+        with tempfile.TemporaryFile() as out:
+            proc = subprocess.Popen([sys.executable, "-m", "parley.cli", "voice", name], stdin=subprocess.DEVNULL,
+                                    stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
+                                    env={**os.environ, "PYTHONUNBUFFERED": "1"})  # lines in the order they were printed
+            while proc.poll() is None:
+                await asyncio.sleep(0.2)
+            out.seek(0)
+            last = (out.read().decode(errors="replace").strip().splitlines() or ["no output"])[-1]
+        if proc.returncode == 0:
+            self.notify(last, timeout=10, markup=False)  # it can name a folder
+        else:
+            self.notify(last, severity="error", timeout=15, markup=False)
 
     async def callback_changed(self) -> None:
         """Say whether the new callback setting applies now; offer the restart if it doesn't."""
@@ -589,8 +628,9 @@ class ParleyTUI(App):
             return
         live = callback.player_pid(self.s)
         # A player launchd didn't start (scripts/dev.sh run) is not ours to restart: the agent's
-        # player would run beside it, and both would speak every line.
-        if not control.agent_installed("player") or (live and live != control.agent_pid("player")):
+        # player would run beside it, and both would speak every line. Nor is another copy's agent.
+        if (not control.agent_installed("player") or control.other_home("player", self.s)
+                or (live and live != control.agent_pid("player"))):
             self.notify(f"{why} Restart the player (or scripts/dev.sh run) to run it on new lines.",
                         severity="warning", timeout=10, markup=False)
             return

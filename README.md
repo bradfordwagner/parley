@@ -23,7 +23,7 @@ Sessions share one voice and wait their turn instead of talking over each other.
 ## How it works
 
 - Summaries: MLX + Qwen 3.5, native on the GPU
-- Voice: Kokoro, native on the GPU
+- Voice: Kokoro or Qwen3-TTS, native on the GPU, one at a time
 - Daemon: `parleyd` in Docker
 - No data leaves the machine (unless you switch a thread to your own AI gateway); no tokens added to Claude Code
 
@@ -86,17 +86,18 @@ Then finish a turn in any new Claude Code session: you hear one line, in a local
 
 | Command | What it does |
 | --- | --- |
-| `parley status` | One row per piece: Kokoro, the summary and thread models, parleyd, the forwarder, the player; then disk used by clips, history and logs |
+| `parley status` | One row per piece: the voice, the summary and thread models, parleyd, the forwarder, the player; then disk used by clips, history and logs |
 | `parley mute` / `parley unmute` | Quiet; everything stays running and warm |
 | `parley stop` / `parley start` | Stop everything to free memory (until the next login), and back |
-| `parley restart [piece]` | One of `kokoro`, `mlx-summary`, `mlx-thread`, `daemon`, `player`, or everything |
+| `parley restart [piece]` | One of `voice`, `mlx-summary`, `mlx-thread`, `daemon`, `player`, or everything |
 | `parley tui` | Replay what was said: the spoken line above the full message in sections, click a word to jump there; `t` opens a deep-dive thread with a local model |
+| `parley voice` / `parley voice qwen-0.6b` | See the voice models, or switch to one |
 | `parley say` | Speak a test line |
 | `parley flush` | Drop every waiting line |
 | `parley models` / `parley bench` | See and time the models this Mac can run |
 | `parley roots` / `parley roots add FOLDER` / `parley roots rm FOLDER` | The folders deep-dive threads may read, read-only (kept in `~/.parley/roots`) |
 
-Logs are in `~/.parley/logs`: `parleyd.log` (every line spoken or dropped, with the reason), Kokoro, the summary and thread models, the player. parleyd trims each to its last ~1 MB, hourly.
+Logs are in `~/.parley/logs`: `parleyd.log` (every line spoken or dropped, with the reason), the voice, the summary and thread models, the player. parleyd trims each to its last ~1 MB, hourly.
 
 ## Development
 
@@ -224,6 +225,22 @@ Give `--pane`, `--dir` or both. Add `--group` to also show only that folder's li
 
 In tmux, the TUI also sets `@parley_dir` and `@parley_pane` on its own pane to match the selected line, so a script can read them with `tmux display-message -p -t <pane> '#{@parley_dir}'`.
 
+### Choosing the voice model
+
+parley speaks with Kokoro. Qwen3-TTS sounds more natural to some ears and takes longer: about 2.5 s to make a line on an M1 Max, against 0.5 s.
+
+```sh
+parley voice
+parley voice qwen-0.6b
+parley voice kokoro
+```
+
+The first shows what is installed and in use. The others switch, or use the settings panel in `parley tui` (`,`, `voice model`). Only the chosen model runs: switching stops one server, then starts the other on the same port, and the macOS voice speaks any line in between. If the new one doesn't start, parley goes back to the one before. The first switch to a Qwen model downloads it (3.3 GB for `qwen-0.6b`, 4.4 GB for `qwen-1.7b`) and needs `ffmpeg` (`brew install ffmpeg`).
+
+Each model keeps its own voice; pick it in the settings panel's `voice` row. Qwen's English ones are `aiden` (the default) and `ryan`.
+
+After you update parley, run `scripts/install-host.sh` again before the first switch. `scripts/voice-switch-test.sh` then checks a switch both ways on your Mac.
+
 ### Where Kokoro runs
 
 Kokoro runs on the Apple Silicon GPU by default. `PARLEY_KOKORO_DEVICE` picks another device; the names are PyTorch's:
@@ -266,7 +283,7 @@ scripts/dev.sh kokoro-install
 scripts/dev.sh run
 ```
 
-With the installed parley, add the line to `~/.parley/env` instead (for example `export PARLEY_KOKORO_DEVICE=cpu`) and run `parley restart kokoro`; the launchd agent reads that file. `scripts/dev.sh run` prints the device it started Kokoro on.
+With the installed parley, add the line to `~/.parley/env` instead (for example `export PARLEY_KOKORO_DEVICE=cpu`) and run `parley restart voice`; the launchd agent reads that file. `scripts/dev.sh run` prints the device it started Kokoro on.
 
 ## Status
 

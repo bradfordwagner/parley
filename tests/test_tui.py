@@ -6,6 +6,7 @@ Pick an earlier line, replay it, click a word to jump there, open the full messa
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import socket
 import subprocess
@@ -317,7 +318,7 @@ async def test_goto_reaches_a_line_older_than_the_list(stack, monkeypatch):
     async with app.run_test(size=(120, 30)) as pilot:
         await wait_for(lambda: len(app.entries) == 1 and app.mpv.connected)
         goto.write(settings.home, folder=older["cwd"])
-        await wait_for(lambda: app.selected["id"] == older["id"] and len(app.entries) == 2)
+        await wait_for(lambda: (app.selected or {}).get("id") == older["id"] and len(app.entries) == 2)
         app.refresh_history()  # it stays in the list
         await asyncio.sleep(0.5)
         assert app.selected["id"] == older["id"] and len(app.entries) == 2
@@ -485,6 +486,10 @@ async def test_a_thread_still_shows_what_was_heard_after_its_line_is_cleared(sta
         await app.push_screen(ThreadScreen(thread_id=thread["id"]))
         await wait_for(lambda: app.screen.doc.blocks)
         assert [b.kind for b in app.screen.doc.blocks] == ["note"] and line["text"] in app.screen.doc.blocks[0].text
+        await app.screen.query_one("#thead").remove()  # as when the app closes before /hold answers
+        await app.screen._hold()
+        await app.screen.query_one("#tdoc").remove()
+        await app.screen.reload()
 
 
 async def test_speed_keys_leave_live_lines_alone_and_are_remembered(stack):
@@ -580,13 +585,17 @@ async def test_callback_function_is_set_in_the_settings_panel(stack, tmp_path, m
         await pilot.press("q")
 
 
-@pytest.mark.parametrize("answer, restarts", [("y", 1), ("n", 0)])
-async def test_a_stale_player_is_offered_a_restart(stack, monkeypatch, answer, restarts):
+@pytest.mark.parametrize("answer, other, restarts", [
+    ("y", None, 1), ("n", None, 0),
+    ("", "/another/parley", 0),  # the agent is another copy's: nothing to offer, it would be skipped
+])
+async def test_a_stale_player_is_offered_a_restart(stack, monkeypatch, answer, other, restarts):
     from parley import control, tui_settings
     settings, sock, _, _ = stack
     (settings.home / "player.json").unlink(missing_ok=True)  # as a player from before callbacks
     tui_settings.save(settings.home, {**tui_settings.load(settings.home), "callback": "mine"})
     monkeypatch.setattr(control, "agent_installed", lambda name: True)  # never touch this Mac's launchd
+    monkeypatch.setattr(control, "other_home", lambda name, s: other)
     app = ParleyTUI(settings, mpv=MPV(sock))
     done = []
 
@@ -603,9 +612,12 @@ async def test_a_stale_player_is_offered_a_restart(stack, monkeypatch, answer, r
         for _ in range([r.key for r in tui_settings.ROWS].index("callback_new")):
             await pilot.press("j")
         await pilot.press("h", "escape")  # on, save and close
-        await wait_for(lambda: "ConfirmModal" in type(app.screen).__name__)
-        app.reader.active = answer == "y"
-        await pilot.press(answer)
+        if answer:
+            await wait_for(lambda: "ConfirmModal" in type(app.screen).__name__)
+            app.reader.active = answer == "y"
+            await pilot.press(answer)
+        else:
+            await wait_for(lambda: any("Restart the player" in n.message for n in app._notifications))
         await wait_for(lambda: "ConfirmModal" not in type(app.screen).__name__)
         await asyncio.sleep(0.5)
         assert len(done) == restarts
@@ -753,8 +765,8 @@ async def test_settings_panel_saves_to_the_parley_folder(stack):
         await pilot.press("comma")
         await wait_for(lambda: "SettingsModal" in type(app.screen).__name__)
         await pilot.press("l")  # playback speed up one step
-        for _ in range(9):
-            await pilot.press("j")  # to tool steps per turn
+        for _ in range([r.key for r in tui_settings.ROWS].index("tool_steps")):
+            await pilot.press("j")
         await pilot.press("h")
         await pilot.press("escape")
         await wait_for(lambda: app.on_history())
@@ -771,7 +783,7 @@ async def test_voice_setting_is_a_tree_with_a_pinnable_quote_and_applies_at_once
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.press("comma")
         await wait_for(lambda: "SettingsModal" in type(app.screen).__name__)
-        await pilot.press("j", "enter")  # the voice row
+        await pilot.press("j", "j", "enter")  # the voice row
         await wait_for(lambda: "VoiceModal" in type(app.screen).__name__)
         m = app.screen
         assert ("af", "af_heart") in m.rows and ("bm", "bm_george") not in m.rows  # the current group is open
@@ -819,10 +831,59 @@ async def test_voice_setting_is_a_tree_with_a_pinnable_quote_and_applies_at_once
         await wait_for(lambda: httpx.get(url).json()["voice"] == "bm_george")
         await pilot.press("comma")
         await wait_for(lambda: "SettingsModal" in type(app2.screen).__name__)
-        await pilot.press("j", "enter")
+        await pilot.press("j", "j", "enter")
         await wait_for(lambda: "VoiceModal" in type(app2.screen).__name__)
         assert voices.QUOTES[app2.screen.q][0] == pinned and app2.screen.pinned == pinned
         await pilot.press("escape", "escape", "q")
+
+
+async def test_voice_model_row_switches_when_the_panel_closes(stack, monkeypatch):
+    from parley import tui_settings, voice_models
+    settings, sock, _, _ = stack
+    ran = []
+
+    class Proc:
+        returncode = 0
+
+        def __init__(self, cmd, stdout, start_new_session, **kw):
+            assert start_new_session and stdout != subprocess.PIPE  # quitting the TUI leaves it running
+            ran.append(cmd)
+            voice_models.pick(settings.data, cmd[-1])  # what the real command does, after the restart
+            stdout.write(b"stopping Kokoro ...\nvoice model: Qwen3-TTS 0.6B\n")
+            stdout.flush()
+
+        def poll(self):
+            return self.returncode
+
+    real = subprocess.Popen
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: Proc(cmd, **kw) if "voice" in cmd else real(cmd, **kw))
+    app = ParleyTUI(settings, mpv=MPV(sock))
+    async with app.run_test(size=(120, 40)) as pilot:
+        said = []
+        monkeypatch.setattr(app, "notify", lambda message, **kw: said.append(message))
+        await pilot.press("comma")
+        await wait_for(lambda: "SettingsModal" in type(app.screen).__name__)
+        await pilot.press("j", "enter")
+        await wait_for(lambda: "PickerModal" in type(app.screen).__name__)
+        await pilot.press("j", "enter")  # Qwen 0.6B
+        await wait_for(lambda: "SettingsModal" in type(app.screen).__name__)
+        assert app.screen.values["voice_model"] == "qwen-0.6b" and ran == []  # not before the panel closes
+        await pilot.press("escape")
+        await wait_for(lambda: "ConfirmModal" in type(app.screen).__name__)  # not installed: ask first
+        assert ran == []
+        await pilot.press("y")
+        await wait_for(lambda: said and said[-1] == "voice model: Qwen3-TTS 0.6B")
+        assert ran[0][1:] == ["-m", "parley.cli", "voice", "qwen-0.6b"]
+        # the pick is parley's file, not the TUI's settings; each model keeps its own voice
+        assert "voice_model" not in json.loads((settings.home / "settings.json").read_text())
+        await pilot.press("comma")
+        await wait_for(lambda: "SettingsModal" in type(app.screen).__name__)
+        assert app.screen.values["voice_model"] == "qwen-0.6b" and app.screen.voice_key == "voice_qwen"
+        await pilot.press("escape")
+        await wait_for(lambda: app.on_history())
+        assert len(ran) == 1  # closing again switches nothing
+        await pilot.press("q")
+    assert tui_settings.voice_key("kokoro") == "voice"
 
 
 def test_fuzzy_score_matches_like_fzf():

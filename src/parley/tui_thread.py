@@ -34,7 +34,7 @@ from textual.screen import ModalScreen, Screen
 from textual.widgets import Footer, Input, Label, ListItem, ListView, Static, TextArea
 from textual.widgets.input import Selection
 
-from . import control, models, roots, voices
+from . import control, models, roots, voice_models, voices
 from . import tui_settings as ts
 from .mpv import MPVError
 from .tui_doc import Block, escape, Doc, SummaryBar, pending_sections, prepare_sections
@@ -86,7 +86,11 @@ class SettingsModal(ModalScreen[dict | None]):
     def __init__(self, values: dict):
         super().__init__()
         self.values = dict(values)
+        self.voice_key = ts.voice_key(values.get("voice_model") or voice_models.KOKORO)  # the running model's
         self.i = 0
+
+    def key(self, r: ts.Row) -> str:
+        return self.voice_key if r.key == "voice" else r.key
 
     def compose(self) -> ComposeResult:
         with Vertical():
@@ -105,7 +109,7 @@ class SettingsModal(ModalScreen[dict | None]):
                 group = r.group
                 out.append(f"{gap}[b #ff8a4c]{group}[/]")
             mark = "[#ff8a4c]▌[/]" if i == self.i else " "
-            line = f"{mark}{r.label:<28}[b]{escape(ts.show(r.key, self.values[r.key])):<16}[/b][dim]{escape(r.help)}[/dim]"
+            line = f"{mark}{r.label:<28}[b]{escape(ts.show(r.key, self.values.get(self.key(r), r.default))):<16}[/b][dim]{escape(r.help)}[/dim]"
             out.append(f"[reverse]{line}[/reverse]" if i == self.i else line)
         self.query_one("#rows", Static).update("\n".join(out))
 
@@ -127,6 +131,16 @@ class SettingsModal(ModalScreen[dict | None]):
             if got is not None:
                 self.values[key] = got.strip()
                 self.draw()
+        elif key == "voice_model":
+            now = self.values[key] or voice_models.KOKORO
+            home = self.app.s.home
+            options = [(m.name, f"{'✓ ' if m.name == now else '  '}{m.label}  [dim]"
+                                + ("installed" if voice_models.installed(home, m.name) else f"{m.gb:g} GB to download") + "[/dim]")
+                       for m in voice_models.MODELS.values()]
+            got = await self.app.push_screen_wait(PickerModal("voice model: switches when you close the settings", options))
+            if got is not None:
+                self.values[key] = got
+                self.draw()
         elif key == "voice_quote":
             options = [("", "  random")] + [(t, f"{'✓ ' if t == self.values['voice_quote'] else '  '}{escape(t)}  [dim]{escape(w)}[/dim]")
                                             for t, w in voices.QUOTES]
@@ -143,18 +157,18 @@ class SettingsModal(ModalScreen[dict | None]):
                 self.app.notify("parleyd couldn't list its voices", severity="warning")
                 return
             if not v["voices"]:
-                self.app.notify("Kokoro isn't answering, so there are no voices to list (parley status)", severity="warning")
+                self.app.notify("The voice server isn't answering, so there are no voices to list (parley status)", severity="warning")
                 return
             got = await self.app.push_screen_wait(VoiceModal(v["voices"], v["voice"], v["default"], self.values["voice_quote"], v.get("info", {})))
             self.values["voice_quote"] = got["quote"]
             if got["voice"] is not None:
-                self.values["voice"] = "" if got["voice"] == v["default"] else got["voice"]
+                self.values[self.voice_key] = "" if got["voice"] == v["default"] else got["voice"]
                 await self.app.apply_voice(got["voice"])  # now: no restart, new clips use it
             self.draw()
 
     def action_reset(self) -> None:
         r = ts.ROWS[self.i]
-        self.values[r.key] = r.default
+        self.values[self.key(r)] = r.default
         self.draw()
 
     def action_close(self) -> None:
@@ -319,7 +333,7 @@ class VoiceModal(ModalScreen[dict]):
             r = await self.app.http.post("/sample", json={"voice": v, "text": voices.QUOTES[self.q][0]}, timeout=30)
             r.raise_for_status()
         except (httpx.HTTPError, ValueError, MPVError):
-            self.app.notify("Couldn't play a sample (is Kokoro up?)", severity="warning")
+            self.app.notify("Couldn't play a sample (is the voice server up?)", severity="warning")
             return
 
     async def _stop_sample(self) -> None:
@@ -964,6 +978,8 @@ class ThreadScreen(Screen):
             self.app.notify("Couldn't load the thread", severity="error")
             return
         blocks = await self.start_blocks() + await self.blocks_for(self.thread["turns"])
+        if not self.query("#tdoc"):  # closed meanwhile, as in draw_top
+            return
         await self.doc.set_blocks(blocks)
         if self.thread["turns"]:
             self.doc.follow_end()  # not while following is paused: the reader scrolled up to read
@@ -1105,6 +1121,8 @@ class ThreadScreen(Screen):
         return out
 
     def draw_top(self) -> None:
+        if len(self.query("#thead, #ttop")) < 2:  # the app closed while a request was under way
+            return
         t = self.thread
         if not t:
             return

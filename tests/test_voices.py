@@ -3,7 +3,7 @@
 import httpx
 
 from conftest import FakeLLM, FakeTTS
-from parley import voices
+from parley import voice_models, voices
 from parley.config import Settings
 from parley.daemon import create_app
 
@@ -77,3 +77,117 @@ def test_rating_markup_shows_grade_quality_and_hours_or_says_unrated():
     assert "target A" in voices.rating({"overall_grade": "A-", "target_quality": "A", "training_duration": "H hours"})
     assert "trained H hours" in voices.rating({"overall_grade": "C", "training_duration": "H hours"})
     assert "unrated" in voices.rating({})
+
+
+QWEN = ["aiden", "ryan", "uncle_fu"]
+
+
+async def test_each_voice_model_keeps_its_own_voice(tmp_path):
+    tts = FakeTTS()
+    app, c = make(tmp_path, tts)
+    d = app.state.daemon
+    await c.put("/voice", json={"voice": "bm_george"})
+    voice_models.pick(d.settings.data, "qwen-0.6b")  # `parley voice`, on the host: no restart of parleyd
+    tts.voice_names = QWEN
+    r = (await c.get("/voice")).json()
+    assert (r["model"], r["voice"], r["default"]) == ("qwen-0.6b", "aiden", "aiden")
+    await d._synthesize("x", "Hello.")
+    assert tts.voices_used[-1] == "aiden"  # never a Kokoro voice
+    assert (await c.put("/voice", json={"voice": "bm_george"})).status_code == 409
+    assert (await c.put("/voice", json={"voice": "ryan"})).json()["voice"] == "ryan"
+    assert (await c.get("/health")).json()["voice_model"] == "qwen-0.6b"
+    voice_models.pick(d.settings.data, "kokoro")
+    await d._synthesize("x", "Hello.")
+    assert d.voice == "bm_george" and tts.voices_used[-1] == "bm_george"
+    app2, _ = make(tmp_path)  # restart
+    assert app2.state.daemon.voice == "bm_george"
+    voice_models.pick(d.settings.data, "qwen-1.7b")
+    assert app2.state.daemon.voice == "ryan"
+
+
+async def test_a_switch_never_replays_the_other_models_clips(tmp_path):
+    app, c = make(tmp_path)
+    d = app.state.daemon
+    d.history.record(id="h1", repo="api", session="s", kind="stop", via="model", voice="kokoro", text="api: Done.",
+                     original="# One\n\nFirst part.\n\n# Two\n\nSecond part.", audio=None)
+    body = {"history_id": "h1", "parts": [{"kind": "section", "n": 1}]}
+    keys = []
+    for model in voice_models.MODELS:
+        voice_models.pick(d.settings.data, model)
+        keys.append((await c.post("/speak", json=body)).json()["clips"][0]["key"])
+    assert len(set(keys)) == 3 and not keys[0].endswith("af_heart")
+    assert keys[1].endswith("-qwen-0.6b-aiden")
+    assert (await c.post("/history/clear", json={"ids": ["h1"]})).json() == {"cleared": 1}
+    assert not list(d.audio_dir.glob("h-*"))  # all three models' clips go with the line
+
+
+async def test_history_names_the_model_that_spoke(tmp_path):
+    app, c = make(tmp_path)
+    voice_models.pick(app.state.daemon.settings.data, "qwen-0.6b")
+    await c.post("/enqueue", json={"session": "s", "repo": "api", "kind": "stop", "text": "Done."})
+    item = (await c.get("/next", params={"wait": 1})).json()
+    await c.post(f"/played/{item['id']}", json={"status": "ok"})
+    line = (await c.get("/history")).json()[0]
+    assert line["voice"] == "qwen-0.6b" and line["has_audio"]
+
+
+def test_rating_shows_a_qwen_voices_language():
+    assert "English" in voices.rating({"language": "English"}) and "unrated" not in voices.rating({"language": "English"})
+
+
+async def test_a_line_made_before_a_switch_is_credited_to_the_model_that_made_it(tmp_path):
+    app, c = make(tmp_path)
+    d = app.state.daemon
+    for s in ("a", "b"):
+        await c.post("/enqueue", json={"session": s, "repo": "api", "kind": "stop", "text": f"Done {s}."})
+    first = (await c.get("/next", params={"wait": 1})).json()
+    await next(iter(t for k, (_, t) in d.synth.items() if k != first["id"]))  # the second is ready, by Kokoro
+    voice_models.pick(d.settings.data, "qwen-0.6b")
+    await c.post(f"/played/{first['id']}", json={"status": "ok"})
+    second = (await c.get("/next", params={"wait": 1})).json()
+    await c.post(f"/played/{second['id']}", json={"status": "ok"})
+    assert {h["voice"] for h in (await c.get("/history")).json()} == {"kokoro"}
+
+
+async def test_a_clip_made_after_a_switch_is_not_kept_for_the_old_voice(tmp_path):
+    tts = FakeTTS()
+    app, c = make(tmp_path, tts)
+    d = app.state.daemon
+    d.history.record(id="h1", repo="api", session="s", kind="stop", via="model", voice="kokoro", text="api: Done.",
+                     original="## One\n\n" + "First part is here. " * 12 + "\n\n## Two\n\n" + "Second part is here. " * 12, audio=None)
+    real, switched = tts.speak, []
+
+    async def speak(text, **kw):  # the switch lands after the first clip of the reading
+        out = await real(text, **kw)
+        if not switched:
+            switched.append(voice_models.pick(d.settings.data, "qwen-0.6b"))
+        return out
+
+    tts.speak = speak
+    body = {"history_id": "h1", "parts": [{"kind": "section", "n": 1}, {"kind": "section", "n": 2}]}
+    await c.post("/speak", json=body)
+    for t in list(d.background):
+        await t
+    assert tts.voices_used == ["af_heart", "aiden"]
+    voice_models.pick(d.settings.data, "kokoro")
+    for _ in range(2):  # Kokoro again: the second section is remade once, the first was Kokoro's all along
+        await c.post("/speak", json=body)
+        for t in list(d.background):
+            await t
+    assert tts.voices_used == ["af_heart", "aiden", "af_heart"]
+
+
+async def test_a_full_message_is_read_in_the_voice_in_use(tmp_path):
+    tts = FakeTTS()
+    app, c = make(tmp_path, tts)
+    d = app.state.daemon
+    d.history.record(id="h1", repo="api", session="s", kind="stop", via="model", voice="kokoro", text="api: Done.",
+                     original="The whole message.", audio=None)
+    await c.post("/history/h1/full")
+    voice_models.pick(d.settings.data, "qwen-0.6b")
+    await c.post("/history/h1/full")
+    await c.post("/history/h1/full")
+    assert tts.voices_used == ["af_heart", "aiden"]
+    voice_models.pick(d.settings.data, "kokoro")
+    tts.up = False
+    assert (await c.post("/history/h1/full")).status_code == 200  # no server: the clip there is still plays
